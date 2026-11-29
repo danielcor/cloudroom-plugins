@@ -26,6 +26,7 @@ describe("secret name and reference helpers", () => {
     for (const r of [
       "", "   ", "\t", "$VAR", " ${VAR} ", "\t%VAR%\t",
       "{{ secrets.KEY }}", "${{ secrets['KEY'] }}",
+      "${{ secrets['-KEY'] }}", "${{ secrets['.KEY'] }}",
       "{{ steps.my-step.outputs.token }}", "{{ .Values.token }}", "${{ secrets['a'].b }}",
     ]) {
       expect(referenceLiteral(r), JSON.stringify(r)).toBeNull();
@@ -33,7 +34,7 @@ describe("secret name and reference helpers", () => {
     for (const bad of [
       "literal", "${VAR:-default}", "${VAR:-$OTHER}", "process.env.TOKEN",
       "{{a|b}}", "${{ secrets. }}", "${{ secrets..KEY }}", "{{ . }}", "{{ secrets.-foo }}",
-      "{{ secrets[''] }}", "{{ secrets['.'] }}", "$VAR\nmore", "$VAR\n", "\n$VAR",
+      "{{ secrets[''] }}", "$VAR\nmore", "$VAR\n", "\n$VAR",
       "\n", "\r\n", "\v", "\f", "\u0085", "\u00a0", "$VAR\u2028", "\u00a0$VAR",
       "$\u200BTOKEN", "\uFEFF$TOKEN", "\uFEFF",
     ]) expect(referenceLiteral(bad), JSON.stringify(bad)).not.toBeNull();
@@ -115,6 +116,7 @@ describe("standalone base64url-delimited JWT detection", () => {
       `${noneHdr}.${pay}.`,
       `${noneHdr}.e30.`,
       `foo.${stdHdr}.${pay}.${sig}`,
+      `token=${stdHdr}.${pay}.${sig}`,
       "eyJaaaaaaaaaaaaaa.eyJbbbbbbbbbbbbbb.cccccccccc",
       "com.example.service.v1.abcdefghijkl",
       "not_a_jwt_header_12345678901234567890",
@@ -123,6 +125,9 @@ describe("standalone base64url-delimited JWT detection", () => {
       `${upperNoneHdr}.e30.`,
       "e30.e30.AAAAAAAAAAAAA",
       "e30.e30.abcdefghij",
+      "e30.e30.AAAAAAAAAA==",
+      "foo.e30.e30.AAAAAAAAAA==",
+      "eyJhbGciOiJub25lIn0.e30.=",
       // Mid-token hyphen-glued prefixes are outside the PR 1A-2a delimited JWT contract.
       `prefix-${stdHdr}.${pay}.${sig}`,
     ].join("\n");
@@ -136,6 +141,7 @@ describe("standalone base64url-delimited JWT detection", () => {
       [6, "JSON Web Token"],
       [7, "JSON Web Token"],
       [8, "JSON Web Token"],
+      [9, "JSON Web Token"],
     ]);
   });
 });

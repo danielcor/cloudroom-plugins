@@ -33,7 +33,7 @@ const NON_SECRET_KEY_MODS = new Set(["public", "pub", "primary", "foreign", "sor
 const SIMPLE_VAR_RE = /^\$[A-Za-z_][A-Za-z0-9_]*$/u;
 const BRACE_VAR_RE = /^\$\{[A-Za-z_][A-Za-z0-9_]*\}$/u;
 const PCT_VAR_RE = /^%[A-Za-z_][A-Za-z0-9_]*%$/u;
-const TEMPLATE_INNER_RE = /^\.?[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_][A-Za-z0-9_-]*|\[(?:"[A-Za-z0-9_][A-Za-z0-9_.-]*"|'[A-Za-z0-9_][A-Za-z0-9_.-]*')\])*$/u;
+const TEMPLATE_INNER_RE = /^\.?[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_][A-Za-z0-9_-]*|\[(?:"[A-Za-z0-9_.-]+"|'[A-Za-z0-9_.-]+')\])*$/u;
 const JWT_RUN_RE = /[A-Za-z0-9_.-]{18,}/gu;
 
 const isAlnumCode = (c: number): boolean => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57);
@@ -117,6 +117,7 @@ function scanPatternsAndJwts(lines: readonly string[], add: (kind: string, line:
         const hdr = parseBase64UrlJsonObj(parts[p]!);
         if (!hdr) continue;
         const sig = parts[p + 2]!;
+        if (p + 2 === parts.length - 1 && line[m.index + m[0].length] === "=") continue;
         const okSig = (sig.length >= 10 && decodeB64Url(sig) !== null) || (hdr.alg === "none" && sig === "");
         if (okSig && parseBase64UrlJsonObj(parts[p + 1]!)) { add("JSON Web Token", lineNo); found = true; break; }
       }
