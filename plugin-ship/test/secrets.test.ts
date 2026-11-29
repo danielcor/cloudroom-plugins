@@ -23,13 +23,19 @@ describe("secret name and reference helpers", () => {
   });
 
   it("handles pure references and fails closed on fallbacks, code, non-ASCII whitespace, and invisible chars", () => {
-    for (const r of ["", "   ", "\t", "$VAR", " ${VAR} ", "\t%VAR%\t", "{{ secrets.KEY }}", "${{ secrets['KEY'] }}"]) {
+    for (const r of [
+      "", "   ", "\t", "$VAR", " ${VAR} ", "\t%VAR%\t",
+      "{{ secrets.KEY }}", "${{ secrets['KEY'] }}",
+      "{{ steps.my-step.outputs.token }}", "{{ .Values.token }}", "${{ secrets['a'].b }}",
+    ]) {
       expect(referenceLiteral(r), JSON.stringify(r)).toBeNull();
     }
     for (const bad of [
       "literal", "${VAR:-default}", "${VAR:-$OTHER}", "process.env.TOKEN",
-      "{{a|b}}", "$VAR\nmore", "$VAR\n", "\n$VAR", "\n", "\r\n", "\v", "\f", "\u00a0",
-      "$VAR\u2028", "\u00a0$VAR", "$\u200BTOKEN", "\uFEFF$TOKEN", "\uFEFF",
+      "{{a|b}}", "${{ secrets. }}", "${{ secrets..KEY }}", "{{ . }}", "{{ secrets.-foo }}",
+      "{{ secrets[''] }}", "{{ secrets['.'] }}", "$VAR\nmore", "$VAR\n", "\n$VAR",
+      "\n", "\r\n", "\v", "\f", "\u0085", "\u00a0", "$VAR\u2028", "\u00a0$VAR",
+      "$\u200BTOKEN", "\uFEFF$TOKEN", "\uFEFF",
     ]) expect(referenceLiteral(bad), JSON.stringify(bad)).not.toBeNull();
   });
 });
@@ -51,6 +57,8 @@ describe("independent literal token pattern detectors", () => {
       `\uFEFF${priv}`, aws, asia, ghp, pat, sk, slack, gcp, bearerLit, bearerEqTail,
       "see bearer token documentation",
       "Authorization: Bearer $LONG_VAR_NAME_1234567890123456",
+      `Bearer ${"K".repeat(24)}`,
+      `Bearer ${"ſ".repeat(24)}`,
     ].join("\n");
 
     expect(kinds(doc)).toEqual([
@@ -95,14 +103,15 @@ describe("standalone base64url-delimited JWT detection", () => {
     const numHdr = Buffer.from('{ "1": 2 }', "utf8").toString("base64url");
     const uniHdr = Buffer.from('{"é":"1"}', "utf8").toString("base64url");
     const pay = Buffer.from('{"sub":"1"}', "utf8").toString("base64url");
-    const sig = "sig1234567890";
+    const sig = Buffer.from("signature123", "utf8").toString("base64url");
+    const shortSig = Buffer.from("01234567", "utf8").toString("base64url");
 
     const doc = [
       `${stdHdr}.${pay}.${sig}`,
       `${padHdr}.${pay}.${sig}`,
       `${numHdr}.${pay}.${sig}`,
       `${uniHdr}.${pay}.${sig}`,
-      "e30.e30.abcdefghij",
+      `e30.e30.${shortSig}`,
       `${noneHdr}.${pay}.`,
       `${noneHdr}.e30.`,
       `foo.${stdHdr}.${pay}.${sig}`,
@@ -112,6 +121,8 @@ describe("standalone base64url-delimited JWT detection", () => {
       `abcd.efgh.${sig}`,
       "eyJhbGciOiJub25lIn0.wqB7InN1YiI6IjEifQ.",
       `${upperNoneHdr}.e30.`,
+      "e30.e30.AAAAAAAAAAAAA",
+      "e30.e30.abcdefghij",
       // Mid-token hyphen-glued prefixes are outside the PR 1A-2a delimited JWT contract.
       `prefix-${stdHdr}.${pay}.${sig}`,
     ].join("\n");
@@ -150,6 +161,8 @@ describe("token-delimited URL credential scanner", () => {
       "${A:-https://user:pass@host}",
       "https://user:${PASS:-fallback}@host",
       "https://user:${PASS:-$OTHER}@host",
+      "https://user:${{secrets.}}@host",
+      "https://user:${{secrets..KEY}}@host",
       "urls: [https://one.test,https://user:sample@two.test]",
       "https://u:p@a\thttps://b",
       "https://https://user:pass@host",
@@ -189,6 +202,10 @@ describe("token-delimited URL credential scanner", () => {
       "urls: [https://one.test,https://user:$PASS@two.test]",
       "https://user:$PASS@one.test,\thttps://two.test",
       "https://a\thttps://u:$P@b",
+      "https://u:p@\u0085host",
+      "https://u:p@\u00a0host",
+      "https://u:p@\u0000host",
+      "https://u:p@\u009fhost",
     ];
     for (const s of safe) expect(findSecrets(s), s).toEqual([]);
   });

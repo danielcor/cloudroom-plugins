@@ -21,7 +21,7 @@ const PATTERNS: readonly { kind: string; re: RegExp }[] = [
   { kind: "API key (sk-…)", re: /\bsk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{20,}/u },
   { kind: "Slack token", re: /\bxox[abposr]-[A-Za-z0-9-]{10,}/u },
   { kind: "Google API key", re: /\bAIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])/u },
-  { kind: "bearer token", re: /\bbearer[ \t]+[A-Za-z0-9._~+/-]{24,}=*/iu },
+  { kind: "bearer token", re: /\b[Bb][Ee][Aa][Rr][Ee][Rr][ \t]+[A-Za-z0-9._~+/-]{24,}=*/u },
 ];
 
 const SECRET_ENDINGS = ["token", "secret", "password", "passwd", "passphrase", "credential", "credentials"];
@@ -33,7 +33,7 @@ const NON_SECRET_KEY_MODS = new Set(["public", "pub", "primary", "foreign", "sor
 const SIMPLE_VAR_RE = /^\$[A-Za-z_][A-Za-z0-9_]*$/u;
 const BRACE_VAR_RE = /^\$\{[A-Za-z_][A-Za-z0-9_]*\}$/u;
 const PCT_VAR_RE = /^%[A-Za-z_][A-Za-z0-9_]*%$/u;
-const TEMPLATE_INNER_RE = /^\.?[A-Za-z_][A-Za-z0-9_.-]*(?:\[(?:"[A-Za-z0-9_.-]+"|'[A-Za-z0-9_.-]+')\])*$/u;
+const TEMPLATE_INNER_RE = /^\.?[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_][A-Za-z0-9_-]*|\[(?:"[A-Za-z0-9_][A-Za-z0-9_.-]*"|'[A-Za-z0-9_][A-Za-z0-9_.-]*')\])*$/u;
 const JWT_RUN_RE = /[A-Za-z0-9_.-]{18,}/gu;
 
 const isAlnumCode = (c: number): boolean => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57);
@@ -117,7 +117,7 @@ function scanPatternsAndJwts(lines: readonly string[], add: (kind: string, line:
         const hdr = parseBase64UrlJsonObj(parts[p]!);
         if (!hdr) continue;
         const sig = parts[p + 2]!;
-        const okSig = sig.length >= 10 || (hdr.alg === "none" && sig === "");
+        const okSig = (sig.length >= 10 && decodeB64Url(sig) !== null) || (hdr.alg === "none" && sig === "");
         if (okSig && parseBase64UrlJsonObj(parts[p + 1]!)) { add("JSON Web Token", lineNo); found = true; break; }
       }
     }
@@ -150,7 +150,7 @@ function scanUrls(lines: readonly string[], rawLines: readonly string[], add: (k
     for (let sep = line.indexOf("://"), prevAfter = 0; sep >= 0; prevAfter = sep + 3, sep = line.indexOf("://", sep + 3)) {
       if (schemeStart(line, sep, prevAfter) < 0) continue;
       let authEnd = sep + 3;
-      while (authEnd < line.length && !/[\s"'`<>/?#]/u.test(line[authEnd]!)) authEnd += 1;
+      while (authEnd < line.length && !/[\p{White_Space}\p{Cc}"'`<>/?#]/u.test(line[authEnd]!)) authEnd += 1;
       let lastAt = -1;
       for (let j = authEnd - 1, hasHost = false; j >= sep + 3; j -= 1) {
         const ch = line[j]!;
@@ -161,7 +161,7 @@ function scanUrls(lines: readonly string[], rawLines: readonly string[], add: (k
           const hi = line.charCodeAt(j - 1);
           if (hi >= 0xd800 && hi <= 0xdbff) { sym = line.slice(j - 1, j + 1); j -= 1; }
         }
-        hasHost = (sym.codePointAt(0)! >= 0x80 && !/\s/u.test(sym)) || /[A-Za-z0-9._~%[\]${-]/u.test(sym);
+        hasHost = (sym.codePointAt(0)! > 0xa0 && !/\p{White_Space}/u.test(sym)) || /[A-Za-z0-9._~%[\]${-]/u.test(sym);
       }
       if (lastAt < 0) continue;
       const ui = line.slice(sep + 3, lastAt), col = ui.indexOf(":");
