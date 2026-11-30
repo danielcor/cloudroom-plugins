@@ -78,8 +78,10 @@ const skipHws = (s: string, i: number): number => { while (i < s.length && (s[i]
 const rskipHws = (s: string, i: number, min: number): number => { while (i >= min && (s[i] === " " || s[i] === "\t")) i -= 1; return i; };
 const trimHws = (s: string): string => { const a = skipHws(s, 0); return s.slice(a, rskipHws(s, s.length - 1, a) + 1); };
 const skipWs = (s: string, i: number, end = s.length): number => { while (i < end && /\p{White_Space}/u.test(s[i]!)) i += 1; return i; };
+const rskipWs = (s: string, i: number, min: number): number => { while (i >= min && /\p{White_Space}/u.test(s[i]!)) i -= 1; return i; };
 const skipHwsTo = (s: string, i: number, end: number): number => { while (i < end && (s[i] === " " || s[i] === "\t")) i += 1; return i; };
-const hasAsciiAfter = (s: string, i: number, requireOne: boolean): boolean => { const h = skipHws(s, i); return h === skipWs(s, i) && (!requireOne || h > i); };
+const hasAsciiTrail = (s: string): boolean => rskipHws(s, s.length - 1, 0) === rskipWs(s, s.length - 1, 0);
+const hasAsciiAfter = (s: string, i: number, requireOne: boolean): boolean => { const h = skipHws(s, i); return h === skipWs(s, i) && (!requireOne || h > i) && hasAsciiTrail(s); };
 const isJsonWsByte = (b: number): boolean => b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d;
 interface AnchoredKV { name: string; keyStart: number; kEnd: number; sepPos: number; isColon: boolean; quoted: boolean; isDbl: boolean; jsonKey: boolean; asciiLead: boolean; asciiWs: boolean; hasOpenBrace: boolean; hadBullet: boolean; failClosed: boolean; }
 
@@ -278,16 +280,6 @@ function isPureAuth(raw: string, allowSchemeLabel = false): boolean {
   return col > 0 && isStrictRef(trimHws(m[2]!).slice(0, col)) && isStrictRef(trimHws(m[2]!).slice(col + 1));
 }
 
-function partOf(partEnd: readonly number[], idx: number, lo: number): number {
-  let hi = partEnd.length - 1;
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1;
-    if (partEnd[mid]! < idx) lo = mid + 1;
-    else hi = mid;
-  }
-  return lo;
-}
-
 function splitConfigLines(text: string): Array<{ src: string; clean: boolean; line: number; eofNext: boolean }> {
   const out: Array<{ src: string; clean: boolean; line: number; eofNext: boolean }> = [];
   let lineNo = 1;
@@ -345,11 +337,11 @@ function splitConfigLines(text: string): Array<{ src: string; clean: boolean; li
         }
         if (p >= lim) return a;
         let kEnd: number, curPart = a;
-        const ch = norm[p]!;
+        const ch = norm[p]!, quoted = ch === '"' || ch === "'";
         if (ch === '"') {
           kEnd = advanceQuotedEnd(norm, p);
           if (kEnd < 0 || kEnd - p <= 2) return a;
-          curPart = partOf(partEnd, kEnd, a);
+          while (partEnd[curPart]! < kEnd) curPart += 1;
         } else if (ch === "'") {
           kEnd = advanceQuotedEnd(norm, p, lim);
           if (kEnd < 0 || kEnd - p <= 2) return a;
@@ -363,31 +355,24 @@ function splitConfigLines(text: string): Array<{ src: string; clean: boolean; li
         const op = skipWs(norm, kEnd, opLim);
         if (op >= opLim) return a;
         const oc = norm[op]!;
-        let valPos: number, isColon = false;
-        if (oc === ":") {
-          isColon = true;
-          valPos = op + 1;
-        } else if (oc === "=") {
-          const nx = op + 1 < opLim ? norm[op + 1] : "";
-          valPos = nx === "=" || nx === ">" || nx === "~"
-            ? (nx === "=" && op + 2 < opLim && norm[op + 2] === "=" ? op + 3 : op + 2)
-            : op + 1;
-        } else if ((oc === "<" || oc === ">" || oc === "!" || oc === "~") && op + 1 < opLim && norm[op + 1] === "=") {
-          valPos = oc === "!" && op + 2 < opLim && norm[op + 2] === "=" ? op + 3 : op + 2;
-        } else {
-          return a;
+        if (oc === ":" || oc === "=") {
+          if (oc === "=" && !quoted && op === kEnd && kEnd - p > 1 && (norm[kEnd - 1] === "!" || norm[kEnd - 1] === "~")) return curPart;
+          const isColon = oc === ":";
+          const v = skipWs(norm, op + 1, opLim);
+          if (v >= opLim || norm[v] !== '"') return curPart;
+          const vEnd = advanceQuotedEnd(norm, v);
+          if (vEnd < 0) return curPart;
+          let valPart = curPart;
+          while (partEnd[valPart]! < vEnd) valPart += 1;
+          if (valPart === curPart) return curPart;
+          const valLim = partEnd[valPart]!;
+          let t = skipWs(norm, vEnd, valLim);
+          if (hasOpenBrace && t < valLim && norm[t] === "}") t = skipWs(norm, t + 1, valLim);
+          if (isColon && t < valLim && norm[t] === ",") t = skipWs(norm, t + 1, valLim);
+          return t === valLim ? valPart : curPart;
         }
-        const v = skipWs(norm, valPos, opLim);
-        if (v >= opLim || norm[v] !== '"') return curPart;
-        const vEnd = advanceQuotedEnd(norm, v);
-        if (vEnd < 0) return curPart;
-        const valPart = partOf(partEnd, vEnd, curPart);
-        if (valPart === curPart) return curPart;
-        const valLim = partEnd[valPart]!;
-        let t = skipWs(norm, vEnd, valLim);
-        if (hasOpenBrace && t < valLim && norm[t] === "}") t = skipWs(norm, t + 1, valLim);
-        if (isColon && t < valLim && norm[t] === ",") t = skipWs(norm, t + 1, valLim);
-        return t === valLim ? valPart : curPart;
+        if ((oc === "<" || oc === ">" || oc === "!" || oc === "~") && op + 1 < opLim && norm[op + 1] === "=") return curPart;
+        return a;
       };
       for (let a = 0; a <= lastPart; ) {
         const endPart = findEndPart(a);
@@ -460,7 +445,7 @@ function parseAnchoredKV(src: string, clean: boolean): AnchoredKV | null {
       while (endC < src.length && src[endC] === ":") endC += 1;
       const rhs = skipHws(src, endC);
       const rhsCp = rhs < src.length ? String.fromCodePoint(src.codePointAt(rhs)!) : "";
-      if (clean && asciiLead && asciiWs && endC === op + 2 && NS_IDENT_RE.test(name) && !AUTH_HEADER_RE.test(name) && rhsCp !== "" && /^[\p{ID_Start}_]$/u.test(rhsCp)) {
+      if (clean && asciiLead && asciiWs && hasAsciiTrail(src) && endC === op + 2 && NS_IDENT_RE.test(name) && !AUTH_HEADER_RE.test(name) && rhsCp !== "" && /^[\p{ID_Start}_]$/u.test(rhsCp)) {
         return null;
       }
     }
