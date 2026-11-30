@@ -6,26 +6,30 @@ import { stripInvisible } from "./never-edit.js";
  * literal patterns, standalone base64url JWTs, RFC-3986 token-delimited URL
  * credentials `scheme://user:pass@host`) plus single-line declaration-anchored
  * config & HTTP key/value scanning (`scanKeyValues`) for `.env`, YAML, JSON,
- * TOML, INI/`.properties`, and HTTP `Authorization` / `Proxy-Authorization`
- * headers: optional YAML `- ` bullets, optional leading JSON `{`, or optional
- * `.env` `export`, followed by a double-quoted (`"` with `\` escapes),
- * YAML/TOML single-quoted (`'` literal, doubled `''` only, no `\` escapes), or
- * unquoted whitespace-free key (including dotted config keys such as
- * `headers.Authorization`) and `:` or `=`. Safe whole-line exemptions cover
- * pure refs, HTTP `Authorization` / `Proxy-Authorization` pure auth refs
- * (with or without space after `:`), ASCII scalar keywords, empty `""`/`''`/
- * `{}`/`[]`, RFC-8259 JSON double-quoted members (no raw U+0000..U+001F in
- * double-quoted keys/values; optional trailing `,` or matching `{...}`), and
- * bare `KEY=` at EOF; clean ASCII-indented `#` comments, clean spaced
- * comparisons/arrows (` == ` / ` === ` / ` =~ ` / ` => `, `!=` / `!==` / `<=` /
- * `>=` / `~=`), and clean non-header `::` namespaces are skipped. Any stripped
- * invisible char on a line disables all skips and exemptions there.
+ * TOML, INI (`=`), and HTTP `Authorization` / `Proxy-Authorization` headers:
+ * optional YAML `- ` bullets, optional leading JSON `{`, or optional `.env`
+ * `export`, followed by a double-quoted (`"` with `\` escapes; U+2028/U+2029
+ * preserved inside quoted strings), YAML/TOML single-quoted (`'` literal,
+ * doubled `''` only, no `\` escapes), or unquoted whitespace-free key (YAML `!`/
+ * `~` plain keys and TOML dotted/numeric keys such as `1.Authorization`) and `:`
+ * or `=`. Safe whole-line exemptions cover pure refs (including YAML/TOML raw
+ * tabs in quotes), HTTP `Authorization` / `Proxy-Authorization` pure refs
+ * (RFC 9110 scheme tokens, with or without space after `:`; scheme-only labels
+ * on unquoted headers only), ASCII scalar keywords, empty `""`/`''`/`{ }`/
+ * `[ ]`, RFC-8259 JSON double-quoted members (strict escape and U+0000..U+001F
+ * checks on keys/values; single-pair YAML `- {...}`, optional `,` or `{...}`),
+ * and bare `KEY=` at EOF; clean ASCII-indented `#` comments, clean comparison/
+ * arrow skips (` == ` / ` === ` / ` =~ ` / ` => `, `!=`/`!==`/`<=`/`>=`/`~=`,
+ * unless preceded by `.env` `export`), and clean non-header `::` namespaces
+ * (including spaces or Unicode identifiers) are skipped. Any stripped invisible
+ * char disables all skips and exemptions on that line.
  * Out of scope / deferred (PR 1A-2c or ignored outside line anchor): language
  * code declarations (`const`/`let`/`var`/`readonly`/`local`), bracket indexing
  * (`obj["k"]`), JS/Python `\'` single-quote escapes, backtick quotes, unquoted
  * multi-word keys / statement headers (`return token = ...`, `if token:`),
- * compound/Make operators (`:=`/`::=`/`+=`/`||=`/`&&=`/`??=`/`?=`/`.=`),
- * TS `?`/`!` suffixes, chained/mid-line assignments (`FOO=1 TOKEN=sample`),
+ * Java `.properties` compact `:` or space-delimited syntax (`token:$TOKEN`,
+ * `token $TOKEN`), compound/Make operators (`:=`/`::=`/`+=`/`||=`/`&&=`/`??=`/
+ * `?=`/`.=`), TS `?`/`!` suffixes, chained/mid-line assignments (`FOO=1 TOKEN=x`),
  * multi-pair objects on one line, short generic URL query params, inline `#`
  * or `//` / block comments, cross-line indentation lookahead, CLI flags
  * (`--token sample`), escape decoding, hyphen-glued JWTs, cross-detector
@@ -59,10 +63,12 @@ const SCALAR_KEYWORDS = new Set(["null", "nil", "none", "true", "false", "undefi
 const SHELL_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const AUTH_NAME_RE = /^(?:[Pp][Rr][Oo][Xx][Yy][_-])?[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]$/u;
 const AUTH_HEADER_RE = /^(?:[Pp][Rr][Oo][Xx][Yy]-)?[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]$/u;
-const AUTH_SCHEME_RE = /^([Bb][Ee][Aa][Rr][Ee][Rr]|[Bb][Aa][Ss][Ii][Cc]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][_-]?[Kk][Ee][Yy]|[Bb][Oo][Tt]|[Dd][Ii][Gg][Ee][Ss][Tt]|[Oo][Aa][Uu][Tt][Hh]2?|[Ss][Ss][Ww][Ss]|[Nn][Tt][Ll][Mm]|[Nn][Ee][Gg][Oo][Tt][Ii][Aa][Tt][Ee]|[Hh][Oo][Bb][Aa]|[Mm][Uu][Tt][Uu][Aa][Ll])[ \t]+([\s\S]+)$/u;
-const AUTH_LABEL_RE = /^(?:[Bb][Ee][Aa][Rr][Ee][Rr]|[Bb][Aa][Ss][Ii][Cc]|[Dd][Ii][Gg][Ee][Ss][Tt]|[Oo][Aa][Uu][Tt][Hh]2?|[Nn][Tt][Ll][Mm]|[Nn][Ee][Gg][Oo][Tt][Ii][Aa][Tt][Ee]|[Hh][Oo][Bb][Aa]|[Mm][Uu][Tt][Uu][Aa][Ll])$/u;
-const MEMBER_CHAIN_RE = /^[\p{ID_Start}_$][\p{ID_Continue}$-]*(?:\.[\p{ID_Start}_$][\p{ID_Continue}$-]*)*$/u;
-const UNQUOTED_KEY_STOP_RE = /[\p{White_Space}\p{Cc}:#[\]{}=,;"'`()<>!~]/u;
+const AUTH_SCHEME_RE = /^([A-Za-z][A-Za-z0-9._-]*)[ \t]+([\s\S]+)$/u;
+const AUTH_LABEL_RE = /^(?:[Bb][Ee][Aa][Rr][Ee][Rr]|[Bb][Aa][Ss][Ii][Cc]|[Dd][Pp][Oo][Pp]|[Dd][Ii][Gg][Ee][Ss][Tt]|[Oo][Aa][Uu][Tt][Hh]2?|[Nn][Tt][Ll][Mm]|[Nn][Ee][Gg][Oo][Tt][Ii][Aa][Tt][Ee]|[Hh][Oo][Bb][Aa]|[Mm][Uu][Tt][Uu][Aa][Ll])$/u;
+const MEMBER_CHAIN_RE = /^[\p{ID_Start}0-9_$-][\p{ID_Continue}$-]*(?:\.[\p{ID_Start}0-9_$-][\p{ID_Continue}$-]*)*$/u;
+const NS_IDENT_RE = /^[\p{ID_Start}_][\p{ID_Continue}]*$/u;
+const EMPTY_CONTAINER_RE = /^(?:\{[ \t]*\}|\[[ \t]*\])$/u;
+const UNQUOTED_KEY_STOP_RE = /[\p{White_Space}\p{Cc}:#[\]{}=,;"'`()<>]/u;
 
 const isAlnumCode = (c: number): boolean => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57);
 const skipHws = (s: string, i: number): number => { while (i < s.length && (s[i] === " " || s[i] === "\t")) i += 1; return i; };
@@ -70,7 +76,7 @@ const rskipHws = (s: string, i: number, min: number): number => { while (i >= mi
 const trimHws = (s: string): string => { const a = skipHws(s, 0); return s.slice(a, rskipHws(s, s.length - 1, a) + 1); };
 const skipWs = (s: string, i: number): number => { while (i < s.length && /\p{White_Space}/u.test(s[i]!)) i += 1; return i; };
 const isJsonWsByte = (b: number): boolean => b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d;
-interface AnchoredKV { name: string; keyStart: number; kEnd: number; sepPos: number; isColon: boolean; quoted: boolean; isDbl: boolean; jsonKey: boolean; asciiLead: boolean; hasOpenBrace: boolean; }
+interface AnchoredKV { name: string; keyStart: number; kEnd: number; sepPos: number; isColon: boolean; quoted: boolean; isDbl: boolean; jsonKey: boolean; asciiLead: boolean; hasOpenBrace: boolean; hadBullet: boolean; }
 
 export function isSecretName(name: string): boolean {
   const s = stripInvisible(name), words: string[] = [];
@@ -220,10 +226,30 @@ function advanceQuotedEnd(s: string, start: number): number {
   return -1;
 }
 
+function isValidJsonStringContent(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c <= 0x1f) return false;
+    if (c === 0x5c) {
+      if (i + 1 >= s.length) return false;
+      const n = s[i + 1]!;
+      if (n === "u") {
+        if (i + 5 >= s.length || !/^[0-9A-Fa-f]{4}$/u.test(s.slice(i + 2, i + 6))) return false;
+        i += 5;
+      } else if (n === '"' || n === "\\" || n === "/" || n === "b" || n === "f" || n === "n" || n === "r" || n === "t") {
+        i += 1;
+      } else {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 const unwrapQuoted = (v: string): string | null => v.length >= 2 && (v[0] === '"' || v[0] === "'") && advanceQuotedEnd(v, 0) === v.length ? v.slice(1, -1) : null;
 const isSafeKeyword = (v: string): boolean => /^(?:[A-Za-z]+|~)$/u.test(v) && SCALAR_KEYWORDS.has(v.toLowerCase());
-const isJsonStr = (v: string): boolean => v.startsWith('"') && !/[\u0000-\u001f]/u.test(v) && unwrapQuoted(v) !== null;
-const isJsonCommaVal = (v: string): boolean => isJsonStr(v) || v === "null" || v === "true" || v === "false" || v === "{}" || v === "[]";
+const isJsonStr = (v: string): boolean => { const inner = v.startsWith('"') ? unwrapQuoted(v) : null; return inner !== null && isValidJsonStringContent(inner); };
+const isJsonCommaVal = (v: string): boolean => isJsonStr(v) || v === "null" || v === "true" || v === "false" || EMPTY_CONTAINER_RE.test(v);
 const isBearerVal = (s: string): boolean => {
   const v = trimHws(s);
   let w = v;
@@ -235,11 +261,11 @@ const isBearerVal = (s: string): boolean => {
 };
 const authKindLabel = (val: string): string => (isBearerVal(val) ? "bearer token" : "Authorization header");
 
-function isPureAuth(raw: string): boolean {
+function isPureAuth(raw: string, allowSchemeLabel = false): boolean {
   const v = trimHws(raw), q = unwrapQuoted(v);
   if (v !== "" && (v[0] === '"' || v[0] === "'") && q === null) return false;
   const rawInner = q ?? v, inner = trimHws(rawInner);
-  if (inner === "" || AUTH_LABEL_RE.test(inner) || isPureRef(rawInner)) return true;
+  if (inner === "" || (allowSchemeLabel && q === null && AUTH_LABEL_RE.test(inner)) || isPureRef(rawInner)) return true;
   const m = AUTH_SCHEME_RE.exec(inner);
   if (!m) return false;
   if (isPureRef(m[2]!)) return true;
@@ -247,30 +273,74 @@ function isPureAuth(raw: string): boolean {
   return col > 0 && isStrictRef(trimHws(m[2]!).slice(0, col)) && isStrictRef(trimHws(m[2]!).slice(col + 1));
 }
 
+function splitConfigLines(text: string): Array<{ raw: string; line: number; eofNext: boolean }> {
+  const out: Array<{ raw: string; line: number; eofNext: boolean }> = [];
+  let start = 0, lineNo = 1, pending = 0, inDbl = false, inSgl = false, inComment = false, onlyHws = true;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (ch === "\r" || ch === "\n") {
+      const nlEnd = ch === "\r" && text[i + 1] === "\n" ? i + 2 : i + 1;
+      out.push({ raw: text.slice(start, i), line: lineNo, eofNext: nlEnd === text.length });
+      lineNo += 1 + pending; pending = 0; inDbl = false; inSgl = false; inComment = false; onlyHws = true;
+      i = nlEnd - 1; start = nlEnd;
+    } else if (ch === "\u2028" || ch === "\u2029") {
+      if (inDbl) { pending += 1; }
+      else {
+        out.push({ raw: text.slice(start, i), line: lineNo, eofNext: false });
+        lineNo += 1; inSgl = false; inComment = false; onlyHws = true; start = i + 1;
+      }
+    } else if (inComment) {
+      continue;
+    } else if (inDbl) {
+      if (ch === "\\") {
+        if (i + 1 < text.length && text[i + 1] !== "\r" && text[i + 1] !== "\n") {
+          if (text[i + 1] === "\u2028" || text[i + 1] === "\u2029") pending += 1;
+          i += 1;
+        }
+      } else if (ch === '"') inDbl = false;
+    } else if (inSgl) {
+      if (ch === "'") { if (text[i + 1] === "'") i += 1; else inSgl = false; }
+    } else if (onlyHws && ch === "#") {
+      inComment = true; onlyHws = false;
+    } else if (ch === '"') {
+      inDbl = true; onlyHws = false;
+    } else if (ch === "'") {
+      inSgl = true; onlyHws = false;
+    } else if (ch !== " " && ch !== "\t") {
+      onlyHws = false;
+    }
+  }
+  out.push({ raw: text.slice(start), line: lineNo, eofNext: true });
+  return out;
+}
+
 function parseAnchoredKV(src: string, clean: boolean): AnchoredKV | null {
   const a0 = skipHws(src, 0);
   let p = skipWs(src, 0);
   if (p >= src.length) return null;
-  let hasStructPrefix = false, hasOpenBrace = false, asciiLead = a0 === p, jsonPrefix = a0 === p;
+  let hasOpenBrace = false, hadBullet = false, hadExport = false, asciiLead = a0 === p, bulletAscii = a0 === p, jsonPrefix = a0 === p;
   if (src[p] === "#") {
     if (clean && a0 === p) return null;
     while (p < src.length && src[p] === "#") p += 1;
     p = skipWs(src, p);
-    asciiLead = false; jsonPrefix = false;
+    asciiLead = false; bulletAscii = false; jsonPrefix = false;
   }
   while (p < src.length && src[p] === "-" && p + 1 < src.length && (src[p + 1] === " " || src[p + 1] === "\t")) {
-    hasStructPrefix = true; asciiLead = false; jsonPrefix = false; p = skipWs(src, p + 1);
-  }
-  if (p < src.length && src[p] === "{") {
-    hasStructPrefix = true; hasOpenBrace = true; asciiLead = false;
+    hadBullet = true; asciiLead = false; jsonPrefix = false;
     const a = skipHws(src, p + 1);
     p = skipWs(src, p + 1);
-    jsonPrefix = jsonPrefix && a === p;
+    bulletAscii = bulletAscii && a === p;
   }
-  if (!hasStructPrefix && src.startsWith("export", p) && p + 6 < src.length && /\p{White_Space}/u.test(src[p + 6]!)) {
+  if (p < src.length && src[p] === "{") {
+    hasOpenBrace = true; asciiLead = false;
+    const a = skipHws(src, p + 1);
+    p = skipWs(src, p + 1);
+    jsonPrefix = (hadBullet ? bulletAscii : jsonPrefix) && a === p;
+  }
+  if (!hadBullet && !hasOpenBrace && src.startsWith("export", p) && p + 6 < src.length && /\p{White_Space}/u.test(src[p + 6]!)) {
     const nx = skipWs(src, p + 6);
     if (nx < src.length && src[nx] !== ":" && src[nx] !== "=") {
-      p = nx; asciiLead = false; jsonPrefix = false;
+      p = nx; hadExport = true; asciiLead = false; jsonPrefix = false;
     }
   }
   if (p >= src.length) return null;
@@ -290,41 +360,48 @@ function parseAnchoredKV(src: string, clean: boolean): AnchoredKV | null {
   if (op >= src.length) return null;
   const oc = src[op]!;
   if (oc === ":") {
-    if (!quoted && src[op + 1] === ":") {
+    if (!quoted && !hadExport && !hadBullet && !hasOpenBrace && src[op + 1] === ":") {
       let endC = op + 1;
       while (endC < src.length && src[endC] === ":") endC += 1;
-      if (clean && endC === op + 2 && op === rawEnd && SHELL_VAR_RE.test(name) && !AUTH_HEADER_RE.test(name) && endC < src.length && /[A-Za-z_]/u.test(src[endC]!)) {
+      const rhs = skipHws(src, endC);
+      if (clean && endC === op + 2 && skipHws(src, rawEnd) === op && NS_IDENT_RE.test(name) && !AUTH_HEADER_RE.test(name) && rhs < src.length && /[\p{ID_Start}_]/u.test(src[rhs]!)) {
         return null;
       }
     }
-    const jsonKey = jsonPrefix && isDbl && skipHws(src, rawEnd) === op && !/[\u0000-\u001f]/u.test(name);
-    return { name, keyStart: p, kEnd: rawEnd, sepPos: op, isColon: true, quoted, isDbl, jsonKey, asciiLead, hasOpenBrace };
+    const jsonKey = jsonPrefix && isDbl && skipHws(src, rawEnd) === op && isValidJsonStringContent(name);
+    return { name, keyStart: p, kEnd: rawEnd, sepPos: op, isColon: true, quoted, isDbl, jsonKey, asciiLead, hasOpenBrace, hadBullet };
   }
   if (oc === "<" || oc === ">") {
     if (src[op + 1] !== "=") return null;
-    if (clean && src[op + 2] !== "=") return null;
-    return { name, keyStart: p, kEnd: rawEnd, sepPos: op + 1, isColon: false, quoted, isDbl, jsonKey: false, asciiLead, hasOpenBrace };
+    if (clean && !hadExport && src[op + 2] !== "=") return null;
+    return { name, keyStart: p, kEnd: rawEnd, sepPos: op + 1, isColon: false, quoted, isDbl, jsonKey: false, asciiLead, hasOpenBrace, hadBullet };
   }
   if (oc === "!" || oc === "~") {
     if (src[op + 1] !== "=") return null;
     const validCmp = oc === "!" ? !(src[op + 2] === "=" && src[op + 3] === "=") : src[op + 2] !== "=";
-    if (clean && validCmp) return null;
-    return { name, keyStart: p, kEnd: rawEnd, sepPos: op + 1, isColon: false, quoted, isDbl, jsonKey: false, asciiLead, hasOpenBrace };
+    if (clean && !hadExport && validCmp) return null;
+    return { name, keyStart: p, kEnd: rawEnd, sepPos: op + 1, isColon: false, quoted, isDbl, jsonKey: false, asciiLead, hasOpenBrace, hadBullet };
   }
   if (oc === "=") {
-    if (clean && op + 1 < src.length && (src[op + 1] === "=" || src[op + 1] === ">" || src[op + 1] === "~")) {
+    if (!quoted && op === rawEnd && name.length > 1 && (name[name.length - 1] === "!" || name[name.length - 1] === "~")) {
+      const last = name[name.length - 1]!;
+      const validCmp = last === "!" ? !(src[op + 1] === "=" && src[op + 2] === "=") : src[op + 1] !== "=";
+      if (clean && !hadExport && validCmp) return null;
+      return { name: name.slice(0, -1), keyStart: p, kEnd: rawEnd - 1, sepPos: op, isColon: false, quoted, isDbl, jsonKey: false, asciiLead, hasOpenBrace, hadBullet };
+    }
+    if (clean && !hadExport && op + 1 < src.length && (src[op + 1] === "=" || src[op + 1] === ">" || src[op + 1] === "~")) {
       const opLen = src[op + 1] === "=" && op + 2 < src.length && src[op + 2] === "=" ? 3 : 2, opEnd = op + opLen;
       const pv = op > 0 ? src[op - 1]! : "";
       if ((pv === " " || pv === "\t") && opEnd < src.length && (src[opEnd] === " " || src[opEnd] === "\t")) return null;
     }
-    return { name, keyStart: p, kEnd: rawEnd, sepPos: op, isColon: false, quoted, isDbl, jsonKey: false, asciiLead, hasOpenBrace };
+    return { name, keyStart: p, kEnd: rawEnd, sepPos: op, isColon: false, quoted, isDbl, jsonKey: false, asciiLead, hasOpenBrace, hadBullet };
   }
   return null;
 }
 
 function isSafeJsonValue(cand: string, isAuth: boolean): boolean {
-  if (isAuth && isPureAuth(cand)) return true;
-  if (cand === "{}" || cand === "[]" || cand === "null" || cand === "true" || cand === "false") return true;
+  if (isAuth && isPureAuth(cand, false)) return true;
+  if (EMPTY_CONTAINER_RE.test(cand) || cand === "null" || cand === "true" || cand === "false") return true;
   if (cand[0] === '"') {
     const inner = unwrapQuoted(cand);
     return inner !== null && (inner === "" || isPureRef(inner) || isSafeKeyword(inner));
@@ -332,19 +409,19 @@ function isSafeJsonValue(cand: string, isAuth: boolean): boolean {
   return false;
 }
 
-function tryWholeLineExempt(
-  lines: readonly string[], rawLines: readonly string[],
-  k: number, kv: AnchoredKV, isAuth: boolean, clean: boolean,
-): boolean {
+function tryWholeLineExempt(orig: string, eofNext: boolean, kv: AnchoredKV, isAuth: boolean, clean: boolean): boolean {
   if (!clean) return false;
-  const orig = lines[k]!;
   const afterRaw = trimHws(orig.slice(kv.sepPos + 1));
   if (afterRaw === "") {
-    return !kv.isColon && !kv.quoted && !kv.hasOpenBrace && kv.keyStart === 0 && SHELL_VAR_RE.test(kv.name) && kv.kEnd === kv.sepPos && kv.sepPos === orig.length - 1
-      && (k === lines.length - 1 || (k === lines.length - 2 && rawLines[k + 1] === ""));
+    return !kv.isColon && !kv.quoted && !kv.hasOpenBrace && kv.keyStart === 0 && SHELL_VAR_RE.test(kv.name) && kv.kEnd === kv.sepPos && kv.sepPos === orig.length - 1 && eofNext;
   }
   if (kv.hasOpenBrace) {
     if (!kv.isColon || !kv.jsonKey) return false;
+    if (kv.hadBullet) {
+      if (!afterRaw.endsWith("}")) return false;
+      const closed = trimHws(afterRaw.slice(0, -1));
+      return isJsonCommaVal(closed) && isSafeJsonValue(closed, isAuth);
+    }
     const base = afterRaw.endsWith(",") ? trimHws(afterRaw.slice(0, -1)) : afterRaw;
     let jsonCand = isJsonCommaVal(base) ? base : "";
     if (jsonCand === "" && base.endsWith("}")) {
@@ -361,14 +438,17 @@ function tryWholeLineExempt(
     }
     if (!hasColonWs) return isJsonCommaVal(afterRaw) && isSafeJsonValue(afterRaw, isAuth);
   }
-  if (!hasColonWs) {
-    const isHttpHeader = kv.isColon && !kv.quoted && kv.asciiLead && AUTH_HEADER_RE.test(kv.name) && kv.kEnd === kv.sepPos;
-    return isHttpHeader && isPureAuth(afterRaw);
+  const isHttpHeader = kv.isColon && !kv.quoted && kv.asciiLead && AUTH_HEADER_RE.test(kv.name) && kv.kEnd === kv.sepPos;
+  if (!hasColonWs) return isHttpHeader && isPureAuth(afterRaw, true);
+  if (kv.isColon && kv.isDbl) {
+    if (!isValidJsonStringContent(kv.name)) return false;
+    if (afterRaw.startsWith('"')) {
+      const inner = unwrapQuoted(afterRaw);
+      if (inner === null || !isValidJsonStringContent(inner)) return false;
+    }
   }
-  if (kv.isDbl && /[\u0000-\u001f]/u.test(kv.name)) return false;
-  if (afterRaw.startsWith('"') && /[\u0000-\u001f]/u.test(afterRaw)) return false;
-  if (isAuth && isPureAuth(afterRaw)) return true;
-  if (afterRaw === "{}" || afterRaw === "[]") return true;
+  if (isAuth && isPureAuth(afterRaw, isHttpHeader)) return true;
+  if (EMPTY_CONTAINER_RE.test(afterRaw)) return true;
   if (afterRaw[0] === '"' || afterRaw[0] === "'") {
     const inner = unwrapQuoted(afterRaw);
     return inner !== null && (inner === "" || isPureRef(inner) || isSafeKeyword(inner));
@@ -376,17 +456,17 @@ function tryWholeLineExempt(
   return isPureRef(afterRaw) || isSafeKeyword(afterRaw);
 }
 
-function scanKeyValues(lines: readonly string[], rawLines: readonly string[], add: (kind: string, line: number) => void): void {
-  for (let k = 0; k < lines.length; k++) {
-    const src = lines[k]!, clean = rawLines[k] === src;
+function scanKeyValues(text: string, add: (kind: string, line: number) => void): void {
+  for (const { raw, line, eofNext } of splitConfigLines(text)) {
+    const src = stripInvisible(raw), clean = raw === src;
     const kv = parseAnchoredKV(src, clean);
     if (!kv) continue;
     const dot = !kv.quoted ? kv.name.lastIndexOf(".") : -1;
     const authTarget = dot > 0 && MEMBER_CHAIN_RE.test(kv.name.slice(0, dot)) ? kv.name.slice(dot + 1) : kv.name;
     const isAuth = AUTH_NAME_RE.test(authTarget);
     if (!isAuth && !isSecretName(kv.name)) continue;
-    if (tryWholeLineExempt(lines, rawLines, k, kv, isAuth, clean)) continue;
-    add(isAuth ? authKindLabel(src.slice(kv.sepPos + 1)) : LITERAL_KIND, k + 1);
+    if (tryWholeLineExempt(src, eofNext, kv, isAuth, clean)) continue;
+    add(isAuth ? authKindLabel(src.slice(kv.sepPos + 1)) : LITERAL_KIND, line);
   }
 }
 
@@ -394,6 +474,6 @@ export function findSecrets(text: string): SecretFinding[] {
   const rawLines = text.split(/\r\n?|\n|\u2028|\u2029/gu), lines = rawLines.map(stripInvisible);
   const findings: SecretFinding[] = [], seen = new Set<string>();
   const add = (kind: string, line: number) => { const key = `${line}\0${kind}`; if (!seen.has(key)) { seen.add(key); findings.push({ kind, line }); } };
-  scanPatternsAndJwts(lines, add); scanUrls(lines, rawLines, add); scanKeyValues(lines, rawLines, add);
+  scanPatternsAndJwts(lines, add); scanUrls(lines, rawLines, add); scanKeyValues(text, add);
   return findings.sort((a, b) => a.line - b.line);
 }
