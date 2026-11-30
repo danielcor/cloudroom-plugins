@@ -332,6 +332,7 @@ describe("config and HTTP key/value scanner", () => {
       "token :: 𐐀()",
       "client#token: $TOKEN",
       "client'token: $TOKEN",
+      'token == "a\u2028b"',
     ];
     for (const s of safe) expect(findSecrets(s), s).toEqual([]);
   });
@@ -485,6 +486,30 @@ describe("config and HTTP key/value scanner", () => {
       "\u00a0token: $TOKEN",
       "export\u00a0TOKEN=$TOKEN",
       "- \u00a0token: $TOKEN",
+      '{\u200B"token\u2028":"sample"}',
+      '{\u200B"token\u2028":"$TOKEN"}',
+      '{"token\u2028":"\u200B$TOKEN"}',
+      '{"token\u2028":"$TOKEN"}\u200B',
+      '{"token\u2028":\u2028"sample"}',
+      '{\u200B"token\u2028": "a\u2029b"}',
+      '  \u200B"token\u2028": "sample"',
+      '-\u200B "token\u2028": "sample"',
+      'export\u200B "token\u2028"="sample"',
+      '\u200B# "token\u2028": "sample"',
+      '\u00a0# "token\u2028": "sample"',
+      'token == "a\u2028b"\u200B',
+      "token !=\u00a0sample",
+      "token == \u00a0sample",
+      "token !== \u00a0sample",
+      "token <= \u00a0sample",
+      "token >= \u00a0sample",
+      "token ~= \u00a0sample",
+      "token!=\u00a0sample",
+      "token!==\u00a0sample",
+      "token~=\u00a0sample",
+      "token === \u00a0sample",
+      "token => \u00a0sample",
+      "token =~ \u00a0sample",
     ];
     for (const s of flagged) expect(findSecrets(s), s).toEqual([{ kind: LITERAL_KIND, line: 1 }]);
 
@@ -501,6 +526,22 @@ describe("config and HTTP key/value scanner", () => {
     expect(findSecrets('LABEL=2" fitting\u2028TOKEN=sample')).toEqual([{ kind: LITERAL_KIND, line: 2 }]);
     expect(findSecrets('foo: "unclosed\u2028TOKEN=sample')).toEqual([{ kind: LITERAL_KIND, line: 2 }]);
     expect(findSecrets('{"token\u2028":"sample"} "unclosed\u2028TOKEN=sample')).toEqual([
+      { kind: LITERAL_KIND, line: 1 },
+      { kind: LITERAL_KIND, line: 3 },
+    ]);
+    expect(findSecrets('LABEL=2 " fitting\u2028TOKEN="sample"')).toEqual([{ kind: LITERAL_KIND, line: 2 }]);
+    expect(findSecrets('LABEL="unclosed\u2028TOKEN="sample"')).toEqual([{ kind: LITERAL_KIND, line: 2 }]);
+    expect(findSecrets('{"label": "unclosed\u2028"token": "sample"}')).toEqual([{ kind: LITERAL_KIND, line: 2 }]);
+    expect(findSecrets('"unclosed\u2028TOKEN="sample"')).toEqual([{ kind: LITERAL_KIND, line: 2 }]);
+    expect(findSecrets('LABEL="ok" "unclosed\u2028TOKEN="sample"')).toEqual([{ kind: LITERAL_KIND, line: 2 }]);
+    expect(findSecrets('echo "hello\u2028TOKEN="sample"')).toEqual([{ kind: LITERAL_KIND, line: 2 }]);
+    expect(findSecrets('token == "a\u2028TOKEN="sample"')).toEqual([{ kind: LITERAL_KIND, line: 2 }]);
+    expect(findSecrets('TOKEN=$TOKEN\u200B\u2028TOKEN=$TOKEN')).toEqual([{ kind: LITERAL_KIND, line: 1 }]);
+    expect(findSecrets('{"token\u2028": "a\u2029b"}\u2028TOKEN=sample')).toEqual([
+      { kind: LITERAL_KIND, line: 1 },
+      { kind: LITERAL_KIND, line: 4 },
+    ]);
+    expect(findSecrets('{"token\u2028": "unclosed\u2028SECRET="sample"}')).toEqual([
       { kind: LITERAL_KIND, line: 1 },
       { kind: LITERAL_KIND, line: 3 },
     ]);
@@ -634,6 +675,9 @@ describe("adversarial linear-time O(n) scaling", () => {
       "- ".repeat(20_000) + "token: sample",
       '"' + "\\\\".repeat(25_000) + '":sample',
       '{"token": {' + " ".repeat(50_000) + "}}",
+      'a: "' + "\u2028".repeat(20_000),
+      ('a: "' + "x\u2028").repeat(10_000),
+      '"' + "\u2028".repeat(20_000),
     ];
     for (const p of probes) {
       const t0 = performance.now();

@@ -77,7 +77,9 @@ const isAlnumCode = (c: number): boolean => (c >= 65 && c <= 90) || (c >= 97 && 
 const skipHws = (s: string, i: number): number => { while (i < s.length && (s[i] === " " || s[i] === "\t")) i += 1; return i; };
 const rskipHws = (s: string, i: number, min: number): number => { while (i >= min && (s[i] === " " || s[i] === "\t")) i -= 1; return i; };
 const trimHws = (s: string): string => { const a = skipHws(s, 0); return s.slice(a, rskipHws(s, s.length - 1, a) + 1); };
-const skipWs = (s: string, i: number): number => { while (i < s.length && /\p{White_Space}/u.test(s[i]!)) i += 1; return i; };
+const skipWs = (s: string, i: number, end = s.length): number => { while (i < end && /\p{White_Space}/u.test(s[i]!)) i += 1; return i; };
+const skipHwsTo = (s: string, i: number, end: number): number => { while (i < end && (s[i] === " " || s[i] === "\t")) i += 1; return i; };
+const hasAsciiAfter = (s: string, i: number, requireOne: boolean): boolean => { const h = skipHws(s, i); return h === skipWs(s, i) && (!requireOne || h > i); };
 const isJsonWsByte = (b: number): boolean => b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d;
 interface AnchoredKV { name: string; keyStart: number; kEnd: number; sepPos: number; isColon: boolean; quoted: boolean; isDbl: boolean; jsonKey: boolean; asciiLead: boolean; asciiWs: boolean; hasOpenBrace: boolean; hadBullet: boolean; failClosed: boolean; }
 
@@ -214,11 +216,11 @@ function scanUrls(lines: readonly string[], rawLines: readonly string[], add: (k
   }
 }
 
-function advanceQuotedEnd(s: string, start: number): number {
+function advanceQuotedEnd(s: string, start: number, end = s.length): number {
   const q = s[start]!;
-  for (let i = start + 1; i < s.length; ) {
+  for (let i = start + 1; i < end; ) {
     if (q === "'") {
-      if (s[i] === "'") { if (s[i + 1] === "'") { i += 2; continue; } return i + 1; }
+      if (s[i] === "'") { if (i + 1 < end && s[i + 1] === "'") { i += 2; continue; } return i + 1; }
       i += 1;
     } else {
       if (s[i] === "\\") { i += 2; continue; }
@@ -276,60 +278,132 @@ function isPureAuth(raw: string, allowSchemeLabel = false): boolean {
   return col > 0 && isStrictRef(trimHws(m[2]!).slice(0, col)) && isStrictRef(trimHws(m[2]!).slice(col + 1));
 }
 
-function splitConfigLines(text: string): Array<{ raw: string; line: number; eofNext: boolean }> {
-  const out: Array<{ raw: string; line: number; eofNext: boolean }> = [];
-  const emitTail = (segStart: number, segEnd: number, baseLine: number, totalPending: number, splitAt: number, dblPending: number, finalEof: boolean) => {
-    if (splitAt < 0) { out.push({ raw: text.slice(segStart, segEnd), line: baseLine, eofNext: finalEof }); return; }
-    out.push({ raw: text.slice(segStart, splitAt), line: baseLine, eofNext: false });
-    const tailParts = text.slice(splitAt + 1, segEnd).split(/\u2028|\u2029/gu);
-    const tailBase = baseLine + (totalPending - dblPending) + 1;
-    for (let j = 0; j < tailParts.length; j++) out.push({ raw: tailParts[j]!, line: tailBase + j, eofNext: finalEof && j === tailParts.length - 1 });
-  };
-  let start = 0, lineNo = 1, pending = 0, dblPending = 0, dblSplitAt = -1;
-  let inDbl = false, inSgl = false, inComment = false, onlyHws = true, canQuote = true;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i]!;
-    if (ch === "\r" || ch === "\n") {
-      const nlEnd = ch === "\r" && text[i + 1] === "\n" ? i + 2 : i + 1;
-      emitTail(start, i, lineNo, pending, inDbl ? dblSplitAt : -1, dblPending, nlEnd === text.length);
-      lineNo += 1 + pending; pending = 0; dblPending = 0; dblSplitAt = -1;
-      inDbl = false; inSgl = false; inComment = false; onlyHws = true; canQuote = true;
-      i = nlEnd - 1; start = nlEnd;
-    } else if (ch === "\u2028" || ch === "\u2029") {
-      if (inDbl) {
-        if (dblSplitAt < 0) dblSplitAt = i;
-        pending += 1; dblPending += 1;
-      } else {
-        out.push({ raw: text.slice(start, i), line: lineNo, eofNext: false });
-        lineNo += 1 + pending; pending = 0; dblPending = 0; dblSplitAt = -1;
-        inSgl = false; inComment = false; onlyHws = true; canQuote = true; start = i + 1;
-      }
-    } else if (inComment) {
-      continue;
-    } else if (inDbl) {
-      if (ch === "\\") {
-        if (i + 1 < text.length && text[i + 1] !== "\r" && text[i + 1] !== "\n") {
-          if (text[i + 1] === "\u2028" || text[i + 1] === "\u2029") {
-            if (dblSplitAt < 0) dblSplitAt = i + 1;
-            pending += 1; dblPending += 1;
-          }
-          i += 1;
-        }
-      } else if (ch === '"') { inDbl = false; dblPending = 0; dblSplitAt = -1; canQuote = false; }
-    } else if (inSgl) {
-      if (ch === "'") { if (text[i + 1] === "'") i += 1; else { inSgl = false; canQuote = false; } }
-    } else if (onlyHws && ch === "#") {
-      inComment = true; onlyHws = false; canQuote = false;
-    } else if (canQuote && ch === '"') {
-      inDbl = true; dblPending = 0; dblSplitAt = -1; onlyHws = false; canQuote = false;
-    } else if (canQuote && ch === "'") {
-      inSgl = true; onlyHws = false; canQuote = false;
-    } else {
-      if (ch !== " " && ch !== "\t") onlyHws = false;
-      canQuote = ch === " " || ch === "\t" || ch === "{" || ch === ":" || ch === "=" || ch === "," || ch === "[" || /\p{White_Space}/u.test(ch);
-    }
+function partOf(partEnd: readonly number[], idx: number, lo: number): number {
+  let hi = partEnd.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (partEnd[mid]! < idx) lo = mid + 1;
+    else hi = mid;
   }
-  emitTail(start, text.length, lineNo, pending, inDbl ? dblSplitAt : -1, dblPending, true);
+  return lo;
+}
+
+function splitConfigLines(text: string): Array<{ src: string; clean: boolean; line: number; eofNext: boolean }> {
+  const out: Array<{ src: string; clean: boolean; line: number; eofNext: boolean }> = [];
+  let lineNo = 1;
+  for (let physStart = 0; ; ) {
+    let nl = physStart;
+    while (nl < text.length && text[nl] !== "\r" && text[nl] !== "\n") nl += 1;
+    const hasNl = nl < text.length;
+    const nlEnd = hasNl ? (text[nl] === "\r" && text[nl + 1] === "\n" ? nl + 2 : nl + 1) : text.length;
+    const physEof = nlEnd === text.length;
+    const physRaw = text.slice(physStart, nl);
+    if (!physRaw.includes("\u2028") && !physRaw.includes("\u2029")) {
+      const src = stripInvisible(physRaw);
+      out.push({ src, clean: src === physRaw, line: lineNo, eofNext: physEof });
+      lineNo += 1;
+    } else {
+      const chunks: string[] = [], partStart: number[] = [], partEnd: number[] = [], dirtyPrefix: number[] = [0];
+      let normLen = 0;
+      for (let rStart = 0; ; ) {
+        let sep = rStart;
+        while (sep < physRaw.length && physRaw[sep] !== "\u2028" && physRaw[sep] !== "\u2029") sep += 1;
+        const rawPart = physRaw.slice(rStart, sep), normPart = stripInvisible(rawPart);
+        dirtyPrefix.push(dirtyPrefix[dirtyPrefix.length - 1]! + (normPart !== rawPart ? 1 : 0));
+        partStart.push(normLen);
+        normLen += normPart.length;
+        partEnd.push(normLen);
+        chunks.push(normPart);
+        if (sep >= physRaw.length) break;
+        chunks.push(physRaw[sep]!);
+        normLen += 1;
+        rStart = sep + 1;
+      }
+      const norm = chunks.join(""), lastPart = partEnd.length - 1;
+      const findEndPart = (a: number): number => {
+        const lim = partEnd[a]!;
+        const a0 = skipHwsTo(norm, partStart[a]!, lim);
+        let p = skipWs(norm, partStart[a]!, lim);
+        if (p >= lim) return a;
+        if (norm[p] === "#") {
+          if (dirtyPrefix[a + 1] === dirtyPrefix[a] && a0 === p) return a;
+          while (p < lim && norm[p] === "#") p += 1;
+          p = skipWs(norm, p, lim);
+        }
+        let hadBullet = false, hasOpenBrace = false;
+        while (p < lim && norm[p] === "-" && p + 1 < lim && (norm[p + 1] === " " || norm[p + 1] === "\t")) {
+          hadBullet = true;
+          p = skipWs(norm, p + 1, lim);
+        }
+        if (p < lim && norm[p] === "{") {
+          hasOpenBrace = true;
+          p = skipWs(norm, p + 1, lim);
+        }
+        if (!hadBullet && !hasOpenBrace && norm.startsWith("export", p) && p + 6 < lim && /\p{White_Space}/u.test(norm[p + 6]!)) {
+          const nx = skipWs(norm, p + 6, lim);
+          if (nx < lim && norm[nx] !== ":" && norm[nx] !== "=") p = nx;
+        }
+        if (p >= lim) return a;
+        let kEnd: number, curPart = a;
+        const ch = norm[p]!;
+        if (ch === '"') {
+          kEnd = advanceQuotedEnd(norm, p);
+          if (kEnd < 0 || kEnd - p <= 2) return a;
+          curPart = partOf(partEnd, kEnd, a);
+        } else if (ch === "'") {
+          kEnd = advanceQuotedEnd(norm, p, lim);
+          if (kEnd < 0 || kEnd - p <= 2) return a;
+        } else {
+          let q = p;
+          while (q < lim && !UNQUOTED_KEY_STOP_RE.test(norm[q]!)) q += 1;
+          if (q === p) return a;
+          kEnd = q;
+        }
+        const opLim = partEnd[curPart]!;
+        const op = skipWs(norm, kEnd, opLim);
+        if (op >= opLim) return a;
+        const oc = norm[op]!;
+        let valPos: number, isColon = false;
+        if (oc === ":") {
+          isColon = true;
+          valPos = op + 1;
+        } else if (oc === "=") {
+          const nx = op + 1 < opLim ? norm[op + 1] : "";
+          valPos = nx === "=" || nx === ">" || nx === "~"
+            ? (nx === "=" && op + 2 < opLim && norm[op + 2] === "=" ? op + 3 : op + 2)
+            : op + 1;
+        } else if ((oc === "<" || oc === ">" || oc === "!" || oc === "~") && op + 1 < opLim && norm[op + 1] === "=") {
+          valPos = oc === "!" && op + 2 < opLim && norm[op + 2] === "=" ? op + 3 : op + 2;
+        } else {
+          return a;
+        }
+        const v = skipWs(norm, valPos, opLim);
+        if (v >= opLim || norm[v] !== '"') return curPart;
+        const vEnd = advanceQuotedEnd(norm, v);
+        if (vEnd < 0) return curPart;
+        const valPart = partOf(partEnd, vEnd, curPart);
+        if (valPart === curPart) return curPart;
+        const valLim = partEnd[valPart]!;
+        let t = skipWs(norm, vEnd, valLim);
+        if (hasOpenBrace && t < valLim && norm[t] === "}") t = skipWs(norm, t + 1, valLim);
+        if (isColon && t < valLim && norm[t] === ",") t = skipWs(norm, t + 1, valLim);
+        return t === valLim ? valPart : curPart;
+      };
+      for (let a = 0; a <= lastPart; ) {
+        const endPart = findEndPart(a);
+        out.push({
+          src: norm.slice(partStart[a]!, partEnd[endPart]!),
+          clean: dirtyPrefix[endPart + 1] === dirtyPrefix[a],
+          line: lineNo + a,
+          eofNext: endPart === lastPart && physEof,
+        });
+        a = endPart + 1;
+      }
+      lineNo += lastPart + 1;
+    }
+    if (!hasNl) break;
+    physStart = nlEnd;
+  }
   return out;
 }
 
@@ -395,26 +469,26 @@ function parseAnchoredKV(src: string, clean: boolean): AnchoredKV | null {
   }
   if (oc === "<" || oc === ">") {
     if (src[op + 1] !== "=") return null;
-    if (clean && asciiWs && !hadExport && src[op + 2] !== "=") return null;
+    if (clean && asciiWs && !hadExport && src[op + 2] !== "=" && hasAsciiAfter(src, op + 2, false)) return null;
     return { name, keyStart: p, kEnd: rawEnd, sepPos: op + 1, isColon: false, quoted, isDbl, jsonKey: false, asciiLead, asciiWs, hasOpenBrace, hadBullet, failClosed: true };
   }
   if (oc === "!" || oc === "~") {
     if (src[op + 1] !== "=") return null;
-    const validCmp = oc === "!" ? !(src[op + 2] === "=" && src[op + 3] === "=") : src[op + 2] !== "=";
-    if (clean && asciiWs && !hadExport && validCmp) return null;
+    const opEnd = op + (oc === "!" && src[op + 2] === "=" ? 3 : 2);
+    if (clean && asciiWs && !hadExport && src[opEnd] !== "=" && hasAsciiAfter(src, opEnd, false)) return null;
     return { name, keyStart: p, kEnd: rawEnd, sepPos: op + 1, isColon: false, quoted, isDbl, jsonKey: false, asciiLead, asciiWs, hasOpenBrace, hadBullet, failClosed: true };
   }
   if (oc === "=") {
     if (!quoted && op === rawEnd && name.length > 1 && (name[name.length - 1] === "!" || name[name.length - 1] === "~")) {
       const last = name[name.length - 1]!;
-      const validCmp = last === "!" ? !(src[op + 1] === "=" && src[op + 2] === "=") : src[op + 1] !== "=";
-      if (clean && asciiWs && !hadExport && validCmp) return null;
+      const opEnd = op + (last === "!" && src[op + 1] === "=" ? 2 : 1);
+      if (clean && asciiWs && !hadExport && src[opEnd] !== "=" && hasAsciiAfter(src, opEnd, false)) return null;
       return { name: name.slice(0, -1), keyStart: p, kEnd: rawEnd - 1, sepPos: op, isColon: false, quoted, isDbl, jsonKey: false, asciiLead, asciiWs, hasOpenBrace, hadBullet, failClosed: true };
     }
     if (clean && asciiWs && !hadExport && op + 1 < src.length && (src[op + 1] === "=" || src[op + 1] === ">" || src[op + 1] === "~")) {
       const opLen = src[op + 1] === "=" && op + 2 < src.length && src[op + 2] === "=" ? 3 : 2, opEnd = op + opLen;
       const pv = op > 0 ? src[op - 1]! : "";
-      if ((pv === " " || pv === "\t") && opEnd < src.length && (src[opEnd] === " " || src[opEnd] === "\t")) return null;
+      if ((pv === " " || pv === "\t") && hasAsciiAfter(src, opEnd, true)) return null;
     }
     return { name, keyStart: p, kEnd: rawEnd, sepPos: op, isColon: false, quoted, isDbl, jsonKey: false, asciiLead, asciiWs, hasOpenBrace, hadBullet, failClosed: false };
   }
@@ -479,8 +553,7 @@ function tryWholeLineExempt(orig: string, eofNext: boolean, kv: AnchoredKV, isAu
 }
 
 function scanKeyValues(text: string, add: (kind: string, line: number) => void): void {
-  for (const { raw, line, eofNext } of splitConfigLines(text)) {
-    const src = stripInvisible(raw), clean = raw === src;
+  for (const { src, clean, line, eofNext } of splitConfigLines(text)) {
     const kv = parseAnchoredKV(src, clean);
     if (!kv) continue;
     const dot = !kv.quoted ? kv.name.lastIndexOf(".") : -1;
