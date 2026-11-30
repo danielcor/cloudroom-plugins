@@ -1,15 +1,35 @@
 import { stripInvisible } from "./never-edit.js";
 
 /**
- * PR 1A-2a: high-signal, strictly linear-time O(n) fail-closed secret scanner.
- * Scope: secret key-name classification (`isSecretName`), pure reference
- * validation (`referenceLiteral`), 7 independent literal token patterns,
- * standalone base64url-delimited JWTs, and RFC-3986 token-delimited URL
- * credentials (`scheme://user:pass@host`).
- * Excluded or deferred: key/value assignment scanning (`KEY=val`, `key: val`),
- * `Authorization` header key/value scanning, CLI flags, mid-token hyphen-glued
- * JWT prefixes (`prefix-eyJ...`), cross-detector Bearer masking, quotes/spaces
- * inside URL userinfo, nested template/shell quoting in URLs, and tab-split URLs.
+ * PR 1A-2b (config + HTTP): high-signal, strictly linear-time O(n) fail-closed
+ * secret scanner. Includes PR 1A-2a (`isSecretName`, `referenceLiteral`, 7
+ * literal patterns, standalone base64url JWTs, RFC-3986 token-delimited URL
+ * credentials `scheme://user:pass@host`) plus single-line declaration-anchored
+ * config & HTTP key/value scanning (`scanKeyValues`) for `.env`, YAML, JSON,
+ * TOML, INI/`.properties`, and HTTP `Authorization` / `Proxy-Authorization`
+ * headers: optional YAML `- ` bullets, optional leading JSON `{`, or optional
+ * `.env` `export`, followed by a double-quoted (`"` with `\` escapes),
+ * YAML/TOML single-quoted (`'` literal, doubled `''` only, no `\` escapes), or
+ * unquoted whitespace-free key (including dotted config keys such as
+ * `headers.Authorization`) and `:` or `=`. Safe whole-line exemptions cover
+ * pure refs, HTTP `Authorization` / `Proxy-Authorization` pure auth refs
+ * (with or without space after `:`), ASCII scalar keywords, empty `""`/`''`/
+ * `{}`/`[]`, RFC-8259 JSON double-quoted members (no raw U+0000..U+001F in
+ * double-quoted keys/values; optional trailing `,` or matching `{...}`), and
+ * bare `KEY=` at EOF; clean ASCII-indented `#` comments, clean spaced
+ * comparisons/arrows (` == ` / ` === ` / ` =~ ` / ` => `, `!=` / `!==` / `<=` /
+ * `>=` / `~=`), and clean non-header `::` namespaces are skipped. Any stripped
+ * invisible char on a line disables all skips and exemptions there.
+ * Out of scope / deferred (PR 1A-2c or ignored outside line anchor): language
+ * code declarations (`const`/`let`/`var`/`readonly`/`local`), bracket indexing
+ * (`obj["k"]`), JS/Python `\'` single-quote escapes, backtick quotes, unquoted
+ * multi-word keys / statement headers (`return token = ...`, `if token:`),
+ * compound/Make operators (`:=`/`::=`/`+=`/`||=`/`&&=`/`??=`/`?=`/`.=`),
+ * TS `?`/`!` suffixes, chained/mid-line assignments (`FOO=1 TOKEN=sample`),
+ * multi-pair objects on one line, short generic URL query params, inline `#`
+ * or `//` / block comments, cross-line indentation lookahead, CLI flags
+ * (`--token sample`), escape decoding, hyphen-glued JWTs, cross-detector
+ * Bearer masking, quoted/spaced URL userinfo, and tab-split URLs.
  */
 export interface SecretFinding { kind: string; line: number; }
 export const LITERAL_KIND = "literal value for a secret-named key";
@@ -35,11 +55,22 @@ const BRACE_VAR_RE = /^\$\{[A-Za-z_][A-Za-z0-9_]*\}$/u;
 const PCT_VAR_RE = /^%[A-Za-z_][A-Za-z0-9_]*%$/u;
 const TEMPLATE_INNER_RE = /^\.?[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_][A-Za-z0-9_-]*|\[(?:"[A-Za-z0-9_.-]+"|'[A-Za-z0-9_.-]+')\])*$/u;
 const JWT_RUN_RE = /[A-Za-z0-9_.-]{18,}/gu;
+const SCALAR_KEYWORDS = new Set(["null", "nil", "none", "true", "false", "undefined", "on", "off", "yes", "no", "~"]);
+const SHELL_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]*$/u;
+const AUTH_NAME_RE = /^(?:[Pp][Rr][Oo][Xx][Yy][_-])?[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]$/u;
+const AUTH_HEADER_RE = /^(?:[Pp][Rr][Oo][Xx][Yy]-)?[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]$/u;
+const AUTH_SCHEME_RE = /^([Bb][Ee][Aa][Rr][Ee][Rr]|[Bb][Aa][Ss][Ii][Cc]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][_-]?[Kk][Ee][Yy]|[Bb][Oo][Tt]|[Dd][Ii][Gg][Ee][Ss][Tt]|[Oo][Aa][Uu][Tt][Hh]2?|[Ss][Ss][Ww][Ss]|[Nn][Tt][Ll][Mm]|[Nn][Ee][Gg][Oo][Tt][Ii][Aa][Tt][Ee]|[Hh][Oo][Bb][Aa]|[Mm][Uu][Tt][Uu][Aa][Ll])[ \t]+([\s\S]+)$/u;
+const AUTH_LABEL_RE = /^(?:[Bb][Ee][Aa][Rr][Ee][Rr]|[Bb][Aa][Ss][Ii][Cc]|[Dd][Ii][Gg][Ee][Ss][Tt]|[Oo][Aa][Uu][Tt][Hh]2?|[Nn][Tt][Ll][Mm]|[Nn][Ee][Gg][Oo][Tt][Ii][Aa][Tt][Ee]|[Hh][Oo][Bb][Aa]|[Mm][Uu][Tt][Uu][Aa][Ll])$/u;
+const MEMBER_CHAIN_RE = /^[\p{ID_Start}_$][\p{ID_Continue}$-]*(?:\.[\p{ID_Start}_$][\p{ID_Continue}$-]*)*$/u;
+const UNQUOTED_KEY_STOP_RE = /[\p{White_Space}\p{Cc}:#[\]{}=,;"'`()<>!~]/u;
 
 const isAlnumCode = (c: number): boolean => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57);
 const skipHws = (s: string, i: number): number => { while (i < s.length && (s[i] === " " || s[i] === "\t")) i += 1; return i; };
 const rskipHws = (s: string, i: number, min: number): number => { while (i >= min && (s[i] === " " || s[i] === "\t")) i -= 1; return i; };
+const trimHws = (s: string): string => { const a = skipHws(s, 0); return s.slice(a, rskipHws(s, s.length - 1, a) + 1); };
+const skipWs = (s: string, i: number): number => { while (i < s.length && /\p{White_Space}/u.test(s[i]!)) i += 1; return i; };
 const isJsonWsByte = (b: number): boolean => b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d;
+interface AnchoredKV { name: string; keyStart: number; kEnd: number; sepPos: number; isColon: boolean; quoted: boolean; isDbl: boolean; jsonKey: boolean; asciiLead: boolean; hasOpenBrace: boolean; }
 
 export function isSecretName(name: string): boolean {
   const s = stripInvisible(name), words: string[] = [];
@@ -174,10 +205,195 @@ function scanUrls(lines: readonly string[], rawLines: readonly string[], add: (k
   }
 }
 
+function advanceQuotedEnd(s: string, start: number): number {
+  const q = s[start]!;
+  for (let i = start + 1; i < s.length; ) {
+    if (q === "'") {
+      if (s[i] === "'") { if (s[i + 1] === "'") { i += 2; continue; } return i + 1; }
+      i += 1;
+    } else {
+      if (s[i] === "\\") { i += 2; continue; }
+      if (s[i] === q) return i + 1;
+      i += 1;
+    }
+  }
+  return -1;
+}
+
+const unwrapQuoted = (v: string): string | null => v.length >= 2 && (v[0] === '"' || v[0] === "'") && advanceQuotedEnd(v, 0) === v.length ? v.slice(1, -1) : null;
+const isSafeKeyword = (v: string): boolean => /^(?:[A-Za-z]+|~)$/u.test(v) && SCALAR_KEYWORDS.has(v.toLowerCase());
+const isJsonStr = (v: string): boolean => v.startsWith('"') && !/[\u0000-\u001f]/u.test(v) && unwrapQuoted(v) !== null;
+const isJsonCommaVal = (v: string): boolean => isJsonStr(v) || v === "null" || v === "true" || v === "false" || v === "{}" || v === "[]";
+const isBearerVal = (s: string): boolean => {
+  const v = trimHws(s);
+  let w = v;
+  if (w.endsWith(",")) w = trimHws(w.slice(0, -1));
+  if (w.endsWith("}")) w = trimHws(w.slice(0, -1));
+  if (w.endsWith(",")) w = trimHws(w.slice(0, -1));
+  const u = unwrapQuoted(v) ?? (w !== v ? unwrapQuoted(w) : null);
+  return /^[Bb][Ee][Aa][Rr][Ee][Rr][ \t]+/u.test(trimHws(u ?? v));
+};
+const authKindLabel = (val: string): string => (isBearerVal(val) ? "bearer token" : "Authorization header");
+
+function isPureAuth(raw: string): boolean {
+  const v = trimHws(raw), q = unwrapQuoted(v);
+  if (v !== "" && (v[0] === '"' || v[0] === "'") && q === null) return false;
+  const rawInner = q ?? v, inner = trimHws(rawInner);
+  if (inner === "" || AUTH_LABEL_RE.test(inner) || isPureRef(rawInner)) return true;
+  const m = AUTH_SCHEME_RE.exec(inner);
+  if (!m) return false;
+  if (isPureRef(m[2]!)) return true;
+  const col = /^[Bb][Aa][Ss][Ii][Cc]$/u.test(m[1]!) ? trimHws(m[2]!).indexOf(":") : -1;
+  return col > 0 && isStrictRef(trimHws(m[2]!).slice(0, col)) && isStrictRef(trimHws(m[2]!).slice(col + 1));
+}
+
+function parseAnchoredKV(src: string, clean: boolean): AnchoredKV | null {
+  const a0 = skipHws(src, 0);
+  let p = skipWs(src, 0);
+  if (p >= src.length) return null;
+  let hasStructPrefix = false, hasOpenBrace = false, asciiLead = a0 === p, jsonPrefix = a0 === p;
+  if (src[p] === "#") {
+    if (clean && a0 === p) return null;
+    while (p < src.length && src[p] === "#") p += 1;
+    p = skipWs(src, p);
+    asciiLead = false; jsonPrefix = false;
+  }
+  while (p < src.length && src[p] === "-" && p + 1 < src.length && (src[p + 1] === " " || src[p + 1] === "\t")) {
+    hasStructPrefix = true; asciiLead = false; jsonPrefix = false; p = skipWs(src, p + 1);
+  }
+  if (p < src.length && src[p] === "{") {
+    hasStructPrefix = true; hasOpenBrace = true; asciiLead = false;
+    const a = skipHws(src, p + 1);
+    p = skipWs(src, p + 1);
+    jsonPrefix = jsonPrefix && a === p;
+  }
+  if (!hasStructPrefix && src.startsWith("export", p) && p + 6 < src.length && /\p{White_Space}/u.test(src[p + 6]!)) {
+    const nx = skipWs(src, p + 6);
+    if (nx < src.length && src[nx] !== ":" && src[nx] !== "=") {
+      p = nx; asciiLead = false; jsonPrefix = false;
+    }
+  }
+  if (p >= src.length) return null;
+  let name: string, rawEnd: number, quoted: boolean, isDbl: boolean;
+  const ch = src[p]!;
+  if (ch === '"' || ch === "'") {
+    const close = advanceQuotedEnd(src, p);
+    if (close < 0 || close - p <= 2) return null;
+    name = src.slice(p + 1, close - 1); rawEnd = close; quoted = true; isDbl = ch === '"';
+  } else {
+    let q = p;
+    while (q < src.length && !UNQUOTED_KEY_STOP_RE.test(src[q]!)) q += 1;
+    if (q === p) return null;
+    name = src.slice(p, q); rawEnd = q; quoted = false; isDbl = false;
+  }
+  const op = skipWs(src, rawEnd);
+  if (op >= src.length) return null;
+  const oc = src[op]!;
+  if (oc === ":") {
+    if (!quoted && src[op + 1] === ":") {
+      let endC = op + 1;
+      while (endC < src.length && src[endC] === ":") endC += 1;
+      if (clean && endC === op + 2 && op === rawEnd && SHELL_VAR_RE.test(name) && !AUTH_HEADER_RE.test(name) && endC < src.length && /[A-Za-z_]/u.test(src[endC]!)) {
+        return null;
+      }
+    }
+    const jsonKey = jsonPrefix && isDbl && skipHws(src, rawEnd) === op && !/[\u0000-\u001f]/u.test(name);
+    return { name, keyStart: p, kEnd: rawEnd, sepPos: op, isColon: true, quoted, isDbl, jsonKey, asciiLead, hasOpenBrace };
+  }
+  if (oc === "<" || oc === ">") {
+    if (src[op + 1] !== "=") return null;
+    if (clean && src[op + 2] !== "=") return null;
+    return { name, keyStart: p, kEnd: rawEnd, sepPos: op + 1, isColon: false, quoted, isDbl, jsonKey: false, asciiLead, hasOpenBrace };
+  }
+  if (oc === "!" || oc === "~") {
+    if (src[op + 1] !== "=") return null;
+    const validCmp = oc === "!" ? !(src[op + 2] === "=" && src[op + 3] === "=") : src[op + 2] !== "=";
+    if (clean && validCmp) return null;
+    return { name, keyStart: p, kEnd: rawEnd, sepPos: op + 1, isColon: false, quoted, isDbl, jsonKey: false, asciiLead, hasOpenBrace };
+  }
+  if (oc === "=") {
+    if (clean && op + 1 < src.length && (src[op + 1] === "=" || src[op + 1] === ">" || src[op + 1] === "~")) {
+      const opLen = src[op + 1] === "=" && op + 2 < src.length && src[op + 2] === "=" ? 3 : 2, opEnd = op + opLen;
+      const pv = op > 0 ? src[op - 1]! : "";
+      if ((pv === " " || pv === "\t") && opEnd < src.length && (src[opEnd] === " " || src[opEnd] === "\t")) return null;
+    }
+    return { name, keyStart: p, kEnd: rawEnd, sepPos: op, isColon: false, quoted, isDbl, jsonKey: false, asciiLead, hasOpenBrace };
+  }
+  return null;
+}
+
+function isSafeJsonValue(cand: string, isAuth: boolean): boolean {
+  if (isAuth && isPureAuth(cand)) return true;
+  if (cand === "{}" || cand === "[]" || cand === "null" || cand === "true" || cand === "false") return true;
+  if (cand[0] === '"') {
+    const inner = unwrapQuoted(cand);
+    return inner !== null && (inner === "" || isPureRef(inner) || isSafeKeyword(inner));
+  }
+  return false;
+}
+
+function tryWholeLineExempt(
+  lines: readonly string[], rawLines: readonly string[],
+  k: number, kv: AnchoredKV, isAuth: boolean, clean: boolean,
+): boolean {
+  if (!clean) return false;
+  const orig = lines[k]!;
+  const afterRaw = trimHws(orig.slice(kv.sepPos + 1));
+  if (afterRaw === "") {
+    return !kv.isColon && !kv.quoted && !kv.hasOpenBrace && kv.keyStart === 0 && SHELL_VAR_RE.test(kv.name) && kv.kEnd === kv.sepPos && kv.sepPos === orig.length - 1
+      && (k === lines.length - 1 || (k === lines.length - 2 && rawLines[k + 1] === ""));
+  }
+  if (kv.hasOpenBrace) {
+    if (!kv.isColon || !kv.jsonKey) return false;
+    const base = afterRaw.endsWith(",") ? trimHws(afterRaw.slice(0, -1)) : afterRaw;
+    let jsonCand = isJsonCommaVal(base) ? base : "";
+    if (jsonCand === "" && base.endsWith("}")) {
+      const closed = trimHws(base.slice(0, -1));
+      if (isJsonCommaVal(closed)) jsonCand = closed;
+    }
+    return jsonCand !== "" && isSafeJsonValue(jsonCand, isAuth);
+  }
+  const hasColonWs = !kv.isColon || kv.sepPos + 1 >= orig.length || orig[kv.sepPos + 1] === " " || orig[kv.sepPos + 1] === "\t";
+  if (kv.isColon && kv.jsonKey) {
+    if (afterRaw.endsWith(",")) {
+      const base = trimHws(afterRaw.slice(0, -1));
+      return isJsonCommaVal(base) && isSafeJsonValue(base, isAuth);
+    }
+    if (!hasColonWs) return isJsonCommaVal(afterRaw) && isSafeJsonValue(afterRaw, isAuth);
+  }
+  if (!hasColonWs) {
+    const isHttpHeader = kv.isColon && !kv.quoted && kv.asciiLead && AUTH_HEADER_RE.test(kv.name) && kv.kEnd === kv.sepPos;
+    return isHttpHeader && isPureAuth(afterRaw);
+  }
+  if (kv.isDbl && /[\u0000-\u001f]/u.test(kv.name)) return false;
+  if (afterRaw.startsWith('"') && /[\u0000-\u001f]/u.test(afterRaw)) return false;
+  if (isAuth && isPureAuth(afterRaw)) return true;
+  if (afterRaw === "{}" || afterRaw === "[]") return true;
+  if (afterRaw[0] === '"' || afterRaw[0] === "'") {
+    const inner = unwrapQuoted(afterRaw);
+    return inner !== null && (inner === "" || isPureRef(inner) || isSafeKeyword(inner));
+  }
+  return isPureRef(afterRaw) || isSafeKeyword(afterRaw);
+}
+
+function scanKeyValues(lines: readonly string[], rawLines: readonly string[], add: (kind: string, line: number) => void): void {
+  for (let k = 0; k < lines.length; k++) {
+    const src = lines[k]!, clean = rawLines[k] === src;
+    const kv = parseAnchoredKV(src, clean);
+    if (!kv) continue;
+    const dot = !kv.quoted ? kv.name.lastIndexOf(".") : -1;
+    const authTarget = dot > 0 && MEMBER_CHAIN_RE.test(kv.name.slice(0, dot)) ? kv.name.slice(dot + 1) : kv.name;
+    const isAuth = AUTH_NAME_RE.test(authTarget);
+    if (!isAuth && !isSecretName(kv.name)) continue;
+    if (tryWholeLineExempt(lines, rawLines, k, kv, isAuth, clean)) continue;
+    add(isAuth ? authKindLabel(src.slice(kv.sepPos + 1)) : LITERAL_KIND, k + 1);
+  }
+}
+
 export function findSecrets(text: string): SecretFinding[] {
   const rawLines = text.split(/\r\n?|\n|\u2028|\u2029/gu), lines = rawLines.map(stripInvisible);
   const findings: SecretFinding[] = [], seen = new Set<string>();
   const add = (kind: string, line: number) => { const key = `${line}\0${kind}`; if (!seen.has(key)) { seen.add(key); findings.push({ kind, line }); } };
-  scanPatternsAndJwts(lines, add); scanUrls(lines, rawLines, add);
+  scanPatternsAndJwts(lines, add); scanUrls(lines, rawLines, add); scanKeyValues(lines, rawLines, add);
   return findings.sort((a, b) => a.line - b.line);
 }
