@@ -9,20 +9,23 @@ import { stripInvisible } from "./never-edit.js";
  * TOML, INI (`=`), and HTTP `Authorization` / `Proxy-Authorization` headers:
  * optional YAML `- ` bullets, optional leading JSON `{`, or optional `.env`
  * `export`, followed by a double-quoted (`"` with `\` escapes; U+2028/U+2029
- * preserved inside quoted strings), YAML/TOML single-quoted (`'` literal,
- * doubled `''` only, no `\` escapes), or unquoted whitespace-free key (YAML `!`/
- * `~` plain keys and TOML dotted/numeric keys such as `1.Authorization`) and `:`
- * or `=`. Safe whole-line exemptions cover pure refs (including YAML/TOML raw
- * tabs in quotes), HTTP `Authorization` / `Proxy-Authorization` pure refs
- * (RFC 9110 scheme tokens, with or without space after `:`; scheme-only labels
- * on unquoted headers only), ASCII scalar keywords, empty `""`/`''`/`{ }`/
- * `[ ]`, RFC-8259 JSON double-quoted members (strict escape and U+0000..U+001F
- * checks on keys/values; single-pair YAML `- {...}`, optional `,` or `{...}`),
- * and bare `KEY=` at EOF; clean ASCII-indented `#` comments, clean comparison/
- * arrow skips (` == ` / ` === ` / ` =~ ` / ` => `, `!=`/`!==`/`<=`/`>=`/`~=`,
+ * preserved inside line-anchored quoted strings), YAML/TOML single-quoted
+ * (`'` literal, doubled `''` only, no `\` escapes), or unquoted
+ * whitespace-free key (YAML `!`/`~`/`#`/`'` plain keys and TOML dotted/
+ * numeric keys such as `1.Authorization`) and `:` or `=`. Safe whole-line
+ * exemptions require ASCII-only framing whitespace and cover pure refs
+ * (including YAML/TOML raw tabs in quotes), HTTP `Authorization` /
+ * `Proxy-Authorization` pure refs (letter-started RFC 9110 scheme tokens, with
+ * or without space after `:`; scheme-only labels on unquoted headers only),
+ * ASCII scalar keywords, empty `""`/`''`/`{ }`/`[ ]`, RFC-8259 JSON
+ * double-quoted members (strict escape and U+0000..U+001F checks on
+ * keys/values; single-pair YAML `- {...}`, optional `,` or `{...}`), and bare
+ * `KEY=` at EOF; clean ASCII-indented `#` comments, clean comparison/arrow
+ * skips (` == ` / ` === ` / ` =~ ` / ` => `, `!=`/`!==`/`<=`/`>=`/`~=`,
  * unless preceded by `.env` `export`), and clean non-header `::` namespaces
  * (including spaces or Unicode identifiers) are skipped. Any stripped invisible
- * char disables all skips and exemptions on that line.
+ * char or non-ASCII framing whitespace disables skips and exemptions on that
+ * line.
  * Out of scope / deferred (PR 1A-2c or ignored outside line anchor): language
  * code declarations (`const`/`let`/`var`/`readonly`/`local`), bracket indexing
  * (`obj["k"]`), JS/Python `\'` single-quote escapes, backtick quotes, unquoted
@@ -63,12 +66,12 @@ const SCALAR_KEYWORDS = new Set(["null", "nil", "none", "true", "false", "undefi
 const SHELL_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const AUTH_NAME_RE = /^(?:[Pp][Rr][Oo][Xx][Yy][_-])?[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]$/u;
 const AUTH_HEADER_RE = /^(?:[Pp][Rr][Oo][Xx][Yy]-)?[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]$/u;
-const AUTH_SCHEME_RE = /^([A-Za-z][A-Za-z0-9._-]*)[ \t]+([\s\S]+)$/u;
+const AUTH_SCHEME_RE = /^([A-Za-z][!#$%&'*+\-.^_`|~0-9A-Za-z]*)[ \t]+([\s\S]+)$/u;
 const AUTH_LABEL_RE = /^(?:[Bb][Ee][Aa][Rr][Ee][Rr]|[Bb][Aa][Ss][Ii][Cc]|[Dd][Pp][Oo][Pp]|[Dd][Ii][Gg][Ee][Ss][Tt]|[Oo][Aa][Uu][Tt][Hh]2?|[Nn][Tt][Ll][Mm]|[Nn][Ee][Gg][Oo][Tt][Ii][Aa][Tt][Ee]|[Hh][Oo][Bb][Aa]|[Mm][Uu][Tt][Uu][Aa][Ll])$/u;
 const MEMBER_CHAIN_RE = /^[\p{ID_Start}0-9_$-][\p{ID_Continue}$-]*(?:\.[\p{ID_Start}0-9_$-][\p{ID_Continue}$-]*)*$/u;
 const NS_IDENT_RE = /^[\p{ID_Start}_][\p{ID_Continue}]*$/u;
 const EMPTY_CONTAINER_RE = /^(?:\{[ \t]*\}|\[[ \t]*\])$/u;
-const UNQUOTED_KEY_STOP_RE = /[\p{White_Space}\p{Cc}:#[\]{}=,;"'`()<>]/u;
+const UNQUOTED_KEY_STOP_RE = /[\p{White_Space}\p{Cc}:[\]{}=,;"`()<>]/u;
 
 const isAlnumCode = (c: number): boolean => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57);
 const skipHws = (s: string, i: number): number => { while (i < s.length && (s[i] === " " || s[i] === "\t")) i += 1; return i; };
@@ -76,7 +79,7 @@ const rskipHws = (s: string, i: number, min: number): number => { while (i >= mi
 const trimHws = (s: string): string => { const a = skipHws(s, 0); return s.slice(a, rskipHws(s, s.length - 1, a) + 1); };
 const skipWs = (s: string, i: number): number => { while (i < s.length && /\p{White_Space}/u.test(s[i]!)) i += 1; return i; };
 const isJsonWsByte = (b: number): boolean => b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d;
-interface AnchoredKV { name: string; keyStart: number; kEnd: number; sepPos: number; isColon: boolean; quoted: boolean; isDbl: boolean; jsonKey: boolean; asciiLead: boolean; hasOpenBrace: boolean; hadBullet: boolean; }
+interface AnchoredKV { name: string; keyStart: number; kEnd: number; sepPos: number; isColon: boolean; quoted: boolean; isDbl: boolean; jsonKey: boolean; asciiLead: boolean; asciiWs: boolean; hasOpenBrace: boolean; hadBullet: boolean; failClosed: boolean; }
 
 export function isSecretName(name: string): boolean {
   const s = stripInvisible(name), words: string[] = [];
@@ -275,42 +278,58 @@ function isPureAuth(raw: string, allowSchemeLabel = false): boolean {
 
 function splitConfigLines(text: string): Array<{ raw: string; line: number; eofNext: boolean }> {
   const out: Array<{ raw: string; line: number; eofNext: boolean }> = [];
-  let start = 0, lineNo = 1, pending = 0, inDbl = false, inSgl = false, inComment = false, onlyHws = true;
+  const emitTail = (segStart: number, segEnd: number, baseLine: number, totalPending: number, splitAt: number, dblPending: number, finalEof: boolean) => {
+    if (splitAt < 0) { out.push({ raw: text.slice(segStart, segEnd), line: baseLine, eofNext: finalEof }); return; }
+    out.push({ raw: text.slice(segStart, splitAt), line: baseLine, eofNext: false });
+    const tailParts = text.slice(splitAt + 1, segEnd).split(/\u2028|\u2029/gu);
+    const tailBase = baseLine + (totalPending - dblPending) + 1;
+    for (let j = 0; j < tailParts.length; j++) out.push({ raw: tailParts[j]!, line: tailBase + j, eofNext: finalEof && j === tailParts.length - 1 });
+  };
+  let start = 0, lineNo = 1, pending = 0, dblPending = 0, dblSplitAt = -1;
+  let inDbl = false, inSgl = false, inComment = false, onlyHws = true, canQuote = true;
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]!;
     if (ch === "\r" || ch === "\n") {
       const nlEnd = ch === "\r" && text[i + 1] === "\n" ? i + 2 : i + 1;
-      out.push({ raw: text.slice(start, i), line: lineNo, eofNext: nlEnd === text.length });
-      lineNo += 1 + pending; pending = 0; inDbl = false; inSgl = false; inComment = false; onlyHws = true;
+      emitTail(start, i, lineNo, pending, inDbl ? dblSplitAt : -1, dblPending, nlEnd === text.length);
+      lineNo += 1 + pending; pending = 0; dblPending = 0; dblSplitAt = -1;
+      inDbl = false; inSgl = false; inComment = false; onlyHws = true; canQuote = true;
       i = nlEnd - 1; start = nlEnd;
     } else if (ch === "\u2028" || ch === "\u2029") {
-      if (inDbl) { pending += 1; }
-      else {
+      if (inDbl) {
+        if (dblSplitAt < 0) dblSplitAt = i;
+        pending += 1; dblPending += 1;
+      } else {
         out.push({ raw: text.slice(start, i), line: lineNo, eofNext: false });
-        lineNo += 1; inSgl = false; inComment = false; onlyHws = true; start = i + 1;
+        lineNo += 1 + pending; pending = 0; dblPending = 0; dblSplitAt = -1;
+        inSgl = false; inComment = false; onlyHws = true; canQuote = true; start = i + 1;
       }
     } else if (inComment) {
       continue;
     } else if (inDbl) {
       if (ch === "\\") {
         if (i + 1 < text.length && text[i + 1] !== "\r" && text[i + 1] !== "\n") {
-          if (text[i + 1] === "\u2028" || text[i + 1] === "\u2029") pending += 1;
+          if (text[i + 1] === "\u2028" || text[i + 1] === "\u2029") {
+            if (dblSplitAt < 0) dblSplitAt = i + 1;
+            pending += 1; dblPending += 1;
+          }
           i += 1;
         }
-      } else if (ch === '"') inDbl = false;
+      } else if (ch === '"') { inDbl = false; dblPending = 0; dblSplitAt = -1; canQuote = false; }
     } else if (inSgl) {
-      if (ch === "'") { if (text[i + 1] === "'") i += 1; else inSgl = false; }
+      if (ch === "'") { if (text[i + 1] === "'") i += 1; else { inSgl = false; canQuote = false; } }
     } else if (onlyHws && ch === "#") {
-      inComment = true; onlyHws = false;
-    } else if (ch === '"') {
-      inDbl = true; onlyHws = false;
-    } else if (ch === "'") {
-      inSgl = true; onlyHws = false;
-    } else if (ch !== " " && ch !== "\t") {
-      onlyHws = false;
+      inComment = true; onlyHws = false; canQuote = false;
+    } else if (canQuote && ch === '"') {
+      inDbl = true; dblPending = 0; dblSplitAt = -1; onlyHws = false; canQuote = false;
+    } else if (canQuote && ch === "'") {
+      inSgl = true; onlyHws = false; canQuote = false;
+    } else {
+      if (ch !== " " && ch !== "\t") onlyHws = false;
+      canQuote = ch === " " || ch === "\t" || ch === "{" || ch === ":" || ch === "=" || ch === "," || ch === "[" || /\p{White_Space}/u.test(ch);
     }
   }
-  out.push({ raw: text.slice(start), line: lineNo, eofNext: true });
+  emitTail(start, text.length, lineNo, pending, inDbl ? dblSplitAt : -1, dblPending, true);
   return out;
 }
 
@@ -318,29 +337,30 @@ function parseAnchoredKV(src: string, clean: boolean): AnchoredKV | null {
   const a0 = skipHws(src, 0);
   let p = skipWs(src, 0);
   if (p >= src.length) return null;
-  let hasOpenBrace = false, hadBullet = false, hadExport = false, asciiLead = a0 === p, bulletAscii = a0 === p, jsonPrefix = a0 === p;
+  let hasOpenBrace = false, hadBullet = false, hadExport = false, asciiLead = a0 === p, asciiWs = a0 === p, jsonPrefix = a0 === p;
   if (src[p] === "#") {
     if (clean && a0 === p) return null;
     while (p < src.length && src[p] === "#") p += 1;
     p = skipWs(src, p);
-    asciiLead = false; bulletAscii = false; jsonPrefix = false;
+    asciiLead = false; asciiWs = false; jsonPrefix = false;
   }
   while (p < src.length && src[p] === "-" && p + 1 < src.length && (src[p + 1] === " " || src[p + 1] === "\t")) {
     hadBullet = true; asciiLead = false; jsonPrefix = false;
     const a = skipHws(src, p + 1);
     p = skipWs(src, p + 1);
-    bulletAscii = bulletAscii && a === p;
+    asciiWs = asciiWs && a === p;
   }
   if (p < src.length && src[p] === "{") {
     hasOpenBrace = true; asciiLead = false;
     const a = skipHws(src, p + 1);
     p = skipWs(src, p + 1);
-    jsonPrefix = (hadBullet ? bulletAscii : jsonPrefix) && a === p;
+    asciiWs = asciiWs && a === p;
+    jsonPrefix = asciiWs;
   }
   if (!hadBullet && !hasOpenBrace && src.startsWith("export", p) && p + 6 < src.length && /\p{White_Space}/u.test(src[p + 6]!)) {
-    const nx = skipWs(src, p + 6);
+    const a = skipHws(src, p + 6), nx = skipWs(src, p + 6);
     if (nx < src.length && src[nx] !== ":" && src[nx] !== "=") {
-      p = nx; hadExport = true; asciiLead = false; jsonPrefix = false;
+      p = nx; hadExport = true; asciiLead = false; jsonPrefix = false; asciiWs = asciiWs && a === nx;
     }
   }
   if (p >= src.length) return null;
@@ -358,43 +378,45 @@ function parseAnchoredKV(src: string, clean: boolean): AnchoredKV | null {
   }
   const op = skipWs(src, rawEnd);
   if (op >= src.length) return null;
+  asciiWs = asciiWs && skipHws(src, rawEnd) === op;
   const oc = src[op]!;
   if (oc === ":") {
     if (!quoted && !hadExport && !hadBullet && !hasOpenBrace && src[op + 1] === ":") {
       let endC = op + 1;
       while (endC < src.length && src[endC] === ":") endC += 1;
       const rhs = skipHws(src, endC);
-      if (clean && endC === op + 2 && skipHws(src, rawEnd) === op && NS_IDENT_RE.test(name) && !AUTH_HEADER_RE.test(name) && rhs < src.length && /[\p{ID_Start}_]/u.test(src[rhs]!)) {
+      const rhsCp = rhs < src.length ? String.fromCodePoint(src.codePointAt(rhs)!) : "";
+      if (clean && asciiLead && asciiWs && endC === op + 2 && NS_IDENT_RE.test(name) && !AUTH_HEADER_RE.test(name) && rhsCp !== "" && /^[\p{ID_Start}_]$/u.test(rhsCp)) {
         return null;
       }
     }
-    const jsonKey = jsonPrefix && isDbl && skipHws(src, rawEnd) === op && isValidJsonStringContent(name);
-    return { name, keyStart: p, kEnd: rawEnd, sepPos: op, isColon: true, quoted, isDbl, jsonKey, asciiLead, hasOpenBrace, hadBullet };
+    const jsonKey = jsonPrefix && asciiWs && isDbl && isValidJsonStringContent(name);
+    return { name, keyStart: p, kEnd: rawEnd, sepPos: op, isColon: true, quoted, isDbl, jsonKey, asciiLead, asciiWs, hasOpenBrace, hadBullet, failClosed: false };
   }
   if (oc === "<" || oc === ">") {
     if (src[op + 1] !== "=") return null;
-    if (clean && !hadExport && src[op + 2] !== "=") return null;
-    return { name, keyStart: p, kEnd: rawEnd, sepPos: op + 1, isColon: false, quoted, isDbl, jsonKey: false, asciiLead, hasOpenBrace, hadBullet };
+    if (clean && asciiWs && !hadExport && src[op + 2] !== "=") return null;
+    return { name, keyStart: p, kEnd: rawEnd, sepPos: op + 1, isColon: false, quoted, isDbl, jsonKey: false, asciiLead, asciiWs, hasOpenBrace, hadBullet, failClosed: true };
   }
   if (oc === "!" || oc === "~") {
     if (src[op + 1] !== "=") return null;
     const validCmp = oc === "!" ? !(src[op + 2] === "=" && src[op + 3] === "=") : src[op + 2] !== "=";
-    if (clean && !hadExport && validCmp) return null;
-    return { name, keyStart: p, kEnd: rawEnd, sepPos: op + 1, isColon: false, quoted, isDbl, jsonKey: false, asciiLead, hasOpenBrace, hadBullet };
+    if (clean && asciiWs && !hadExport && validCmp) return null;
+    return { name, keyStart: p, kEnd: rawEnd, sepPos: op + 1, isColon: false, quoted, isDbl, jsonKey: false, asciiLead, asciiWs, hasOpenBrace, hadBullet, failClosed: true };
   }
   if (oc === "=") {
     if (!quoted && op === rawEnd && name.length > 1 && (name[name.length - 1] === "!" || name[name.length - 1] === "~")) {
       const last = name[name.length - 1]!;
       const validCmp = last === "!" ? !(src[op + 1] === "=" && src[op + 2] === "=") : src[op + 1] !== "=";
-      if (clean && !hadExport && validCmp) return null;
-      return { name: name.slice(0, -1), keyStart: p, kEnd: rawEnd - 1, sepPos: op, isColon: false, quoted, isDbl, jsonKey: false, asciiLead, hasOpenBrace, hadBullet };
+      if (clean && asciiWs && !hadExport && validCmp) return null;
+      return { name: name.slice(0, -1), keyStart: p, kEnd: rawEnd - 1, sepPos: op, isColon: false, quoted, isDbl, jsonKey: false, asciiLead, asciiWs, hasOpenBrace, hadBullet, failClosed: true };
     }
-    if (clean && !hadExport && op + 1 < src.length && (src[op + 1] === "=" || src[op + 1] === ">" || src[op + 1] === "~")) {
+    if (clean && asciiWs && !hadExport && op + 1 < src.length && (src[op + 1] === "=" || src[op + 1] === ">" || src[op + 1] === "~")) {
       const opLen = src[op + 1] === "=" && op + 2 < src.length && src[op + 2] === "=" ? 3 : 2, opEnd = op + opLen;
       const pv = op > 0 ? src[op - 1]! : "";
       if ((pv === " " || pv === "\t") && opEnd < src.length && (src[opEnd] === " " || src[opEnd] === "\t")) return null;
     }
-    return { name, keyStart: p, kEnd: rawEnd, sepPos: op, isColon: false, quoted, isDbl, jsonKey: false, asciiLead, hasOpenBrace, hadBullet };
+    return { name, keyStart: p, kEnd: rawEnd, sepPos: op, isColon: false, quoted, isDbl, jsonKey: false, asciiLead, asciiWs, hasOpenBrace, hadBullet, failClosed: false };
   }
   return null;
 }
@@ -410,7 +432,7 @@ function isSafeJsonValue(cand: string, isAuth: boolean): boolean {
 }
 
 function tryWholeLineExempt(orig: string, eofNext: boolean, kv: AnchoredKV, isAuth: boolean, clean: boolean): boolean {
-  if (!clean) return false;
+  if (!clean || kv.failClosed || !kv.asciiWs) return false;
   const afterRaw = trimHws(orig.slice(kv.sepPos + 1));
   if (afterRaw === "") {
     return !kv.isColon && !kv.quoted && !kv.hasOpenBrace && kv.keyStart === 0 && SHELL_VAR_RE.test(kv.name) && kv.kEnd === kv.sepPos && kv.sepPos === orig.length - 1 && eofNext;

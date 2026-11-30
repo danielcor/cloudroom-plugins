@@ -326,6 +326,12 @@ describe("config and HTTP key/value scanner", () => {
       '"token" = "\t$TOKEN"',
       'token: "\t$TOKEN"',
       'Authorization = "\tBearer $TOKEN"',
+      "TOKEN != $TOKEN",
+      "TOKEN!=$TOKEN",
+      "token::𐐀()",
+      "token :: 𐐀()",
+      "client#token: $TOKEN",
+      "client'token: $TOKEN",
     ];
     for (const s of safe) expect(findSecrets(s), s).toEqual([]);
   });
@@ -460,6 +466,25 @@ describe("config and HTTP key/value scanner", () => {
       "token :: get()\u200B",
       "export token::get()",
       'token = "\u0000$TOKEN"',
+      "export TOKEN != $TOKEN",
+      "export TOKEN!=$TOKEN",
+      "export TOKEN <= $TOKEN",
+      "export TOKEN >= $TOKEN",
+      "export TOKEN ~= $TOKEN",
+      "export TOKEN~=$TOKEN",
+      "\u00a0token::get()",
+      '\u00a0token == "abc"',
+      '\u00a0token != "abc"',
+      'token\u00a0!= "abc"',
+      "client#token: sample",
+      "client'token: sample",
+      '"token"\u00a0: "$TOKEN"',
+      "'token'\u00a0: '$TOKEN'",
+      "token\u00a0: $TOKEN",
+      "token\u000C= $TOKEN",
+      "\u00a0token: $TOKEN",
+      "export\u00a0TOKEN=$TOKEN",
+      "- \u00a0token: $TOKEN",
     ];
     for (const s of flagged) expect(findSecrets(s), s).toEqual([{ kind: LITERAL_KIND, line: 1 }]);
 
@@ -472,6 +497,13 @@ describe("config and HTTP key/value scanner", () => {
     expect(findSecrets("'a\"b': '$TOKEN'\u2028TOKEN=sample")).toEqual([{ kind: LITERAL_KIND, line: 2 }]);
     expect(findSecrets('# "note\u2028TOKEN=sample')).toEqual([{ kind: LITERAL_KIND, line: 2 }]);
     expect(findSecrets("TOKEN=\u2028")).toEqual([{ kind: LITERAL_KIND, line: 1 }]);
+    expect(findSecrets('{"token\u2028":"$TOKEN"}\u2029TOKEN=sample')).toEqual([{ kind: LITERAL_KIND, line: 3 }]);
+    expect(findSecrets('LABEL=2" fitting\u2028TOKEN=sample')).toEqual([{ kind: LITERAL_KIND, line: 2 }]);
+    expect(findSecrets('foo: "unclosed\u2028TOKEN=sample')).toEqual([{ kind: LITERAL_KIND, line: 2 }]);
+    expect(findSecrets('{"token\u2028":"sample"} "unclosed\u2028TOKEN=sample')).toEqual([
+      { kind: LITERAL_KIND, line: 1 },
+      { kind: LITERAL_KIND, line: 3 },
+    ]);
   });
 
   it("scans Authorization and Proxy-Authorization headers accurately", () => {
@@ -501,6 +533,8 @@ describe("config and HTTP key/value scanner", () => {
       "Authorization: DPoP",
       "Authorization: Basic",
       '- {"Authorization": "Bearer $TOKEN"}',
+      "Authorization: Custom+V2 $TOKEN",
+      "Authorization:Custom+V2 $TOKEN",
     ];
     for (const s of safe) expect(findSecrets(s), s).toEqual([]);
 
@@ -548,6 +582,10 @@ describe("config and HTTP key/value scanner", () => {
       ['{"Authorization": "Basic"}', "Authorization header"],
       ['Authorization: "Basic"', "Authorization header"],
       ["Authorization :: get()", "Authorization header"],
+      ["Authorization: Custom+V2 sample", "Authorization header"],
+      ["Authorization: # $TOKEN", "Authorization header"],
+      ["Authorization: $TOKEN $OTHER", "Authorization header"],
+      ["export Authorization != Bearer $TOKEN", "bearer token"],
     ];
     for (const [s, kind] of flagged) expect(findSecrets(s), s).toEqual([{ kind, line: 1 }]);
 
