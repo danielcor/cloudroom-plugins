@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   isNeverEditPath,
+  isProtectedMergePath,
   isSecretFilename,
   normalizePathForCheck,
   stripInvisible,
@@ -158,6 +159,44 @@ describe("never-edit and secret filename guards", () => {
     for (const p of ["src/foo\\bar.ts", "foo\\bar/.env.example"]) {
       expect(isNeverEditPath(p), `allow-never:${p}`).toBe(false);
       expect(isSecretFilename(p), `allow-secret:${p}`).toBe(false);
+    }
+  });
+
+  it("blocks protected merge paths including traversal, backslashes, invisible chars, and .git entries", () => {
+    const protectedPaths = [
+      ".claude/settings.json",
+      ".claude/settings.local.json",
+      "nested/.mcp.json",
+      ".claude/scheduled_tasks.json",
+      ".claude/loop.md",
+      ".claude/skills/ship/SKILL.md",
+      ".claude/skills/ship-approvals/SKILL.md",
+      ".claude/commands/steward.md",
+      ".claude/commands/code-review/check.md",
+      ".claude/skills/babysit/SKILL.md",
+      ".claude\\settings.json",
+      ".claude./settings.json ",
+      ".cla\u200Bude/settings.json",
+      "foo/../.claude/settings.json",
+      ".git/config",
+      "sub/.git/hooks/post-merge",
+      ".\0claude/settings.json",
+      "",
+      "../escape",
+    ];
+    for (const p of protectedPaths) {
+      expect(isProtectedMergePath(p), p).toBe(true);
+    }
+
+    const notProtectedMerge = [
+      "src/app.ts",
+      ".github/workflows/ci.yml",
+      ".gitignore",
+      ".claude/skills/other/SKILL.md",
+      ".claude/skills/shipyard/SKILL.md",
+    ];
+    for (const p of notProtectedMerge) {
+      expect(isProtectedMergePath(p), p).toBe(false);
     }
   });
 });
