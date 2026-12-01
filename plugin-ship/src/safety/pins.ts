@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto";
 import type { Dir } from "node:fs";
-import { access, constants, lstat, opendir, readFile, readlink, realpath, stat } from "node:fs/promises";
+import { access, constants, lstat, open, opendir, readlink, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
-import { defaultGitExec, type GitExec, type GitExecOptions } from "./git-exec.js";
+import { defaultGitExec, mergeEnv, type GitExec, type GitExecOptions } from "./git-exec.js";
 
 const MAX_PIN_FILE_BYTES = 1_000_000;
 const MAX_HOOK_FILES_PER_DIR = 500;
+const READ_CHUNK_BYTES = 65_536;
 
 export type PinSnapshotResult =
   | { ok: true; pins: Record<string, string> }
@@ -17,12 +18,10 @@ export interface PinDrift {
   reason: string;
 }
 
+const stripTrailingNewline = (s: string): string => s.replace(/\r?\n$/u, "");
+
 function sha256Text(text: string): string {
   return createHash("sha256").update(text).digest("hex");
-}
-
-function sha256Buffer(buf: Buffer): string {
-  return createHash("sha256").update(buf).digest("hex");
 }
 
 function isMissingFsError(err: unknown): boolean {
@@ -36,26 +35,100 @@ function expandTilde(pathStr: string, home: string): string {
   return pathStr;
 }
 
-async function hashFileContent(filePath: string): Promise<string> {
+type BoundedHashResult =
+  | { ok: true; hash: string; mode: number }
+  | { ok: false; error: string; missing?: boolean; nonFile?: string };
+
+async function hashFileBounded(filePath: string, maxBytes: number): Promise<BoundedHashResult> {
+  let fh: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    fh = await open(filePath, "r");
+    const st = await fh.stat();
+    if (!st.isFile()) {
+      return { ok: false, error: `nonfile:${filePath}`, nonFile: st.isDirectory() ? "dir" : "other" };
+    }
+    if (st.size > maxBytes) {
+      return { ok: false, error: `pin_file_oversize:${filePath}:${st.size}` };
+    }
+    const hash = createHash("sha256");
+    const buf = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+    let totalBytes = 0;
+    for (;;) {
+      const { bytesRead } = await fh.read(buf, 0, buf.length, null);
+      if (bytesRead === 0) break;
+      totalBytes += bytesRead;
+      if (totalBytes > maxBytes) {
+        return { ok: false, error: `pin_file_oversize:${filePath}:${totalBytes}` };
+      }
+      hash.update(buf.subarray(0, bytesRead));
+    }
+    return { ok: true, hash: hash.digest("hex"), mode: st.mode };
+  } catch (err) {
+    if (isMissingFsError(err)) return { ok: false, error: "none", missing: true };
+    const code = (err as NodeJS.ErrnoException).code ?? "ERR";
+    return { ok: false, error: `error:${code}` };
+  } finally {
+    if (fh) {
+      await fh.close().catch(() => undefined);
+    }
+  }
+}
+
+async function hashFileContent(
+  filePath: string,
+  includeExecutable = false,
+): Promise<{ ok: true; value: string } | { ok: false; error: string }> {
   try {
     const lst = await lstat(filePath);
     if (lst.isSymbolicLink()) {
       const rawLink = await readlink(filePath).catch(() => "unreadable");
       const resolved = await realpath(filePath).catch(() => "broken");
-      const st = await stat(filePath).catch(() => null);
-      if (!st || !st.isFile()) return `symlink:${rawLink}:${resolved}`;
-      if (st.size > MAX_PIN_FILE_BYTES) return `symlink:${rawLink}:${resolved}:oversize:${st.size}`;
-      const buf = await readFile(filePath);
-      return `symlink:${rawLink}:${resolved}:${sha256Buffer(buf)}`;
+      const targetStat = await stat(filePath).catch(() => null);
+      if (!targetStat || !targetStat.isFile()) {
+        return { ok: true, value: `symlink:${rawLink}:${resolved}` };
+      }
+      if (targetStat.size > MAX_PIN_FILE_BYTES) {
+        return { ok: false, error: `pin_file_oversize:${filePath}:${targetStat.size}` };
+      }
+      const bounded = await hashFileBounded(filePath, MAX_PIN_FILE_BYTES);
+      if (!bounded.ok) {
+        if (bounded.error.startsWith("pin_file_oversize:")) {
+          return { ok: false, error: bounded.error };
+        }
+        return { ok: true, value: `symlink:${rawLink}:${resolved}` };
+      }
+      if (includeExecutable) {
+        const execBit = (bounded.mode & 0o111) !== 0 ? 1 : 0;
+        const modeOct = (bounded.mode & 0o777).toString(8);
+        return { ok: true, value: `symlink:${rawLink}:${resolved}:exec=${execBit}:mode=${modeOct}:${bounded.hash}` };
+      }
+      return { ok: true, value: `symlink:${rawLink}:${resolved}:${bounded.hash}` };
     }
-    if (!lst.isFile()) return `nonfile:${lst.isDirectory() ? "dir" : "other"}`;
-    if (lst.size > MAX_PIN_FILE_BYTES) return `oversize:${lst.size}`;
-    const buf = await readFile(filePath);
-    return sha256Buffer(buf);
+    if (!lst.isFile()) {
+      return { ok: true, value: `nonfile:${lst.isDirectory() ? "dir" : "other"}` };
+    }
+    if (lst.size > MAX_PIN_FILE_BYTES) {
+      return { ok: false, error: `pin_file_oversize:${filePath}:${lst.size}` };
+    }
+    const bounded = await hashFileBounded(filePath, MAX_PIN_FILE_BYTES);
+    if (!bounded.ok) {
+      if (bounded.error.startsWith("pin_file_oversize:")) {
+        return { ok: false, error: bounded.error };
+      }
+      if (bounded.missing) return { ok: true, value: "none" };
+      if (bounded.nonFile) return { ok: true, value: `nonfile:${bounded.nonFile}` };
+      return { ok: true, value: bounded.error };
+    }
+    if (includeExecutable) {
+      const execBit = (bounded.mode & 0o111) !== 0 ? 1 : 0;
+      const modeOct = (bounded.mode & 0o777).toString(8);
+      return { ok: true, value: `exec=${execBit}:mode=${modeOct}:${bounded.hash}` };
+    }
+    return { ok: true, value: bounded.hash };
   } catch (err) {
-    if (isMissingFsError(err)) return "none";
+    if (isMissingFsError(err)) return { ok: true, value: "none" };
     const code = (err as NodeJS.ErrnoException).code ?? "ERR";
-    return `error:${code}`;
+    return { ok: true, value: `error:${code}` };
   }
 }
 
@@ -88,8 +161,10 @@ async function statBinaryMeta(binPath: string): Promise<string> {
   }
 }
 
-async function findExecutableOnPath(name: string, pathEnv: string): Promise<string | null> {
-  for (const dir of pathEnv.split(delimiter).filter(Boolean)) {
+async function findExecutableOnPath(name: string, pathEnv: string | undefined, cwd: string): Promise<string | null> {
+  if (pathEnv === undefined || pathEnv === "") return null;
+  for (const seg of pathEnv.split(delimiter)) {
+    const dir = seg === "" ? cwd : isAbsolute(seg) ? seg : resolve(cwd, seg);
     const candidate = join(dir, name);
     try {
       await access(candidate, constants.X_OK);
@@ -153,7 +228,7 @@ function parseNulConfigInfo(
     }
     const nl = kv.indexOf("\n");
     const key = (nl === -1 ? kv : kv.slice(0, nl)).toLowerCase();
-    const val = nl === -1 ? "" : kv.slice(nl + 1).trim();
+    const val = nl === -1 ? "" : kv.slice(nl + 1);
     if (key === "core.hookspath" && val !== "") {
       const expanded = expandTilde(val, home);
       hooksDirs.add(isAbsolute(expanded) ? expanded : resolve(root, expanded));
@@ -165,7 +240,7 @@ function parseNulConfigInfo(
     const origin = incTokens[i]!;
     const kv = incTokens[i + 1]!;
     const nl = kv.indexOf("\n");
-    const rawTarget = nl === -1 ? "" : kv.slice(nl + 1).trim();
+    const rawTarget = nl === -1 ? "" : kv.slice(nl + 1);
     if (!rawTarget) continue;
     const expanded = expandTilde(rawTarget, home);
     const base = origin.startsWith("file:") ? dirname(resolve(root, origin.slice(5))) : root;
@@ -179,8 +254,8 @@ function parseNulConfigInfo(
 }
 
 /**
- * Snapshot tamper-detection fingerprints across git config, git hooks, `.claude/`
- * settings/skills, `.mcp.json`, `gh` config, and resolved `git`/`gh` binaries.
+ * Snapshot tamper-detection fingerprints across git config, git hooks (including
+ * executability), `.claude/` settings/skills, `.mcp.json`, `gh` config, and resolved `git`/`gh` binaries.
  */
 export async function computeCheckoutPins(
   root: string,
@@ -191,17 +266,19 @@ export async function computeCheckoutPins(
     execGit?: GitExec;
   } = {},
 ): Promise<PinSnapshotResult> {
-  const env = opts.env ?? process.env;
-  const home = opts.home ?? homedir();
+  const effectiveEnv = mergeEnv(process.env, opts.env);
+  const home = opts.home ?? effectiveEnv.HOME ?? homedir();
   const execGit = opts.execGit ?? defaultGitExec;
-  const gitOpts: GitExecOptions = opts.env ? { env: opts.env } : {};
-  const ghConfigDir = opts.ghConfigDir ?? env.GH_CONFIG_DIR ?? join(env.XDG_CONFIG_HOME ?? join(home, ".config"), "gh");
+  const gitOpts: GitExecOptions = opts.env ? { env: effectiveEnv } : {};
+  const ghConfigDir =
+    opts.ghConfigDir ?? effectiveEnv.GH_CONFIG_DIR ?? join(effectiveEnv.XDG_CONFIG_HOME ?? join(home, ".config"), "gh");
 
-  const [cfgList, cfgIncludes, gitDirRes, commonDirRes] = await Promise.all([
+  const [cfgList, cfgIncludes, gitDirRes, commonDirRes, hooksPathRes] = await Promise.all([
     execGit(root, ["config", "--show-scope", "--show-origin", "-z", "--list"], gitOpts),
     execGit(root, ["config", "--show-origin", "-z", "--type=path", "--get-regexp", String.raw`^include(if\..*)?\.path$`], gitOpts),
     execGit(root, ["rev-parse", "--path-format=absolute", "--git-dir"], gitOpts),
     execGit(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"], gitOpts),
+    execGit(root, ["rev-parse", "--path-format=absolute", "--git-path", "hooks"], gitOpts),
   ]);
 
   if (
@@ -209,18 +286,25 @@ export async function computeCheckoutPins(
     cfgIncludes.errorCode !== undefined ||
     gitDirRes.errorCode !== undefined ||
     commonDirRes.errorCode !== undefined ||
+    hooksPathRes.errorCode !== undefined ||
     cfgList.code !== 0 ||
     gitDirRes.code !== 0 ||
     commonDirRes.code !== 0 ||
+    hooksPathRes.code !== 0 ||
     (cfgIncludes.code !== 0 && cfgIncludes.code !== 1)
   ) {
     return { ok: false, error: "git config or git-dir could not be read while pinning checkout" };
   }
 
-  const gitDir = gitDirRes.stdout.trim();
-  const commonDir = commonDirRes.stdout.trim();
+  const gitDir = stripTrailingNewline(gitDirRes.stdout);
+  const commonDir = stripTrailingNewline(commonDirRes.stdout);
+  const effectiveHooksDir = stripTrailingNewline(hooksPathRes.stdout);
+  if (gitDir === "" || commonDir === "" || effectiveHooksDir === "") {
+    return { ok: false, error: "git-dir, common-dir, or hooks path resolved empty while pinning checkout" };
+  }
+
   const parsedCfg = parseNulConfigInfo(cfgList.stdout, cfgIncludes.stdout, root, home);
-  const hooksDirs = new Set<string>([join(commonDir, "hooks"), ...parsedCfg.hooksDirs]);
+  const hooksDirs = new Set<string>([join(commonDir, "hooks"), effectiveHooksDir, ...parsedCfg.hooksDirs]);
 
   const pins: Record<string, string> = {
     "git:config": sha256Text(cfgList.stdout),
@@ -235,7 +319,9 @@ export async function computeCheckoutPins(
     const activeHooks = listed.files.filter((f) => !f.endsWith(".sample"));
     pins[`hooks:count:${hookDir}`] = String(activeHooks.length);
     for (const file of activeHooks) {
-      pins[`file:${file}`] = await hashFileContent(file);
+      const hashed = await hashFileContent(file, true);
+      if (!hashed.ok) return { ok: false, error: hashed.error };
+      pins[`file:${file}`] = hashed.value;
     }
   }
 
@@ -256,15 +342,15 @@ export async function computeCheckoutPins(
   ]);
 
   const hashedFiles = await Promise.all(
-    [...watchedFiles].sort().map(async (f) => [`file:${f}`, await hashFileContent(f)] as const),
+    [...watchedFiles].sort().map(async (f) => [f, await hashFileContent(f, false)] as const),
   );
-  for (const [k, v] of hashedFiles) {
-    pins[k] = v;
+  for (const [filePath, hashed] of hashedFiles) {
+    if (!hashed.ok) return { ok: false, error: hashed.error };
+    pins[`file:${filePath}`] = hashed.value;
   }
 
-  const pathEnv = env.PATH ?? "";
   for (const bin of ["git", "gh"] as const) {
-    const binPath = await findExecutableOnPath(bin, pathEnv);
+    const binPath = await findExecutableOnPath(bin, effectiveEnv.PATH, root);
     pins[`bin:${bin}`] = binPath ? await statBinaryMeta(binPath) : "none";
   }
 

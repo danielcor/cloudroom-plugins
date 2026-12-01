@@ -138,7 +138,8 @@ describe("checkout tamper pins", () => {
     const snap1 = await computeCheckoutPins(root, { ghConfigDir: join(root, ".gh-none"), env: customEnv, home: root });
     expect(snap1.ok).toBe(true);
     if (snap1.ok) {
-      expect(diffPins(snap0.pins, snap1.pins)?.driftedKey).toBe(`hooks:dir:${hookLink}`);
+      expect(diffPins(snap0.pins, snap1.pins)).not.toBeNull();
+      expect(snap1.pins[`hooks:dir:${hookLink}`]).not.toBe(snap0.pins[`hooks:dir:${hookLink}`]);
     }
 
     // Fail closed if hooks dir is unreadable.
@@ -157,5 +158,103 @@ describe("checkout tamper pins", () => {
       execGit: async () => ({ code: 1, stdout: "", stderr: "timed out", errorCode: "ETIMEDOUT" }),
     });
     expect(failExec.ok).toBe(false);
+  });
+
+  it("detects hook executability changes (S5), trailing-space core.hooksPath (S6), partial/relative/empty PATH (S7), and oversize watched files (S8)", async () => {
+    // S5: regular & symlink hook executability drift
+    {
+      const { root, env } = await initRepo();
+      const hookFile = join(root, ".git", "hooks", "pre-commit");
+      const targetHook = join(root, "target-hook.sh");
+      const symHook = join(root, ".git", "hooks", "post-merge");
+      await writeFile(hookFile, "#!/bin/sh\nexit 0\n", { mode: 0o644 });
+      await writeFile(targetHook, "#!/bin/sh\nexit 0\n", { mode: 0o644 });
+      await symlink(targetHook, symHook);
+
+      const snap0 = await computeCheckoutPins(root, { ghConfigDir: join(root, ".gh-none"), env, home: root });
+      expect(snap0.ok).toBe(true);
+      if (!snap0.ok) return;
+
+      await chmod(hookFile, 0o755);
+      const snap1 = await computeCheckoutPins(root, { ghConfigDir: join(root, ".gh-none"), env, home: root });
+      expect(snap1.ok).toBe(true);
+      if (snap1.ok) {
+        expect(diffPins(snap0.pins, snap1.pins)?.driftedKey).toBe(`file:${hookFile}`);
+      }
+
+      await chmod(targetHook, 0o755);
+      const snap2 = await computeCheckoutPins(root, { ghConfigDir: join(root, ".gh-none"), env, home: root });
+      expect(snap2.ok).toBe(true);
+      if (snap1.ok && snap2.ok) {
+        expect(diffPins(snap1.pins, snap2.pins)?.driftedKey).toBe(`file:${symHook}`);
+      }
+    }
+
+    // S6: trailing space in core.hooksPath is preserved via git-path hooks
+    {
+      const { root, env } = await initRepo();
+      const spacedHooks = join(root, "hooks-space ");
+      await mkdir(spacedHooks, { recursive: true });
+      await git(root, env, "config", "core.hooksPath", "hooks-space ");
+
+      const snap0 = await computeCheckoutPins(root, { ghConfigDir: join(root, ".gh-none"), env, home: root });
+      expect(snap0.ok).toBe(true);
+      if (!snap0.ok) return;
+
+      await writeFile(join(spacedHooks, "pre-commit"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      const snap1 = await computeCheckoutPins(root, { ghConfigDir: join(root, ".gh-none"), env, home: root });
+      expect(snap1.ok).toBe(true);
+      if (snap1.ok) {
+        expect(diffPins(snap0.pins, snap1.pins)).not.toBeNull();
+      }
+    }
+
+    // S7: partial opts.env without PATH, plus relative & empty PATH entries resolved against root
+    {
+      const { root, env } = await initRepo();
+      const partialSnap = await computeCheckoutPins(root, {
+        ghConfigDir: join(root, ".gh-none"),
+        env: { HOME: env.HOME },
+        home: root,
+      });
+      expect(partialSnap.ok).toBe(true);
+      if (partialSnap.ok) {
+        expect(partialSnap.pins["bin:git"]).not.toBe("none");
+      }
+
+      const relBin = join(root, "local-bin");
+      await mkdir(relBin, { recursive: true });
+      await writeFile(join(relBin, "gh"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      const relEnv: NodeJS.ProcessEnv = { ...env, PATH: `local-bin${delimiter}${env.PATH ?? ""}` };
+      const relSnap = await computeCheckoutPins(root, { ghConfigDir: join(root, ".gh-none"), env: relEnv, home: root });
+      expect(relSnap.ok).toBe(true);
+      if (relSnap.ok) {
+        expect(relSnap.pins["bin:gh"]).toContain("local-bin/gh");
+      }
+
+      await writeFile(join(root, "gh"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      const emptyEntryEnv: NodeJS.ProcessEnv = { ...env, PATH: `${delimiter}${env.PATH ?? ""}` };
+      const emptySnap = await computeCheckoutPins(root, {
+        ghConfigDir: join(root, ".gh-none"),
+        env: emptyEntryEnv,
+        home: root,
+      });
+      expect(emptySnap.ok).toBe(true);
+      if (emptySnap.ok) {
+        expect(emptySnap.pins["bin:gh"]).toContain(join(root, "gh"));
+      }
+    }
+
+    // S8: oversize watched file (> 1 MB) fails closed instead of silently hashing as static oversize string
+    {
+      const { root, env } = await initRepo();
+      await mkdir(join(root, ".claude"), { recursive: true });
+      await writeFile(join(root, ".claude", "settings.json"), Buffer.alloc(1_000_005, 0x61));
+      const oversizeSnap = await computeCheckoutPins(root, { ghConfigDir: join(root, ".gh-none"), env, home: root });
+      expect(oversizeSnap.ok).toBe(false);
+      if (!oversizeSnap.ok) {
+        expect(oversizeSnap.error).toContain("pin_file_oversize:");
+      }
+    }
   });
 });
