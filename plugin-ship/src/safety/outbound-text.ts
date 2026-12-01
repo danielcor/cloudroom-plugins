@@ -15,7 +15,7 @@ const REVIEWED_MARKER_RE = /^<!-- cloudroom-ship reviewed=[0-9a-f]{40} -->\r?\n/
 const AT_OR_BOT_CMD_RE =
   /^[ \t]*(?:\/|(?:bors|atlantis|homu)\b|(?:re)?test this please|ok to test|add to whitelist)|(?:^|[^A-Za-z0-9_])@[A-Za-z0-9]/imu;
 const URL_HTML_IMAGE_RE =
-  /(?:^|[^a-z0-9+.-])[a-z][a-z0-9+.-]{0,31}:[\\/]{2}|(?:^|[\s"'=(<])[\\/]{2}[\w-]|!\[|\]\(|^ {0,3}\[[^\]\n]{1,200}\]:|\bwww\.|\b(?:src|srcset|href|poster|cite|longdesc|background)[ \t]*=/imu;
+  /(?:^|[^a-z0-9+.-])[a-z][a-z0-9+.-]{0,31}:[\\/]{2}|(?:^|[\s"'=(<])[\\/]{2}[\w-]|!\[|\]\(|^ {0,3}\[[^\]\n]{1,200}\]:|\bwww\.|\b(?:src|srcset|href|poster|cite|longdesc|background)[ \t]*=|<[a-z][a-z0-9+.-]{1,31}:[^\x00-\x20<>]*>|<[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)*>/imu;
 const CLOSING_KEYWORD_RE =
   /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?:[ \t]*:[ \t]*|[ \t]+)(?:(?:[\w.-]{1,100}\/[\w.-]{1,100})?#|GH-|https?:\/\/[^\s]{1,256}\/(?:issues|pull)\/)\d/iu;
 const CI_SKIP_RE =
@@ -39,6 +39,9 @@ export function validateCommentText(
   text: string,
   opts: { requireMarker?: boolean; requireReviewedSha?: boolean } = {},
 ): TextValidationResult {
+  if (opts.requireMarker === false && opts.requireReviewedSha) {
+    return { ok: false, reason: "conflicting options: requireReviewedSha requires a comment marker" };
+  }
   const commonErr = checkCommonText(text);
   if (commonErr) return { ok: false, reason: commonErr };
 

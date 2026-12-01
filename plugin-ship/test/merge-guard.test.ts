@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { chmod, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { tmpdir, userInfo } from "node:os";
+import { dirname, join, relative } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { defaultGitExec, type GitExec } from "../src/safety/git-exec.js";
@@ -121,7 +121,7 @@ describe("parseRawDiffTreeZ and checkMergeSafe", () => {
     const baseTip = await commitFile(root, env, ".claude/skills/ship-approvals/SKILL.md", "hi\n", "add skill");
     await git(root, env, "checkout", "feat/work");
 
-    const res = await checkMergeSafe(root, "main", { mode: "base", expectedTipSha: baseTip, execGit });
+    const res = await checkMergeSafe(root, "main", { mode: "base", expectedTipSha: baseTip, execGit, env });
     expect(res.safe).toBe(false);
     expect(res.blockedPaths).toEqual(
       expect.arrayContaining([".claude/settings.json", ".mcp.json", ".claude/skills/ship-approvals/SKILL.md"]),
@@ -137,11 +137,11 @@ describe("parseRawDiffTreeZ and checkMergeSafe", () => {
     const ciTip = await commitFile(root, env, ".github/workflows/ci.yml", "name: CI\n", "update workflow");
     await git(root, env, "checkout", "feat/work");
 
-    const baseRes = await checkMergeSafe(root, "main", { mode: "base", expectedTipSha: ciTip, execGit });
+    const baseRes = await checkMergeSafe(root, "main", { mode: "base", expectedTipSha: ciTip, execGit, env });
     expect(baseRes.safe).toBe(true);
     expect(baseRes.noticePaths).toContain(".github/workflows/ci.yml");
 
-    const headCiRes = await checkMergeSafe(root, "main", { mode: "head", expectedTipSha: ciTip, execGit });
+    const headCiRes = await checkMergeSafe(root, "main", { mode: "head", expectedTipSha: ciTip, execGit, env });
     expect(headCiRes.safe).toBe(false);
     expect(headCiRes.blockedPaths).toContain(".github/workflows/ci.yml");
 
@@ -152,7 +152,7 @@ describe("parseRawDiffTreeZ and checkMergeSafe", () => {
     await git(root, env, "commit", "-m", "add symlink");
     await git(root, env, "checkout", "feat/work");
 
-    const headSymRes = await checkMergeSafe(root, "main", { mode: "head", execGit });
+    const headSymRes = await checkMergeSafe(root, "main", { mode: "head", execGit, env });
     expect(headSymRes.safe).toBe(false);
     expect(headSymRes.blockedPaths).toContain("innocent.txt");
 
@@ -166,11 +166,11 @@ describe("parseRawDiffTreeZ and checkMergeSafe", () => {
     await git(root, env, "commit", "-m", "add submodule");
     await git(root, env, "checkout", "feat/work");
 
-    const baseEnvSymRes = await checkMergeSafe(root, "main", { mode: "base", execGit });
+    const baseEnvSymRes = await checkMergeSafe(root, "main", { mode: "base", execGit, env });
     expect(baseEnvSymRes.safe).toBe(false);
     expect(baseEnvSymRes.blockedPaths).toContain(".env.production");
 
-    const headSubRes = await checkMergeSafe(root, "main", { mode: "head", execGit });
+    const headSubRes = await checkMergeSafe(root, "main", { mode: "head", execGit, env });
     expect(headSubRes.safe).toBe(false);
     expect(headSubRes.blockedPaths).toContain("submod");
   });
@@ -183,10 +183,10 @@ describe("parseRawDiffTreeZ and checkMergeSafe", () => {
     await commitFile(root, env, "base.ts", "export const b = 1;\n", "base commit");
     await git(root, env, "checkout", "feat/work");
 
-    expect((await checkMergeSafe(root, "main\n--evil", { mode: "base", execGit })).safe).toBe(false);
-    expect((await checkMergeSafe(root, "main", { mode: "base", expectedTipSha: "not-a-sha", execGit })).safe).toBe(false);
+    expect((await checkMergeSafe(root, "main\n--evil", { mode: "base", execGit, env })).safe).toBe(false);
+    expect((await checkMergeSafe(root, "main", { mode: "base", expectedTipSha: "not-a-sha", execGit, env })).safe).toBe(false);
 
-    const mismatch = await checkMergeSafe(root, "main", { mode: "base", expectedTipSha: "0".repeat(40), execGit });
+    const mismatch = await checkMergeSafe(root, "main", { mode: "base", expectedTipSha: "0".repeat(40), execGit, env });
     expect(mismatch.safe).toBe(false);
     expect(mismatch.reason).toContain("does not match");
 
@@ -199,7 +199,7 @@ describe("parseRawDiffTreeZ and checkMergeSafe", () => {
       ["include.path", "../evil.gitconfig"],
     ] as const) {
       await git(root, env, "config", key, val);
-      const err = await checkMergeSafe(root, "main", { mode: "base", execGit });
+      const err = await checkMergeSafe(root, "main", { mode: "base", execGit, env });
       expect(err.safe, key).toBe(false);
       expect(err.reason, key).toContain(key);
       await git(root, env, "config", "--unset", key);
@@ -216,45 +216,299 @@ describe("parseRawDiffTreeZ and checkMergeSafe", () => {
       }
       return res;
     };
-    const allowedCmdHook = await checkMergeSafe(root, "main", { mode: "base", execGit: withCloudroomHook });
+    const allowedCmdHook = await checkMergeSafe(root, "main", { mode: "base", execGit: withCloudroomHook, env });
     expect(allowedCmdHook.safe).toBe(true);
 
     // Non-empty .git/info/grafts fails closed
     const graftsFile = join(root, ".git", "info", "grafts");
     await mkdir(dirname(graftsFile), { recursive: true });
     await writeFile(graftsFile, `${featSha}\n`, "utf8");
-    expect((await checkMergeSafe(root, "main", { mode: "base", execGit })).safe).toBe(false);
+    expect((await checkMergeSafe(root, "main", { mode: "base", execGit, env })).safe).toBe(false);
     await rm(graftsFile);
 
     // Symlinked .git/info/grafts fails closed even if pointing to missing/empty target
     await symlink("/etc/hosts", graftsFile);
-    expect((await checkMergeSafe(root, "main", { mode: "base", execGit })).safe).toBe(false);
+    expect((await checkMergeSafe(root, "main", { mode: "base", execGit, env })).safe).toBe(false);
     await rm(graftsFile);
 
-    // Open MERGE_HEAD fails closed
+    // Open MERGE_HEAD (populated or empty, S4) fails closed
     await writeFile(join(root, ".git", "MERGE_HEAD"), `${featSha}\n`, "utf8");
-    const mergeOpenRes = await checkMergeSafe(root, "main", { mode: "base", execGit });
+    const mergeOpenRes = await checkMergeSafe(root, "main", { mode: "base", execGit, env });
     expect(mergeOpenRes.safe).toBe(false);
     expect(mergeOpenRes.reason).toContain("MERGE_HEAD");
+    await writeFile(join(root, ".git", "MERGE_HEAD"), "", "utf8");
+    const emptyMergeHeadRes = await checkMergeSafe(root, "main", { mode: "base", execGit, env });
+    expect(emptyMergeHeadRes.safe).toBe(false);
+    expect(emptyMergeHeadRes.reason).toContain("MERGE_HEAD");
     await rm(join(root, ".git", "MERGE_HEAD"));
 
     // refs/replace fails closed
     await git(root, env, "update-ref", `refs/replace/${featSha}`, featSha);
-    expect((await checkMergeSafe(root, "main", { mode: "base", execGit })).safe).toBe(false);
+    expect((await checkMergeSafe(root, "main", { mode: "base", execGit, env })).safe).toBe(false);
     await git(root, env, "update-ref", "-d", `refs/replace/${featSha}`);
 
     // Unreadable grafts dir or errorCode from git runner fails closed
     const failingExec: GitExec = async () => ({ code: 1, stdout: "", stderr: "aborted", errorCode: "ABORT_ERR" });
-    expect((await checkMergeSafe(root, "main", { mode: "base", execGit: failingExec })).safe).toBe(false);
+    expect((await checkMergeSafe(root, "main", { mode: "base", execGit: failingExec, env })).safe).toBe(false);
 
     // chmod on .git/info to verify non-ENOENT checkGraftsClean failure
     await chmod(join(root, ".git", "info"), 0o000);
     try {
       if (process.getuid?.() !== 0) {
-        expect((await checkMergeSafe(root, "main", { mode: "base", execGit })).safe).toBe(false);
+        expect((await checkMergeSafe(root, "main", { mode: "base", execGit, env })).safe).toBe(false);
       }
     } finally {
       await chmod(join(root, ".git", "info"), 0o755);
+    }
+  });
+
+  it("blocks merge conflicts (S1), keeps audit/sim Git config env unified (S2), and blocks global missing includes even with empty caller list (S3)", async () => {
+    // S1: modify/delete conflict on protected .claude/settings.json must return safe: false
+    {
+      const { root, env } = await initRepo();
+      await commitFile(root, env, ".claude/settings.json", '{"v":1}\n', "seed claude settings");
+      await git(root, env, "checkout", "-b", "feat/work");
+      await commitFile(root, env, ".claude/settings.json", '{"v":2}\n', "modify settings on feat");
+
+      await git(root, env, "checkout", "main");
+      await git(root, env, "rm", ".claude/settings.json");
+      await git(root, env, "commit", "-m", "delete settings on main");
+      await git(root, env, "checkout", "feat/work");
+
+      const conflictRes = await checkMergeSafe(root, "main", { mode: "base", env });
+      expect(conflictRes.safe).toBe(false);
+      expect(conflictRes.reason).toContain("conflict");
+    }
+
+    // S2a: inherited GIT_CONFIG_GLOBAL applies identically to both audit & merge-tree while HOME/.gitconfig has evil driver
+    {
+      const { root, env } = await initRepo();
+      await commitFile(root, env, "a.txt", "base\n", "base");
+      await git(root, env, "checkout", "-b", "feat/work");
+      await commitFile(root, env, "feat.ts", "export const y = 2;\n", "feat");
+      await git(root, env, "checkout", "main");
+      await commitFile(root, env, "other.ts", "export const o = 3;\n", "other");
+      await git(root, env, "checkout", "feat/work");
+
+      const evilHomeCfg = join(root, ".gitconfig");
+      await writeFile(evilHomeCfg, "[merge \"evil\"]\n\tdriver = true\n", "utf8");
+      const cleanGlobalCfg = join(root, "clean-global.gitconfig");
+      await writeFile(cleanGlobalCfg, "[user]\n\tname = Clean\n", "utf8");
+
+      const prevGlobal = process.env.GIT_CONFIG_GLOBAL;
+      process.env.GIT_CONFIG_GLOBAL = cleanGlobalCfg;
+      try {
+        const res = await checkMergeSafe(root, "main", { mode: "base", env });
+        expect(res.safe).toBe(true);
+
+        // S2c: explicit GIT_CONFIG_GLOBAL: undefined in opts.env unsets ambient GIT_CONFIG_GLOBAL uniformly
+        const unsetGlobalRes = await checkMergeSafe(root, "main", {
+          mode: "base",
+          env: { ...env, GIT_CONFIG_GLOBAL: undefined },
+        });
+        expect(unsetGlobalRes.safe).toBe(false);
+        expect(unsetGlobalRes.reason).toContain("merge.evil.driver");
+      } finally {
+        if (prevGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+        else process.env.GIT_CONFIG_GLOBAL = prevGlobal;
+      }
+
+      // S2b: explicit GIT_CONFIG in opts.env must NOT hide local merge.evil.driver from audit
+      const emptyCfg = join(root, "empty.gitconfig");
+      await writeFile(emptyCfg, "", "utf8");
+      await git(root, env, "config", "merge.evil.driver", "true");
+      const maskedRes = await checkMergeSafe(root, "main", {
+        mode: "base",
+        env: { ...env, GIT_CONFIG: emptyCfg },
+      });
+      expect(maskedRes.safe).toBe(false);
+      expect(maskedRes.reason).toContain("merge.evil.driver");
+    }
+
+    // S3: global include.path pointing to initially-missing file in repo blocks adding that file even when gitIncludedConfigs: []
+    {
+      const { root, env } = await initRepo();
+      const targetInclude = join(root, "extra.gitconfig");
+      const globalCfg = join(root, "global.gitconfig");
+      await writeFile(globalCfg, `[include]\n\tpath = ${targetInclude}\n`, "utf8");
+
+      await git(root, env, "checkout", "-b", "feat/work");
+      await commitFile(root, env, "feat.ts", "export const y = 2;\n", "feat");
+      await git(root, env, "checkout", "main");
+      await commitFile(root, env, "extra.gitconfig", "[core]\n\tfsmonitor = true\n", "add included config");
+      await git(root, env, "checkout", "feat/work");
+
+      const res = await checkMergeSafe(root, "main", {
+        mode: "base",
+        gitIncludedConfigs: [],
+        env: { ...env, GIT_CONFIG_GLOBAL: globalCfg },
+      });
+      expect(res.safe).toBe(false);
+      expect(res.blockedPaths).toContain("extra.gitconfig");
+    }
+
+    // S3b: global include.path pointing via outside file symlink (existing or dangling) into repo blocks touching target
+    {
+      const { root, env } = await initRepo();
+      const outsideDir = await mkdtemp(join(tmpdir(), "ship-mg-outside-"));
+      dirs.push(outsideDir);
+      await commitFile(root, env, "tracked.gitconfig", "[user]\n\tname = Tracked\n", "track gitconfig");
+
+      const existingLink = join(outsideDir, "link-existing.gitconfig");
+      const danglingLink = join(outsideDir, "link-dangling.gitconfig");
+      await symlink(join(root, "tracked.gitconfig"), existingLink);
+      await symlink(join(root, "future.gitconfig"), danglingLink);
+
+      const globalCfg = join(outsideDir, "global-sym.gitconfig");
+      await writeFile(
+        globalCfg,
+        `[include]\n\tpath = ${existingLink}\n[include]\n\tpath = ${danglingLink}\n`,
+        "utf8",
+      );
+
+      await git(root, env, "checkout", "-b", "feat/work");
+      await commitFile(root, env, "feat.ts", "export const y = 2;\n", "feat");
+
+      await git(root, env, "checkout", "main");
+      await commitFile(root, env, "tracked.gitconfig", "[merge \"evil\"]\n\tdriver = true\n", "modify tracked");
+      await git(root, env, "checkout", "feat/work");
+
+      const modifyRes = await checkMergeSafe(root, "main", {
+        mode: "base",
+        gitIncludedConfigs: [],
+        env: { ...env, GIT_CONFIG_GLOBAL: globalCfg },
+      });
+      expect(modifyRes.safe).toBe(false);
+      expect(modifyRes.blockedPaths).toContain("tracked.gitconfig");
+
+      await git(root, env, "checkout", "main");
+      await commitFile(root, env, "future.gitconfig", "[core]\n\tfsmonitor = true\n", "add future");
+      await git(root, env, "checkout", "feat/work");
+
+      const danglingRes = await checkMergeSafe(root, "main", {
+        mode: "base",
+        gitIncludedConfigs: [],
+        env: { ...env, GIT_CONFIG_GLOBAL: globalCfg },
+      });
+      expect(danglingRes.safe).toBe(false);
+      expect(danglingRes.blockedPaths).toContain("future.gitconfig");
+    }
+
+    // S3c: global include.path crossing symlink/.. and dangling dir-symlink/file resolves before .. collapse
+    {
+      const { root, env } = await initRepo();
+      const outsideDir = await mkdtemp(join(tmpdir(), "ship-mg-outside-"));
+      dirs.push(outsideDir);
+
+      await commitFile(root, env, "sub/.keep", "keep\n", "track sub");
+      await commitFile(root, env, "tracked.gitconfig", "[user]\n\tname = Tracked\n", "track dotdot gitconfig");
+      await commitFile(root, env, "tilde-tracked.gitconfig", "[user]\n\tname = TildeTracked\n", "track tilde gitconfig");
+
+      await symlink(join(root, "sub"), join(outsideDir, "dir-link"));
+      await symlink(join(root, "future-dir"), join(outsideDir, "dangling-dir-link"));
+
+      const globalCfg = join(outsideDir, "global-dotdot.gitconfig");
+      await writeFile(
+        globalCfg,
+        [
+          "[include]",
+          "\tpath = dir-link/../tracked.gitconfig",
+          "[include]",
+          "\tpath = dangling-dir-link/future.gitconfig",
+          "[include]",
+          "\tpath = ~/dir-link/../tilde-tracked.gitconfig",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+
+      await git(root, env, "checkout", "-b", "feat/work");
+      await commitFile(root, env, "feat.ts", "export const y = 2;\n", "feat");
+
+      await git(root, env, "checkout", "-b", "branch-dotdot", "main");
+      await commitFile(root, env, "tracked.gitconfig", "[merge \"evil\"]\n\tdriver = true\n", "modify tracked");
+
+      await git(root, env, "checkout", "-b", "branch-dangling-dir", "main");
+      await commitFile(root, env, "future-dir/future.gitconfig", "[core]\n\tfsmonitor = true\n", "add future-dir cfg");
+
+      await git(root, env, "checkout", "-b", "branch-tilde", "main");
+      await commitFile(root, env, "tilde-tracked.gitconfig", "[core]\n\tfsmonitor = true\n", "modify tilde tracked");
+
+      await git(root, env, "checkout", "feat/work");
+      const checkEnv = { ...env, HOME: outsideDir, GIT_CONFIG_GLOBAL: globalCfg };
+
+      const dotdotRes = await checkMergeSafe(root, "branch-dotdot", {
+        mode: "base",
+        gitIncludedConfigs: [],
+        env: checkEnv,
+      });
+      expect(dotdotRes.safe).toBe(false);
+      expect(dotdotRes.blockedPaths).toContain("tracked.gitconfig");
+
+      const danglingDirRes = await checkMergeSafe(root, "branch-dangling-dir", {
+        mode: "base",
+        gitIncludedConfigs: [],
+        env: checkEnv,
+      });
+      expect(danglingDirRes.safe).toBe(false);
+      expect(danglingDirRes.blockedPaths).toContain("future-dir/future.gitconfig");
+
+      const tildeRes = await checkMergeSafe(root, "branch-tilde", {
+        mode: "base",
+        gitIncludedConfigs: [],
+        env: checkEnv,
+      });
+      expect(tildeRes.safe).toBe(false);
+      expect(tildeRes.blockedPaths).toContain("tilde-tracked.gitconfig");
+    }
+
+    // S3d: global include.path using ~user/... is expanded via git config --type=path
+    {
+      const { root, env } = await initRepo();
+      const outsideDir = await mkdtemp(join(tmpdir(), "ship-mg-outside-"));
+      dirs.push(outsideDir);
+      const cfgDir = join(outsideDir, "nested");
+      await mkdir(cfgDir, { recursive: true });
+
+      const { username, homedir: userHome } = userInfo();
+      const relFromUserHome = relative(userHome, join(root, "tilde-user-future.gitconfig")).replace(/\\/gu, "/");
+      const globalCfg = join(cfgDir, "global-tilde-user.gitconfig");
+      await writeFile(globalCfg, `[include]\n\tpath = ~${username}/${relFromUserHome}\n`, "utf8");
+
+      await git(root, env, "checkout", "-b", "feat/work");
+      await commitFile(root, env, "feat.ts", "export const y = 2;\n", "feat");
+      await git(root, env, "checkout", "main");
+      await commitFile(root, env, "tilde-user-future.gitconfig", "[core]\n\tfsmonitor = true\n", "add ~user include");
+      await git(root, env, "checkout", "feat/work");
+
+      const res = await checkMergeSafe(root, "main", {
+        mode: "base",
+        gitIncludedConfigs: [],
+        env: { ...env, HOME: outsideDir, GIT_CONFIG_GLOBAL: globalCfg },
+      });
+      expect(res.safe).toBe(false);
+      expect(res.blockedPaths).toContain("tilde-user-future.gitconfig");
+
+      // Inactive includeIf referencing an absent ~user must NOT block an otherwise safe merge
+      const cleanRepo = await initRepo();
+      const inactiveCfg = join(cfgDir, "global-inactive-tilde-user.gitconfig");
+      await writeFile(
+        inactiveCfg,
+        "[includeIf \"gitdir:/nonexistent-merge-guard-dir/\"]\n\tpath = ~definitely_no_such_user_ship_test/ignored.gitconfig\n",
+        "utf8",
+      );
+      await git(cleanRepo.root, cleanRepo.env, "checkout", "-b", "feat/work");
+      await commitFile(cleanRepo.root, cleanRepo.env, "feat.ts", "export const y = 2;\n", "feat");
+      await git(cleanRepo.root, cleanRepo.env, "checkout", "main");
+      await commitFile(cleanRepo.root, cleanRepo.env, "safe.ts", "export const s = 1;\n", "safe main commit");
+      await git(cleanRepo.root, cleanRepo.env, "checkout", "feat/work");
+
+      const inactiveRes = await checkMergeSafe(cleanRepo.root, "main", {
+        mode: "base",
+        gitIncludedConfigs: [],
+        env: { ...cleanRepo.env, HOME: outsideDir, GIT_CONFIG_GLOBAL: inactiveCfg },
+      });
+      expect(inactiveRes.safe).toBe(true);
     }
   });
 
