@@ -1,6 +1,13 @@
+import { tmpdir } from "node:os";
 import { describe, expect, it, vi } from "vitest";
 import { GitHubBotClient } from "../src/github/bot.js";
-import { ghFetchRepoMeta, ghFindOpenPr, parseGitHubRemoteUrl, parseRepoSlug } from "../src/github/client.js";
+import {
+  defaultAuthorGitExec,
+  ghFetchRepoMeta,
+  ghFindOpenPr,
+  parseGitHubRemoteUrl,
+  parseRepoSlug,
+} from "../src/github/client.js";
 import {
   fetchPrDiscussion,
   filterTrustedPrComments,
@@ -8,6 +15,7 @@ import {
   MAX_COMMENT_ITEMS,
   MAX_TOTAL_COMMENT_BYTES,
   MAX_UNIQUE_COMMENTERS,
+  PR_DISCUSSION_GRAPHQL_QUERY,
   sanitizeHiddenMarkup,
   stripBlockquotes,
   truncateUtf8,
@@ -190,6 +198,25 @@ describe("ghFetchRepoMeta & ghFindOpenPr", () => {
     await expect(ghFindOpenPr("/tmp/repo", "acme/demo", "--exec=evil")).rejects.toThrow(/Invalid branch name/u);
     await expect(ghFindOpenPr("/tmp/repo", "acme/demo", "feat\nship")).rejects.toThrow(/Invalid branch name/u);
     await expect(ghFindOpenPr("/tmp/repo", "acme/demo", "feat:ship")).rejects.toThrow(/Invalid branch name/u);
+
+    // S12: author Git subprocesses preserve GH_HOST while gh lookups explicitly target --hostname=github.com
+    const prevGhHost = process.env.GH_HOST;
+    process.env.GH_HOST = "ghe.example.com";
+    try {
+      const hookEnvRes = await defaultAuthorGitExec(tmpdir(), [
+        "-c",
+        "alias.printhost=!printf %s \"$GH_HOST\"",
+        "printhost",
+      ]);
+      expect(hookEnvRes.code).toBe(0);
+      expect(hookEnvRes.stdout).toBe("ghe.example.com");
+    } finally {
+      if (prevGhHost === undefined) {
+        delete process.env.GH_HOST;
+      } else {
+        process.env.GH_HOST = prevGhHost;
+      }
+    }
   });
 });
 
@@ -240,6 +267,13 @@ describe("comment sanitization & truncation", () => {
 
     // S3b: Unclosed HTML <blockquote> on a discarded Markdown '>' line must not swallow the surrounding reply
     expect(stripBlockquotes("> <blockquote>unclosed quote\n\nActual reply")).toBe("Actual reply");
+
+    // S3c: CommonMark ordered lists interrupt paragraphs ONLY when non-empty and starting at 1; empty bullets also don't interrupt
+    expect(stripBlockquotes("> Quoted paragraph\n2. Still quoted")).toBe("");
+    expect(stripBlockquotes("> Quoted paragraph\n1.\nStill quoted")).toBe("");
+    expect(stripBlockquotes("> Quoted paragraph\n-\nStill quoted")).toBe("");
+    expect(stripBlockquotes("> Quoted paragraph\n1. Real list item")).toBe("1. Real list item");
+    expect(stripBlockquotes("> Quoted paragraph\n- Real bullet")).toBe("- Real bullet");
   });
 
   it("preserves single leading ship marker while fixed-point stripping nested comments and invisible chars", () => {
@@ -426,6 +460,17 @@ describe("filterTrustedPrComments & fetchPrDiscussion", () => {
     expect(newestTen.items[0]!.id).toBe("c-01");
     expect(newestTen.items[9]!.id).toBe("c-10");
 
+    // S6: Calling filterTrustedPrComments directly with newest-first input still retains newest 10 chronologically
+    const newestTenFromReverseInput = filterTrustedPrComments({
+      discussion: {
+        pr: newestTen.pr,
+        comments: [...elevenMaxItems].reverse(),
+      },
+      collaboratorPermissions: { maintainer1: "admin" },
+    });
+    expect(newestTenFromReverseInput.droppedForBudgetCount).toBe(1);
+    expect(newestTenFromReverseInput.items.map((i) => i.id)).toEqual(newestTen.items.map((i) => i.id));
+
     // Verify per-item squeeze never emits double [truncated] markers and item-count cap keeps newest 100
     const manySmall = Array.from({ length: MAX_COMMENT_ITEMS + 5 }, (_, idx) => ({
       id: `m-${idx}`,
@@ -520,6 +565,23 @@ describe("filterTrustedPrComments & fetchPrDiscussion", () => {
                     ],
                   },
                 },
+                {
+                  rootComment: { nodes: [{ id: "PRRC_null_root", databaseId: null }] },
+                  comments: {
+                    nodes: [
+                      {
+                        id: "PRRC_orphan_reply",
+                        databaseId: 2002,
+                        body: "Reply when top-level root databaseId is null",
+                        createdAt: "2026-11-24T00:04:00Z",
+                        path: "src/b.ts",
+                        line: 5,
+                        replyTo: { id: "PRRC_null_root", databaseId: null },
+                        author: { __typename: "User", login: "author" },
+                      },
+                    ],
+                  },
+                },
               ],
             },
           },
@@ -534,13 +596,15 @@ describe("filterTrustedPrComments & fetchPrDiscussion", () => {
     expect(lookedUp).toHaveLength(MAX_UNIQUE_COMMENTERS);
     expect(lookedUp[0]).toBe("real_maintainer");
     expect(discussion.excludedCount).toBe(MAX_UNIQUE_COMMENTERS + 5);
-    expect(discussion.items).toHaveLength(3);
+    expect(discussion.items).toHaveLength(4);
     expect(discussion.items[0]!.databaseId).toBe(5001);
     expect(discussion.items[0]!.threadRootDatabaseId).toBeNull();
     expect(discussion.items[1]!.databaseId).toBe(1002);
     expect(discussion.items[1]!.threadRootDatabaseId).toBe(1001);
     expect(discussion.items[2]!.databaseId).toBe(1003);
     expect(discussion.items[2]!.threadRootDatabaseId).toBe(1001);
+    expect(discussion.items[3]!.databaseId).toBe(2002);
+    expect(discussion.items[3]!.threadRootDatabaseId).toBeNull();
   });
 });
 
@@ -603,6 +667,10 @@ describe("GitHubBotClient", () => {
         return new Response(`${prefix}${encodedTok} ${secretTok}`, { status: 401 });
       }
       if (urlStr.endsWith("/graphql")) {
+        const parsedBody = JSON.parse(String(init?.body ?? "{}")) as { query?: string };
+        if (parsedBody.query === PR_DISCUSSION_GRAPHQL_QUERY) {
+          return new Response(JSON.stringify({ data: { repository: { pullRequest: null } } }), { status: 200 });
+        }
         throw new Error(`network failure carrying ${secretTok}`);
       }
       return new Response(
@@ -611,12 +679,14 @@ describe("GitHubBotClient", () => {
       );
     });
 
-    // S1: mismatched /user login or omitted botLogin blocks writes; reads work without botLogin
+    // S1: mismatched /user login or omitted botLogin blocks writes AND arbitrary GraphQL; fixed read query works without botLogin
     const readOnlyBot = new GitHubBotClient({ token: secretTok, fetchImpl: mockFetch as typeof fetch });
     expect(await readOnlyBot.getCollaboratorPermission("acme/demo", "nobody")).toBe("none");
     await expect(
       readOnlyBot.postIssueComment("acme/demo", 1, `${SHIP_MARKER_PREFIX} -->\nBlocked without botLogin.`),
     ).rejects.toThrow(/botLogin must be configured/iu);
+    await expect(readOnlyBot.graphql("query { viewer { login } }")).rejects.toThrow(/botLogin must be configured/iu);
+    expect(await readOnlyBot.queryPrDiscussion("acme", "demo", 9)).toEqual({ repository: { pullRequest: null } });
 
     const wrongTokenBot = new GitHubBotClient({
       token: secretTok,
@@ -627,9 +697,9 @@ describe("GitHubBotClient", () => {
       wrongTokenBot.postIssueComment("acme/demo", 1, `${SHIP_MARKER_PREFIX} -->\nWrong token owner.`),
     ).rejects.toThrow(/does not match configured botLogin/iu);
     await expect(
-      wrongTokenBot.graphql("mutation { addComment(input:{}) { clientMutationId } }"),
+      wrongTokenBot.graphql("fragment F on Query { __typename } mutation { addComment(input:{}) { clientMutationId } }"),
     ).rejects.toThrow(/does not match configured botLogin/iu);
-    expect(calls.some((c) => c.method === "POST")).toBe(false);
+    expect(calls.filter((c) => c.method === "POST" && !c.url.endsWith("/graphql"))).toHaveLength(0);
 
     calls.length = 0;
     const bot = new GitHubBotClient({ token: secretTok, botLogin: "ship-bot", fetchImpl: mockFetch as typeof fetch });

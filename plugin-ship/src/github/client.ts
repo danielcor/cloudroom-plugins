@@ -4,7 +4,6 @@ export type GhExec = (cwd: string, args: readonly string[], stdin?: string) => P
 export type AuthorGitExec = (cwd: string, args: readonly string[]) => Promise<ExecResult>;
 
 const REPO_REDIRECT_ENV_KEYS = new Set([
-  "GH_HOST",
   "GIT_DIR",
   "GIT_WORK_TREE",
   "GIT_IMPLICIT_WORK_TREE",

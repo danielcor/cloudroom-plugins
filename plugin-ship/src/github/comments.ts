@@ -79,9 +79,10 @@ function stripHtmlBlockquotesOnLine(
 
 const THEMATIC_BREAK_RE = /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/u;
 const ATX_HEADING_RE = /^ {0,3}#{1,6}(?:[ \t]|$)/u;
-const LIST_ITEM_RE = /^ {0,3}(?:[-+*]|[0-9]{1,9}[.)])(?:[ \t]|$)/u;
+const PARAGRAPH_INTERRUPTING_LIST_RE = /^ {0,3}(?:[-+*]|1[.)])[ \t]+\S/u;
+const EMPTY_LIST_ITEM_RE = /^ {0,3}(?:[-+*]|[0-9]{1,9}[.)])[ \t]*$/u;
 const HTML_BLOCK_OPEN_RE =
-  /^ {0,3}(?:<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|pre|script|search|section|style|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[\s/>]|$)|<!--|<\?|<![A-Z]|<!\[CDATA\[)/iu;
+  /^ {0,3}(?:<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|pre|script|search|section|style|summary|table|tbody|td|textarea|tfoot|th|thead|title|tr|track|ul)(?:[\s/>]|$)|<!--|<\?|<![A-Z]|<!\[CDATA\[)/iu;
 
 function matchFenceOpener(line: string): { char: string; len: number } | null {
   const openMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(line);
@@ -116,7 +117,7 @@ function isNonListBlockBoundary(line: string): boolean {
 }
 
 function isCommonMarkBlockInterrupter(line: string): boolean {
-  return isNonListBlockBoundary(line) || LIST_ITEM_RE.test(line);
+  return isNonListBlockBoundary(line) || PARAGRAPH_INTERRUPTING_LIST_RE.test(line);
 }
 
 /**
@@ -154,7 +155,7 @@ export function stripBlockquotes(body: string): string {
           if (innerFence) {
             mdQuoteFence = innerFence;
             inMdQuoteParagraph = false;
-          } else if (/^(?: {4}|\t)/u.test(inner) || isNonListBlockBoundary(inner)) {
+          } else if (/^(?: {4}|\t)/u.test(inner) || isNonListBlockBoundary(inner) || EMPTY_LIST_ITEM_RE.test(inner)) {
             inMdQuoteParagraph = false;
           } else {
             inMdQuoteParagraph = true;
@@ -398,13 +399,14 @@ export function filterTrustedPrComments(input: FilterCommentsInput): FilteredPrD
   const strippedPrBody = truncateUtf8(stripBlockquotes(sanitizedPrBody.text), MAX_COMMENT_BYTES);
 
   const retainedNewestFirst: TrustedPrComment[] = [];
+  const sortedComments = [...discussion.comments].sort(compareCommentsChronologically);
   let excludedCount = 0;
   let truncatedCount = 0;
   let droppedForBudgetCount = 0;
   let totalBytes = 0;
 
-  for (let i = discussion.comments.length - 1; i >= 0; i--) {
-    const raw = discussion.comments[i]!;
+  for (let i = sortedComments.length - 1; i >= 0; i--) {
+    const raw = sortedComments[i]!;
     if (raw.isMinimized) continue;
 
     const login = raw.authorLogin?.trim() ?? "";
@@ -442,7 +444,13 @@ export function filterTrustedPrComments(input: FilterCommentsInput): FilteredPrD
 
     const databaseId = raw.databaseId ?? null;
     const threadRootDatabaseId =
-      raw.kind === "review_comment" ? (raw.threadRootDatabaseId ?? raw.databaseId ?? null) : null;
+      raw.kind !== "review_comment"
+        ? null
+        : raw.threadRootDatabaseId !== undefined
+          ? raw.threadRootDatabaseId
+          : raw.inReplyToId
+            ? null
+            : (raw.databaseId ?? null);
 
     const itemBytes = Buffer.byteLength(bounded.text, "utf8");
     if (totalBytes + itemBytes > MAX_TOTAL_COMMENT_BYTES) {
@@ -767,16 +775,17 @@ export async function fetchPrDiscussion(opts: {
   const seenThreadCommentIds = new Set<string>();
   for (const thread of pr.reviewThreads?.nodes ?? []) {
     const threadRootDbId =
-      thread?.rootComment?.nodes?.[0]?.databaseId ??
-      thread?.comments?.nodes?.find((n) => n != null)?.databaseId ??
-      null;
+      thread?.rootComment !== undefined
+        ? (thread.rootComment?.nodes?.[0]?.databaseId ?? null)
+        : (thread?.comments?.nodes?.find((n) => n != null && !n.replyTo?.id)?.databaseId ?? null);
     for (const tc of thread?.comments?.nodes ?? []) {
       if (!tc || seenThreadCommentIds.has(tc.id)) continue;
       seenThreadCommentIds.add(tc.id);
+      const isReply = Boolean(tc.replyTo?.id);
       comments.push({
         id: tc.id,
         databaseId: tc.databaseId ?? null,
-        threadRootDatabaseId: threadRootDbId ?? tc.replyTo?.databaseId ?? tc.databaseId ?? null,
+        threadRootDatabaseId: isReply ? threadRootDbId : (threadRootDbId ?? tc.databaseId ?? null),
         kind: "review_comment",
         authorLogin: tc.author?.login ?? null,
         authorType: tc.author?.__typename ?? null,

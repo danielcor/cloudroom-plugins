@@ -2,6 +2,7 @@ import { stripInvisible } from "../safety/never-edit.js";
 import { validateCommentText } from "../safety/outbound-text.js";
 import { findSecrets } from "../safety/secrets.js";
 import { parseRepoSlug } from "./client.js";
+import { PR_DISCUSSION_GRAPHQL_QUERY, type PrDiscussionGraphqlData } from "./comments.js";
 
 export interface GitHubBotClientOptions {
   token: string;
@@ -480,10 +481,7 @@ export class GitHubBotClient {
     return { id: data?.id ?? 0, state: data?.state ?? input.state };
   }
 
-  async graphql<T>(query: string, variables: Record<string, unknown> = {}): Promise<T> {
-    if (/^\s*mutation\b/iu.test(query.replace(/#[^\n]*/gu, ""))) {
-      await this.assertWriteIdentity();
-    }
+  private async executeGraphql<T>(query: string, variables: Record<string, unknown> = {}): Promise<T> {
     const { data } = await this.requestJson<{ data?: T; errors?: Array<{ message?: string }> }>(
       "POST",
       "/graphql",
@@ -497,5 +495,20 @@ export class GitHubBotClient {
       throw new Error("GitHub GraphQL response missing data.");
     }
     return data.data;
+  }
+
+  async graphql<T>(query: string, variables: Record<string, unknown> = {}): Promise<T> {
+    await this.assertWriteIdentity();
+    return this.executeGraphql<T>(query, variables);
+  }
+
+  async queryPrDiscussion(owner: string, name: string, prNumber: number): Promise<PrDiscussionGraphqlData> {
+    const parsedSlug = splitAndValidateRepoSlug(`${owner}/${name}`);
+    assertPositiveInt(prNumber, "PR number");
+    return this.executeGraphql<PrDiscussionGraphqlData>(PR_DISCUSSION_GRAPHQL_QUERY, {
+      owner: parsedSlug.owner,
+      name: parsedSlug.name,
+      number: prNumber,
+    });
   }
 }
