@@ -409,7 +409,7 @@ function tryWholeLineExempt(orig: string, eofNext: boolean, kv: AnchoredKV, isAu
   }
   const isHttpHeader = kv.isColon && !kv.quoted && kv.asciiLead && AUTH_HEADER_RE.test(kv.name) && kv.kEnd === kv.sepPos;
   if (!hasColonWs) return isHttpHeader && isPureAuth(afterRaw, true);
-  if (kv.isColon && kv.isDbl) {
+  if (kv.isColon && kv.isDbl && !kv.hadBullet) {
     if (!isValidJsonStringContent(kv.name)) return false;
     if (afterRaw.startsWith('"')) {
       const inner = unwrapQuoted(afterRaw);
