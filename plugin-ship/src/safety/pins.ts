@@ -9,6 +9,7 @@ const MAX_PIN_FILE_BYTES = 1_000_000;
 const MAX_HOOK_FILES_PER_DIR = 500;
 const READ_CHUNK_BYTES = 65_536;
 const DEFAULT_EXECVP_PATH = process.platform === "darwin" ? "/usr/bin:/bin" : "/bin:/usr/bin";
+const MAX_SHEBANG_DEPTH = 8;
 
 export type PinSnapshotResult =
   | { ok: true; pins: Record<string, string> }
@@ -184,20 +185,33 @@ async function readShebangInterpreter(filePath: string): Promise<string | null> 
   }
 }
 
-async function statBinaryMeta(binPath: string, cwd: string, depth = 0): Promise<string> {
+async function statBinaryMeta(
+  binPath: string,
+  cwd: string,
+  visited: ReadonlySet<string> = new Set(),
+  depth = 0,
+): Promise<{ ok: true; value: string } | { ok: false; error: string }> {
   try {
     const resolved = await realpath(binPath);
     const st = await stat(resolved);
-    if (!st.isFile()) return "none";
+    if (!st.isFile()) return { ok: true, value: "none" };
     const base = `${resolved} ${st.size} ${st.mtimeMs} ${st.ctimeMs} ${st.ino}`;
-    if (depth >= 2) return base;
+    if (visited.has(resolved)) {
+      return { ok: true, value: `cycle:${resolved}` };
+    }
     const interp = await readShebangInterpreter(resolved);
-    if (!interp) return base;
+    if (!interp) return { ok: true, value: base };
+    if (depth >= MAX_SHEBANG_DEPTH) {
+      return { ok: false, error: `pin_shebang_depth:${resolved}` };
+    }
+    const nextVisited = new Set(visited);
+    nextVisited.add(resolved);
     const interpPath = isAbsolute(interp) ? interp : joinRaw(cwd, interp);
-    const interpMeta = await statBinaryMeta(interpPath, cwd, depth + 1);
-    return `${base} interp=${interp}:${interpMeta}`;
+    const interpRes = await statBinaryMeta(interpPath, cwd, nextVisited, depth + 1);
+    if (!interpRes.ok) return interpRes;
+    return { ok: true, value: `${base} interp=${interp}:${interpRes.value}` };
   } catch {
-    return "none";
+    return { ok: true, value: "none" };
   }
 }
 
@@ -400,10 +414,11 @@ export async function computeCheckoutPins(
     const metas: string[] = [];
     const seen = new Set<string>();
     for (const binPath of binPaths) {
-      const meta = await statBinaryMeta(binPath, root);
-      if (meta === "none" || seen.has(meta)) continue;
-      seen.add(meta);
-      metas.push(meta);
+      const res = await statBinaryMeta(binPath, root);
+      if (!res.ok) return { ok: false, error: res.error };
+      if (res.value === "none" || seen.has(res.value)) continue;
+      seen.add(res.value);
+      metas.push(res.value);
     }
     pins[`bin:${bin}`] = metas.length > 0 ? metas.join("\n") : "none";
   }

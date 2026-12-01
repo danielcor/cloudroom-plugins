@@ -488,6 +488,27 @@ describe("parseRawDiffTreeZ and checkMergeSafe", () => {
       });
       expect(res.safe).toBe(false);
       expect(res.blockedPaths).toContain("tilde-user-future.gitconfig");
+
+      // Inactive includeIf referencing an absent ~user must NOT block an otherwise safe merge
+      const cleanRepo = await initRepo();
+      const inactiveCfg = join(cfgDir, "global-inactive-tilde-user.gitconfig");
+      await writeFile(
+        inactiveCfg,
+        "[includeIf \"gitdir:/nonexistent-merge-guard-dir/\"]\n\tpath = ~definitely_no_such_user_ship_test/ignored.gitconfig\n",
+        "utf8",
+      );
+      await git(cleanRepo.root, cleanRepo.env, "checkout", "-b", "feat/work");
+      await commitFile(cleanRepo.root, cleanRepo.env, "feat.ts", "export const y = 2;\n", "feat");
+      await git(cleanRepo.root, cleanRepo.env, "checkout", "main");
+      await commitFile(cleanRepo.root, cleanRepo.env, "safe.ts", "export const s = 1;\n", "safe main commit");
+      await git(cleanRepo.root, cleanRepo.env, "checkout", "feat/work");
+
+      const inactiveRes = await checkMergeSafe(cleanRepo.root, "main", {
+        mode: "base",
+        gitIncludedConfigs: [],
+        env: { ...cleanRepo.env, HOME: outsideDir, GIT_CONFIG_GLOBAL: inactiveCfg },
+      });
+      expect(inactiveRes.safe).toBe(true);
     }
   });
 

@@ -115,40 +115,45 @@ async function readScopedGitConfig(
   return out;
 }
 
-interface GitIncludeEntry {
-  origin: string;
-  path: string;
-}
-
-async function readGitIncludeEntries(
+async function expandGitIncludePath(
   root: string,
+  value: string,
+  isConditional: boolean,
   execGit: GitExec,
   gitOpts: GitExecOptions,
-): Promise<GitIncludeEntry[] | null> {
+): Promise<{ ok: true; path: string | null } | { ok: false }> {
+  if (!value.startsWith("~") && !value.startsWith("%(prefix)/")) {
+    return { ok: true, path: value };
+  }
   const res = await execGit(
     root,
-    ["config", "--show-origin", "--null", "--type=path", "--get-regexp", String.raw`^include(if\..*)?\.path$`],
-    gitOpts,
+    ["config", "--no-includes", "--global", "--null", "--type=path", `--default=${value}`, "--get", "ship.internal-expand"],
+    {
+      env: {
+        ...gitOpts.env,
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_CONFIG_NOSYSTEM: "1",
+      },
+    },
   );
-  if (res.errorCode !== undefined || (res.code !== 0 && res.code !== 1)) return null;
-  if (res.code === 1 || res.stdout === "") return [];
-  const tokens = res.stdout.split("\0");
-  const out: GitIncludeEntry[] = [];
-  for (let i = 0; i + 1 < tokens.length; i += 2) {
-    const origin = tokens[i]!;
-    const kv = tokens[i + 1]!;
-    const nl = kv.indexOf("\n");
-    const value = nl === -1 ? "" : kv.slice(nl + 1);
-    if (value !== "") out.push({ origin, path: value });
+  if (res.errorCode === undefined && res.code === 0) {
+    const expanded = res.stdout.endsWith("\0") ? res.stdout.slice(0, -1) : stripTrailingNewline(res.stdout);
+    return { ok: true, path: expanded };
   }
-  return out;
+  // `readScopedGitConfig` (`git config --list`) already succeeded; an unexpandable
+  // `~user` on an `includeIf.*.path` key can only come from an inactive condition.
+  if (isConditional && res.errorCode === undefined && res.code === 128) {
+    return { ok: true, path: null };
+  }
+  return { ok: false };
 }
 
 async function collectRepoGitIncludedPaths(
   entries: readonly ScopedConfigEntry[],
-  includeEntries: readonly GitIncludeEntry[],
   root: string,
-): Promise<string[]> {
+  execGit: GitExec,
+  gitOpts: GitExecOptions,
+): Promise<string[] | null> {
   const rootAbs = resolve(root);
   const rootReal = await realpath(root).catch(() => rootAbs);
   const rootCandidates = rootReal === rootAbs ? [rootAbs] : [rootAbs, rootReal];
@@ -204,18 +209,19 @@ async function collectRepoGitIncludedPaths(
     checkCandidate(cur);
   };
 
-  for (const { origin } of entries) {
-    if (!origin.startsWith("file:")) continue;
-    const originPath = origin.slice(5);
-    await maybeAddRawPath(isAbsolute(originPath) ? originPath : joinRaw(rootReal, originPath));
-  }
-  for (const { origin, path } of includeEntries) {
+  for (const { origin, key, value } of entries) {
     const originPath = origin.startsWith("file:") ? origin.slice(5) : null;
     const originRaw =
       originPath === null ? null : isAbsolute(originPath) ? originPath : joinRaw(rootReal, originPath);
-    const baseDir = originRaw !== null ? dirname(originRaw) : rootReal;
-    const targetRaw = isAbsolute(path) ? path : joinRaw(baseDir, path);
-    await maybeAddRawPath(targetRaw);
+    if ((key === "include.path" || /^includeif\..*\.path$/u.test(key)) && value !== "") {
+      const expanded = await expandGitIncludePath(root, value, key.startsWith("includeif."), execGit, gitOpts);
+      if (!expanded.ok) return null;
+      if (expanded.path !== null && expanded.path !== "") {
+        const baseDir = originRaw !== null ? dirname(originRaw) : rootReal;
+        const targetRaw = isAbsolute(expanded.path) ? expanded.path : joinRaw(baseDir, expanded.path);
+        await maybeAddRawPath(targetRaw);
+      }
+    }
     if (originRaw !== null) {
       await maybeAddRawPath(originRaw);
     }
@@ -399,12 +405,11 @@ export async function checkMergeSafe(root: string, targetRef: string, opts: Merg
   const envs = buildEffectiveGitEnvs(opts.env);
   const gitOpts: GitExecOptions = { env: envs.execGitEnv };
 
-  const [replaceRes, gitPathRes, mergeHeadPathRes, configEntries, includeEntries] = await Promise.all([
+  const [replaceRes, gitPathRes, mergeHeadPathRes, configEntries] = await Promise.all([
     execGit(root, ["for-each-ref", "--count=1", "refs/replace"], gitOpts),
     execGit(root, ["rev-parse", "--path-format=absolute", "--git-path", "info/grafts"], gitOpts),
     execGit(root, ["rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD"], gitOpts),
     readScopedGitConfig(root, execGit, gitOpts),
-    readGitIncludeEntries(root, execGit, gitOpts),
   ]);
 
   if (replaceRes.errorCode !== undefined || replaceRes.code !== 0 || replaceRes.stdout.trim() !== "") {
@@ -429,15 +434,16 @@ export async function checkMergeSafe(root: string, targetRef: string, opts: Merg
   if (configEntries === null) {
     return failResult("git config --show-origin could not be read");
   }
-  if (includeEntries === null) {
-    return failResult("git config include paths could not be read");
-  }
   const configErr = findDangerousGitConfigReason(configEntries);
   if (configErr) return failResult(configErr);
 
+  const collectedIncludes = await collectRepoGitIncludedPaths(configEntries, root, execGit, gitOpts);
+  if (collectedIncludes === null) {
+    return failResult("git config include paths could not be expanded");
+  }
   const repoIncludes = [
     ...new Set([
-      ...(await collectRepoGitIncludedPaths(configEntries, includeEntries, root)),
+      ...collectedIncludes,
       ...(opts.gitIncludedConfigs ?? []),
     ]),
   ];

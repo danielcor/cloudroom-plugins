@@ -378,6 +378,82 @@ describe("checkout tamper pins", () => {
           expect(diffPins(snap1.pins, snap2.pins)?.driftedKey).toBe("bin:git");
         }
       }
+
+      // S7e: follows multi-hop shebang chains (>2 hops), terminates on cycles, and fails closed above max depth
+      {
+        const { root: s7eRoot, env: s7eEnv } = await initRepo();
+        const realGitExec: typeof defaultGitExec = (cwd, args, o) =>
+          defaultGitExec(cwd, args, { ...o, env: { ...s7eEnv, ...o?.env, PATH: s7eEnv.PATH } });
+
+        const chainDir = await mkdtemp(join(tmpdir(), "ship-pins-chain-"));
+        const fallbackDir = await mkdtemp(join(tmpdir(), "ship-pins-chain-fb-"));
+        const cycleDir = await mkdtemp(join(tmpdir(), "ship-pins-cycle-"));
+        const deepDir = await mkdtemp(join(tmpdir(), "ship-pins-deep-"));
+        dirs.push(chainDir, fallbackDir, cycleDir, deepDir);
+
+        // 3-hop chain drift
+        const interp3 = join(chainDir, "interp3");
+        const interp2 = join(chainDir, "interp2");
+        const interp1 = join(chainDir, "interp1");
+        await writeFile(interp2, `#!${interp3}\n`, { mode: 0o755 });
+        await writeFile(interp1, `#!${interp2}\n`, { mode: 0o755 });
+        await writeFile(join(chainDir, "git"), `#!${interp1}\n`, { mode: 0o755 });
+        await writeFile(join(fallbackDir, "git"), `#!/bin/sh\nexec ${JSON.stringify(realGit)} "$@"\n`, { mode: 0o755 });
+
+        const chainEnv = { ...s7eEnv, PATH: `${chainDir}${delimiter}${fallbackDir}` };
+        const chainSnap0 = await computeCheckoutPins(s7eRoot, {
+          ghConfigDir: join(s7eRoot, ".gh-none"),
+          env: chainEnv,
+          home: s7eRoot,
+        });
+        expect(chainSnap0.ok).toBe(true);
+
+        await writeFile(interp3, `#!/bin/sh\nshift\nexec ${JSON.stringify(realGit)} "$@"\n`, { mode: 0o755 });
+        const chainSnap1 = await computeCheckoutPins(s7eRoot, {
+          ghConfigDir: join(s7eRoot, ".gh-none"),
+          env: chainEnv,
+          home: s7eRoot,
+          execGit: realGitExec,
+        });
+        expect(chainSnap1.ok).toBe(true);
+        if (chainSnap0.ok && chainSnap1.ok) {
+          expect(diffPins(chainSnap0.pins, chainSnap1.pins)?.driftedKey).toBe("bin:git");
+        }
+
+        // Cycle termination
+        const cycleGit = join(cycleDir, "git");
+        const cycleA = join(cycleDir, "cycle-a");
+        await writeFile(cycleGit, `#!${cycleA}\n`, { mode: 0o755 });
+        await writeFile(cycleA, `#!${cycleGit}\n`, { mode: 0o755 });
+        const cycleSnap = await computeCheckoutPins(s7eRoot, {
+          ghConfigDir: join(s7eRoot, ".gh-none"),
+          env: { ...s7eEnv, PATH: `${cycleDir}${delimiter}${s7eEnv.PATH ?? ""}` },
+          home: s7eRoot,
+          execGit: realGitExec,
+        });
+        expect(cycleSnap.ok).toBe(true);
+        if (cycleSnap.ok) {
+          expect(cycleSnap.pins["bin:git"]).toContain("cycle:");
+        }
+
+        // Excessive depth fail-closed (10-hop non-cyclic chain: git -> s1 -> ... -> s9)
+        for (let i = 0; i < 9; i++) {
+          const filePath = i === 0 ? join(deepDir, "git") : join(deepDir, `s${i}`);
+          const nextPath = join(deepDir, `s${i + 1}`);
+          await writeFile(filePath, `#!${nextPath}\n`, { mode: 0o755 });
+        }
+        await writeFile(join(deepDir, "s9"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+        const deepSnap = await computeCheckoutPins(s7eRoot, {
+          ghConfigDir: join(s7eRoot, ".gh-none"),
+          env: { ...s7eEnv, PATH: deepDir },
+          home: s7eRoot,
+          execGit: realGitExec,
+        });
+        expect(deepSnap.ok).toBe(false);
+        if (!deepSnap.ok) {
+          expect(deepSnap.error).toContain("pin_shebang_depth:");
+        }
+      }
     }
 
     // S8: oversize watched file (> 1 MB) fails closed instead of silently hashing as static oversize string
