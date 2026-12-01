@@ -9,8 +9,7 @@ import { stripInvisible } from "./never-edit.js";
  * TOML, INI (`=`), and HTTP `Authorization` / `Proxy-Authorization` headers:
  * optional YAML `- ` bullets, optional leading JSON `{`, or optional `.env`
  * `export`, followed by a double-quoted (`"` with `\` escapes), YAML/TOML
- * single-quoted
- * (`'` literal, doubled `''` only, no `\` escapes), or unquoted
+ * single-quoted (`'` literal, doubled `''` only, no `\` escapes), or unquoted
  * whitespace-free key (YAML `!`/`~`/`#`/`'` plain keys and TOML dotted/
  * numeric keys such as `1.Authorization`) and `:` or `=`. Safe whole-line
  * exemptions require ASCII-only framing whitespace and cover pure refs
@@ -18,8 +17,10 @@ import { stripInvisible } from "./never-edit.js";
  * `Proxy-Authorization` pure refs (letter-started RFC 9110 scheme tokens, with
  * or without space after `:`; scheme-only labels on unquoted headers only),
  * ASCII scalar keywords, empty `""`/`''`/`{ }`/`[ ]`, RFC-8259 JSON
- * double-quoted members (strict escape and U+0000..U+001F checks on
- * keys/values; single-pair YAML `- {...}`, optional `,` or `{...}`), and bare
+ * double-quoted members & colon double-quoted key/value validation (RFC-8259
+ * escape rules and U+0000..U+001F checks, allowing raw tabs on YAML `- `
+ * block-sequence entries while non-JSON YAML escapes such as `\xNN` fail
+ * closed; single-pair YAML `- {...}`, optional `,` or `{...}`), and bare
  * `KEY=` at EOF; clean ASCII-framed `#` comments (including after YAML `-` bullets), clean comparison/arrow
  * skips (` == ` / ` === ` / ` =~ ` / ` => `, `!=`/`!==`/`<=`/`>=`/`~=`,
  * unless preceded by `.env` `export`), and clean non-header `::` namespaces
@@ -35,7 +36,10 @@ import { stripInvisible } from "./never-edit.js";
  * `?=`/`.=`), TS `?`/`!` suffixes, chained/mid-line assignments (`FOO=1 TOKEN=x`),
  * multi-pair objects on one line, short generic URL query params, inline `#`
  * or `//` / block comments, cross-line indentation lookahead, raw U+2028/U+2029
- * inside JSON strings (split as line breaks, matching PR 1A-2a), CLI flags
+ * inside JSON strings (split as line breaks, matching PR 1A-2a), YAML non-JSON
+ * double-quoted escapes (e.g. `\xNN`, fail closed on exemptions), YAML plain
+ * keys with embedded colons or NBSP (`- service:token: ...`, `-\u00a0#token: ...`),
+ * TOML mixed-quoted or spaced dotted keys (`a."k" = ...`, `a . k = ...`), CLI flags
  * (`--token sample`), escape decoding, hyphen-glued JWTs, cross-detector
  * Bearer masking, quoted/spaced URL userinfo, and tab-split URLs.
  */

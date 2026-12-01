@@ -536,6 +536,7 @@ describe("config and HTTP key/value scanner", () => {
       '- "token": "\t$TOKEN",',
       '- "\\q-token": "$TOKEN"',
       '- "\\u123g-token": "$TOKEN"',
+      '- "\\x2Dtoken": "$TOKEN"',
       '- "\u0000token": "$TOKEN"',
       "- #token: sample\u200B",
       "- #token: sample\u00a0",
@@ -710,6 +711,10 @@ describe("config and HTTP key/value scanner", () => {
       '{"a": 1, "token": "sample"}',
       '{"token\u2028":"sample"}',
       '{"token\u2029":"sample"}',
+      "-\u00a0#token: sample",
+      'database."password" = "sample"',
+      'database . password = "sample"',
+      "- service:token: sample",
       "https://example.test/?token=abc",
     ];
     for (const s of outOfScope) expect(findSecrets(s), s).toEqual([]);
