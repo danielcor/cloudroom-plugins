@@ -57,6 +57,7 @@ const SAFE_STATUS_CONFIG_KEYS = new Set([
   "core.excludesfile",
   "core.sparsecheckout",
   "core.sparsecheckoutcone",
+  "core.attributesfile",
   "extensions.objectformat",
 ]);
 const STRIP_HOST_GIT_ENV_KEYS = new Set([
@@ -72,6 +73,8 @@ const GIT_CONFIG_INDEXED_RE = /^GIT_CONFIG_(?:KEY|VALUE)_/u;
 
 const stripGitOutputLineDelimiter = (s: string): string =>
   process.platform === "win32" ? s.replace(/\r?\n$/u, "") : s.endsWith("\n") ? s.slice(0, -1) : s;
+
+const stripGitfileLineEndings = (s: string): string => s.replace(/[\r\n]+$/u, "");
 
 interface EffectiveGitEnvs {
   childEnv: NodeJS.ProcessEnv;
@@ -224,6 +227,10 @@ async function runStatusInScratchGitDir(
     if (await lstat(sparseSrc).then(() => true, () => false)) {
       await symlink(sparseSrc, join(scratch, "info", "sparse-checkout"));
     }
+    const attrSrc = join(commonDir, "info", "attributes");
+    if (await lstat(attrSrc).then(() => true, () => false)) {
+      await symlink(attrSrc, join(scratch, "info", "attributes"));
+    }
 
     return await runProcess(
       "git",
@@ -247,7 +254,6 @@ async function runStatusInScratchGitDir(
           GIT_CONFIG_NOSYSTEM: "1",
           GIT_CONFIG_GLOBAL: "/dev/null",
           GIT_CONFIG_SYSTEM: "/dev/null",
-          GIT_ATTR_NOSYSTEM: "1",
         },
         timeoutMs: GIT_TIMEOUT_MS,
       },
@@ -364,13 +370,35 @@ async function streamGitlinkRecords(
   });
 }
 
-function sanitizeRemoteAddress(addr: string): string | null {
+function isProtocolCompatibleWithHelper(protocol: string, allowedHelper: string): boolean {
+  switch (allowedHelper) {
+    case "http":
+    case "https":
+      return protocol === "http:" || protocol === "https:";
+    case "ftp":
+    case "ftps":
+      return protocol === "ftp:" || protocol === "ftps:";
+    case "ssh":
+      return protocol === "ssh:" || protocol === "git+ssh:";
+    case "git":
+      return protocol === "git:";
+    case "file":
+      return protocol === "file:";
+    default:
+      return false;
+  }
+}
+
+function sanitizeRemoteAddress(addr: string, allowedHelper?: string): string | null {
   if (!addr) return null;
   if (addr.includes("://")) {
     try {
       const parsed = new URL(addr);
       if (!ALLOWED_URL_PROTOCOLS.has(parsed.protocol)) return null;
       if (parsed.protocol !== "file:" && parsed.hostname === "") return null;
+      if (allowedHelper !== undefined && !isProtocolCompatibleWithHelper(parsed.protocol, allowedHelper)) {
+        return null;
+      }
       if (parsed.protocol === "ssh:" || parsed.protocol === "git+ssh:") {
         parsed.password = "";
         if (parsed.username !== "" && !/^[a-zA-Z0-9._-]+$/u.test(parsed.username)) {
@@ -387,15 +415,23 @@ function sanitizeRemoteAddress(addr: string): string | null {
       return null;
     }
   }
-  const scpPlain = /^([a-zA-Z0-9._-]+)@([a-zA-Z0-9.-]+):([^\s@]+)$/u.exec(addr);
-  if (scpPlain) {
-    return addr;
+  if (allowedHelper !== undefined && allowedHelper !== "ssh" && allowedHelper !== "file") {
+    return null;
   }
-  const scpWithPass = /^([a-zA-Z0-9._-]+):([^/@\s]+)@([a-zA-Z0-9.-]+):([^\s@]+)$/u.exec(addr);
-  if (scpWithPass) {
-    return `${scpWithPass[1]}@${scpWithPass[3]}:${scpWithPass[4]}`;
+  if (allowedHelper === undefined || allowedHelper === "ssh") {
+    const scpPlain = /^([a-zA-Z0-9._-]+)@([a-zA-Z0-9.-]+):([^\s@]+)$/u.exec(addr);
+    if (scpPlain) {
+      return addr;
+    }
+    const scpWithPass = /^([a-zA-Z0-9._-]+):([^/@\s]+)@([a-zA-Z0-9.-]+):([^\s@]+)$/u.exec(addr);
+    if (scpWithPass) {
+      return `${scpWithPass[1]}@${scpWithPass[3]}:${scpWithPass[4]}`;
+    }
+    if (/^[a-zA-Z0-9][a-zA-Z0-9._-]*:[^\s@:]+$/u.test(addr)) {
+      return addr;
+    }
   }
-  if ((addr.startsWith("/") || addr.startsWith("./") || addr.startsWith("../")) && !addr.includes("::")) {
+  if ((allowedHelper === undefined || allowedHelper === "file") && /^(?!\s)[^:@?#\0]+$/u.test(addr)) {
     return addr;
   }
   return null;
@@ -405,11 +441,12 @@ function sanitizeRemoteUrl(rawUrl: string): string | null {
   const helperMatch = /^([a-zA-Z0-9][a-zA-Z0-9+._-]*)::(.*)$/su.exec(rawUrl);
   if (helperMatch) {
     const helper = helperMatch[1]!;
+    const helperLower = helper.toLowerCase();
     const addr = helperMatch[2]!;
-    if (!SUPPORTED_REMOTE_HELPERS.has(helper.toLowerCase()) || addr.includes("::")) {
+    if (!SUPPORTED_REMOTE_HELPERS.has(helperLower) || addr.includes("::")) {
       return null;
     }
-    const cleanAddr = sanitizeRemoteAddress(addr);
+    const cleanAddr = sanitizeRemoteAddress(addr, helperLower);
     return cleanAddr === null ? null : `${helper}::${cleanAddr}`;
   }
   return sanitizeRemoteAddress(rawUrl);
@@ -547,15 +584,20 @@ async function checkWorktreeDotGit(worktreeRoot: string): Promise<string | null>
   try {
     const st = await lstat(dotGitPath);
     if (st.isSymbolicLink()) return dotGitPath;
-    if (st.isDirectory()) return null;
-    if (!st.isFile() || st.size > MAX_GITFILE_BYTES) return dotGitPath;
-    const raw = stripGitOutputLineDelimiter(await readFile(dotGitPath, "utf8"));
-    const match = /^gitdir:[ \t]+(.+)$/su.exec(raw);
-    if (!match || !match[1]) return dotGitPath;
-    const targetRes = await validatePlainDirTarget(worktreeRoot, match[1]);
-    if (!targetRes.ok) return targetRes.issue;
+    let gitDirPath: string;
+    if (st.isDirectory()) {
+      gitDirPath = dotGitPath;
+    } else {
+      if (!st.isFile() || st.size > MAX_GITFILE_BYTES) return dotGitPath;
+      const raw = stripGitfileLineEndings(await readFile(dotGitPath, "utf8"));
+      const match = /^gitdir:[ \t]+(.+)$/su.exec(raw);
+      if (!match || !match[1]) return dotGitPath;
+      const targetRes = await validatePlainDirTarget(worktreeRoot, match[1]);
+      if (!targetRes.ok) return targetRes.issue;
+      gitDirPath = targetRes.dir;
+    }
 
-    const commonDirFile = join(targetRes.dir, "commondir");
+    const commonDirFile = join(gitDirPath, "commondir");
     let commonStat: Awaited<ReturnType<typeof lstat>> | null = null;
     try {
       commonStat = await lstat(commonDirFile);
@@ -566,9 +608,9 @@ async function checkWorktreeDotGit(worktreeRoot: string): Promise<string | null>
     if (commonStat.isSymbolicLink() || !commonStat.isFile() || commonStat.size > MAX_GITFILE_BYTES) {
       return commonDirFile;
     }
-    const commonRaw = stripGitOutputLineDelimiter(await readFile(commonDirFile, "utf8"));
+    const commonRaw = stripGitfileLineEndings(await readFile(commonDirFile, "utf8"));
     if (!commonRaw) return commonDirFile;
-    const commonRes = await validatePlainDirTarget(targetRes.dir, commonRaw);
+    const commonRes = await validatePlainDirTarget(gitDirPath, commonRaw);
     return commonRes.ok ? null : commonRes.issue;
   } catch {
     return dotGitPath;

@@ -111,11 +111,6 @@ export default async function shipPlugin(bb: BbPluginApi): Promise<void> {
     return matching.find((s) => s.isDefault) ?? matching[0];
   }
 
-  function isPathWithin(candidate: string, base: string): boolean {
-    if (!base) return false;
-    return candidate === base || candidate.startsWith(base.endsWith("/") ? base : `${base}/`);
-  }
-
   async function resolveHostAndRoot(
     ctx: PluginCliContext,
     hostOverride?: string,
@@ -172,13 +167,6 @@ export default async function shipPlugin(bb: BbPluginApi): Promise<void> {
         cwdHostId = envHostId;
       } else if (hosts.length === 1) {
         cwdHostId = hosts[0]!.id;
-      } else if (projectSources && projectSources.length > 0) {
-        const matchingHosts = new Set(
-          projectSources.filter((s) => s.path && isPathWithin(cwdPath, s.path)).map((s) => s.hostId),
-        );
-        if (matchingHosts.size === 1) {
-          cwdHostId = [...matchingHosts][0];
-        }
       }
     }
 

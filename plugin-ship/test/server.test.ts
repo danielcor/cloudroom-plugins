@@ -421,6 +421,17 @@ describe("ship server plugin", () => {
       });
       expect(ambigRes.exitCode).not.toBe(0);
       expect(rpcCalled).toBe(false);
+
+      // S12b: multi-host cwd matching host_a source prefix must NOT auto-route to host_a without thread env or --host
+      const repoASub = join(repoA, "sub");
+      await mkdir(repoASub, { recursive: true });
+      rpcCalled = false;
+      const prefixAmbigRes = await host.harness.runCli(["safety-check", "--json"], {
+        projectId: "proj_both",
+        cwd: repoASub,
+      });
+      expect(prefixAmbigRes.exitCode).not.toBe(0);
+      expect(rpcCalled).toBe(false);
     }
   });
 });

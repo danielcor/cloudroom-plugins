@@ -206,14 +206,15 @@ describe("host entry RPC handlers", () => {
       const procMarker = join(markerDir, "proc.hit");
       const branchMarker = join(markerDir, "onbranch.hit");
 
-      await writeFile(join(root, ".gitattributes"), "a.txt filter=evil=1\nb.bin filter=My.Proc\n", "utf8");
+      await writeFile(join(root, ".gitattributes"), "a.txt filter=evil=1\nb.bin filter=My.Proc\nc.txt filter=onbranch\n", "utf8");
       await writeFile(join(root, "a.txt"), "1111\n", "utf8");
       await writeFile(join(root, "b.bin"), "2222\n", "utf8");
-      await git(root, env, "add", ".gitattributes", "a.txt", "b.bin");
+      await writeFile(join(root, "c.txt"), "3333\n", "utf8");
+      await git(root, env, "add", ".gitattributes", "a.txt", "b.bin", "c.txt");
       await git(root, env, "commit", "-m", "add filtered files");
 
       await mkdir(join(root, ".git", "info"), { recursive: true });
-      await writeFile(join(root, ".git", "info", "attributes"), "*.txt filter=evil=1\n", "utf8");
+      await writeFile(join(root, ".git", "info", "attributes"), "a.txt filter=evil=1\n", "utf8");
       const branchCfg = join(markerDir, "branch.gitconfig");
       await writeFile(
         branchCfg,
@@ -225,14 +226,22 @@ describe("host entry RPC handlers", () => {
       await git(root, env, "config", "filter.My.Proc.process", `touch ${JSON.stringify(procMarker)}; cat`);
       await git(root, env, "config", "includeIf.onbranch:main.path", branchCfg);
 
+      // Verify fixture genuinely binds `c.txt` -> `filter.onbranch.clean` before testing suppression (S19)
+      expect(await git(root, env, "check-attr", "filter", "c.txt")).toContain("onbranch");
+      expect(await git(root, env, "config", "--get", "filter.onbranch.clean")).toContain(branchMarker);
+
       // Same-size edits force Git content comparison during status
       await writeFile(join(root, "a.txt"), "AAAA\n", "utf8");
       await writeFile(join(root, "b.bin"), "BBBB\n", "utf8");
+      await writeFile(join(root, "c.txt"), "CCCC\n", "utf8");
 
       await git(root, env, "remote", "set-url", "origin", "https://alice:secret_pat_123@github.com/octocat/hello-world.git");
       await git(root, env, "remote", "add", "tokenonly", "https://ghp_onlytoken@github.com/octocat/hello-world.git");
       await git(root, env, "remote", "add", "sshpw", "ssh://git:sshpass@github.com/octocat/hello-world.git");
       await git(root, env, "remote", "add", "helper", "https::https://user:helper_secret@github.com/octocat/hello-world.git");
+      await git(root, env, "remote", "add", "sshAlias", "github-work:owner/repo.git");
+      await git(root, env, "remote", "add", "relBare", "sibling-bare.git");
+      await git(root, env, "remote", "add", "badHelperPayload", "https::opaque:secret_payload");
       await git(root, env, "remote", "add", "exthelper", "ext::git-remote-custom https://user:ext_secret@example.com/repo");
       await git(root, env, "remote", "add", "opaque", "custom::opaque_secret");
 
@@ -240,7 +249,7 @@ describe("host entry RPC handlers", () => {
       harnesses.push(harness);
       const info = await harness.experimental_call("inspectCheckout", { root });
       expect(info.isClean).toBe(false);
-      expect(info.changedFiles).toEqual(expect.arrayContaining(["a.txt", "b.bin"]));
+      expect(info.changedFiles).toEqual(expect.arrayContaining(["a.txt", "b.bin", "c.txt"]));
       await expect(access(cleanMarker)).rejects.toThrow();
       await expect(access(procMarker)).rejects.toThrow();
       await expect(access(branchMarker)).rejects.toThrow();
@@ -251,16 +260,41 @@ describe("host entry RPC handlers", () => {
           { name: "tokenonly", url: "https://github.com/octocat/hello-world.git", kind: "fetch" },
           { name: "sshpw", url: "ssh://git@github.com/octocat/hello-world.git", kind: "fetch" },
           { name: "helper", url: "https::https://github.com/octocat/hello-world.git", kind: "fetch" },
+          { name: "sshAlias", url: "github-work:owner/repo.git", kind: "fetch" },
+          { name: "relBare", url: "sibling-bare.git", kind: "fetch" },
         ]),
       );
-      expect(info.remotes.some((r) => r.name === "exthelper" || r.name === "opaque")).toBe(false);
+      expect(info.remotes.some((r) => r.name === "exthelper" || r.name === "opaque" || r.name === "badHelperPayload")).toBe(false);
       const serialized = JSON.stringify(info.remotes);
       expect(serialized).not.toContain("secret_pat_123");
       expect(serialized).not.toContain("ghp_onlytoken");
       expect(serialized).not.toContain("sshpass");
       expect(serialized).not.toContain("helper_secret");
+      expect(serialized).not.toContain("secret_payload");
       expect(serialized).not.toContain("ext_secret");
       expect(serialized).not.toContain("opaque_secret");
+    }
+
+    // S16: .git/info/attributes overrides tracked .gitattributes inside scratch status without invoking filters
+    {
+      const { root, env } = await setupRepo();
+      const markerDir = await mkdtemp(join(tmpdir(), "ship-s16-"));
+      dirs.push(markerDir);
+      const attrEvilMarker = join(markerDir, "attr_evil.hit");
+
+      await writeFile(join(root, ".gitattributes"), "data.txt -text\n", "utf8");
+      await writeFile(join(root, "data.txt"), Buffer.from("line1\r\nline2\r\n"));
+      await git(root, env, "add", ".gitattributes", "data.txt");
+      await git(root, env, "commit", "-m", "commit crlf data");
+
+      await mkdir(join(root, ".git", "info"), { recursive: true });
+      await writeFile(join(root, ".git", "info", "attributes"), "data.txt text filter=attr_evil\n", "utf8");
+      await git(root, env, "config", "filter.attr_evil.clean", `touch ${JSON.stringify(attrEvilMarker)}; cat`);
+
+      const info = await inspectCheckoutAt(root, env);
+      expect(info.isClean).toBe(false);
+      expect(info.changedFiles).toContain("data.txt");
+      await expect(access(attrEvilMarker)).rejects.toThrow();
     }
 
     // S3: subdirectory passed to computePins, verifyPins, checkMergeSafe, and scanOutboundForLocalSecrets uses worktree root
@@ -362,6 +396,24 @@ describe("host entry RPC handlers", () => {
       const wtInfo = await harness.experimental_call("inspectCheckout", { root: wtDir });
       expect(wtInfo.gitDirLinkIssue).toBeNull();
       expect(wtInfo.branch).toBe("wt/branch");
+
+      // S17: CRLF gitfile on Unix is accepted by Git and by Ship
+      const { readFile: rf } = await import("node:fs/promises");
+      const rawWtGitfile = await rf(join(wtDir, ".git"), "utf8");
+      await writeFile(join(wtDir, ".git"), `${rawWtGitfile.replace(/[\r\n]+$/u, "")}\r\n`, "utf8");
+      const wtCrlfInfo = await harness.experimental_call("inspectCheckout", { root: wtDir });
+      expect(wtCrlfInfo.gitDirLinkIssue).toBeNull();
+      expect(wtCrlfInfo.branch).toBe("wt/branch");
+
+      // S6c: symlinked .git/commondir on directory-form .git fails closed
+      const dirCommonRepo = await setupRepo();
+      const commonTargetFile = join(dirCommonRepo.root, "commondir-target");
+      await writeFile(commonTargetFile, ".\n", "utf8");
+      const commonSym = join(dirCommonRepo.root, ".git", "commondir");
+      await symlink(commonTargetFile, commonSym);
+      const dirCommonInfo = await inspectCheckoutAt(dirCommonRepo.root, dirCommonRepo.env);
+      expect(dirCommonInfo.gitDirLinkIssue).toBe(commonSym);
+      expect(dirCommonInfo.isClean).toBe(false);
 
       const symRepo = await mkdtemp(join(tmpdir(), "ship-sym-dotgit-"));
       const movedGit = await mkdtemp(join(tmpdir(), "ship-moved-git-"));
