@@ -21,7 +21,7 @@ import { stripInvisible } from "./never-edit.js";
  * escape rules and U+0000..U+001F checks, allowing raw tabs on YAML `- `
  * block-sequence entries while non-JSON YAML escapes such as `\xNN` fail
  * closed; single-pair JSON-keyed YAML `- {"k": ...}`, optional `,` or `{"k": ...}`), and bare
- * `KEY=` at EOF; clean ASCII-framed `#` comments (including after YAML `-` bullets), clean comparison/arrow
+ * `KEY=` at EOF; clean ASCII-framed `#` comments (including after YAML `-` bullets) and line-leading `;` INI comments on `=` lines, clean comparison/arrow
  * skips (` == ` / ` === ` / ` =~ ` / ` => `, `!=`/`!==`/`<=`/`>=`/`~=`,
  * unless preceded by `.env` `export`), and clean non-header `::` namespaces
  * (including spaces or Unicode identifiers) are skipped. Any stripped invisible
@@ -38,7 +38,7 @@ import { stripInvisible } from "./never-edit.js";
  * or `//` / block comments, cross-line indentation lookahead, raw U+2028/U+2029
  * inside JSON strings (split as line breaks, matching PR 1A-2a), YAML non-JSON
  * double-quoted escapes (e.g. `\xNN`, fail closed on exemptions), YAML plain
- * keys with embedded colons or NBSP (`- service:token: ...`, `-\u00a0#token: ...`),
+ * keys with embedded colons, NBSP, or flow/quote/bracket punctuation (`- service:token: ...`, `-\u00a0#token: ...`, `service,token: ...`, `service"token: ...`),
  * TOML mixed-quoted or spaced dotted keys (`a."k" = ...`, `a . k = ...`),
  * unquoted flow-object keys (`{token: "$TOKEN"}`, `- {token: "$TOKEN"}`, fail closed), CLI flags
  * (`--token sample`), escape decoding, hyphen-glued JWTs, cross-detector
@@ -362,6 +362,10 @@ function parseAnchoredKV(src: string, clean: boolean): AnchoredKV | null {
     return { name, keyStart: p, kEnd: rawEnd, sepPos: op + 1, isColon: false, quoted, isDbl, jsonKey: false, asciiLead, asciiWs, hasOpenBrace, hadBullet, failClosed: true };
   }
   if (oc === "=") {
+    if (!quoted && !hadBullet && !hasOpenBrace && !hadExport && name.startsWith(";")) {
+      if (clean && asciiLead && asciiWs && hasAsciiTrail(src)) return null;
+      return { name, keyStart: p, kEnd: rawEnd, sepPos: op, isColon: false, quoted, isDbl, jsonKey: false, asciiLead, asciiWs, hasOpenBrace, hadBullet, failClosed: true };
+    }
     if (!quoted && op === rawEnd && name.length > 1 && (name[name.length - 1] === "!" || name[name.length - 1] === "~")) {
       const last = name[name.length - 1]!;
       const opEnd = op + (last === "!" && src[op + 1] === "=" ? 2 : 1);

@@ -348,6 +348,11 @@ describe("config and HTTP key/value scanner", () => {
       "-\t#token: sample",
       "- #token: sample  ",
       "service;token: $TOKEN",
+      ";TOKEN=sample",
+      "  ;TOKEN=sample  ",
+      ";TOKEN = $TOKEN",
+      ";token: $TOKEN",
+      "[app]\n;TOKEN=sample\nlabel=demo",
     ];
     for (const s of safe) expect(findSecrets(s), s).toEqual([]);
   });
@@ -549,6 +554,13 @@ describe("config and HTTP key/value scanner", () => {
       "-#token: sample",
       "- client#token: sample",
       "service;token: sample",
+      ";TOKEN=sample\u200B",
+      ";TOKEN=sample\u00a0",
+      "\u00a0;TOKEN=sample",
+      ";TOKEN\u00a0=sample",
+      "export ;TOKEN=sample",
+      ";token: sample",
+      "service;token=sample",
     ];
     for (const s of flagged) expect(findSecrets(s), s).toEqual([{ kind: LITERAL_KIND, line: 1 }]);
 
@@ -725,6 +737,8 @@ describe("config and HTTP key/value scanner", () => {
       'database."password" = "sample"',
       'database . password = "sample"',
       "- service:token: sample",
+      "service,token: sample",
+      'service"token: sample',
       "https://example.test/?token=abc",
     ];
     for (const s of outOfScope) expect(findSecrets(s), s).toEqual([]);
