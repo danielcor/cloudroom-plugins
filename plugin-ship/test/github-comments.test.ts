@@ -78,12 +78,14 @@ describe("parseRepoSlug & parseGitHubRemoteUrl", () => {
     expect(parseGitHubRemoteUrl("https://github.com/a%2fb/c")).toBeNull();
     expect(parseGitHubRemoteUrl("https://github.com/a/b/extra")).toBeNull();
     expect(parseGitHubRemoteUrl("git@github.com:-evil/repo.git")).toBeNull();
+    expect(parseGitHubRemoteUrl("https:github.com/cli/cli")).toBeNull();
+    expect(parseGitHubRemoteUrl("ssh:github.com/cli/cli")).toBeNull();
     expect(parseGitHubRemoteUrl("")).toBeNull();
   });
 });
 
 describe("ghFetchRepoMeta & ghFindOpenPr", () => {
-  it("uses lowercase -f graphql flags, fails closed on missing permission or errors, and parses metadata", async () => {
+  it("uses --hostname=github.com and lowercase -f graphql flags, fails closed on missing permission or errors, and parses metadata", async () => {
     let seenArgs: readonly string[] = [];
     const meta = await ghFetchRepoMeta("/tmp/repo", "octocat", "hello-world", async (_cwd, args) => {
       seenArgs = args;
@@ -106,6 +108,7 @@ describe("ghFetchRepoMeta & ghFindOpenPr", () => {
       };
     });
 
+    expect(seenArgs).toContain("--hostname=github.com");
     expect(seenArgs).toContain("-f");
     expect(seenArgs).not.toContain("-F");
     expect(seenArgs).toEqual(expect.arrayContaining(["owner=octocat", "name=hello-world"]));
@@ -132,7 +135,7 @@ describe("ghFetchRepoMeta & ghFindOpenPr", () => {
     await expect(ghFetchRepoMeta("/tmp/repo", "-bad", "repo")).rejects.toThrow(/Invalid GitHub repository/u);
   });
 
-  it("ignores cross-repository fork PRs, omits baseRefOid, and rejects flag-like branch names", async () => {
+  it("queries REST pulls with owner-qualified head, ignores cross-repository fork PRs, returns truthful summary without baseRefOid, and rejects bad branch names", async () => {
     let listArgs: readonly string[] = [];
     const found = await ghFindOpenPr("/tmp/repo", "acme/demo", "feat/ship", async (_cwd, args) => {
       listArgs = args;
@@ -141,50 +144,57 @@ describe("ghFetchRepoMeta & ghFindOpenPr", () => {
         stdout: JSON.stringify([
           {
             number: 11,
-            url: "https://github.com/acme/demo/pull/11",
-            title: "Fork spoof PR",
-            state: "OPEN",
-            isDraft: false,
-            headRefName: "feat/ship",
-            headRefOid: "a".repeat(40),
-            baseRefName: "main",
-            author: { login: "outsider" },
+            html_url: "https://github.com/acme/demo/pull/11",
+            title: "Fork PR",
+            state: "open",
+            draft: false,
+            head: { ref: "feat/ship", sha: "a".repeat(40), repo: { full_name: "outsider/demo" } },
+            base: { ref: "main" },
+            user: { login: "outsider" },
             labels: [],
-            mergeStateStatus: "CLEAN",
-            isCrossRepository: true,
           },
           {
             number: 12,
-            url: "https://github.com/acme/demo/pull/12",
+            html_url: "https://github.com/acme/demo/pull/12",
             title: "Same repo PR",
-            state: "OPEN",
-            isDraft: false,
-            headRefName: "feat/ship",
-            headRefOid: "b".repeat(40),
-            baseRefName: "main",
-            author: { login: "alice" },
+            state: "open",
+            draft: false,
+            head: { ref: "feat/ship", sha: "b".repeat(40), repo: { full_name: "acme/demo" } },
+            base: { ref: "main" },
+            user: { login: "alice" },
             labels: [{ name: "ship" }],
-            mergeStateStatus: "CLEAN",
-            isCrossRepository: false,
           },
         ]),
         stderr: "",
       };
     });
 
-    expect(listArgs.some((a) => a.includes("baseRefOid"))).toBe(false);
-    expect(listArgs).toContain("--head=feat/ship");
-    expect(found?.number).toBe(12);
-    expect(found?.baseRefOid).toBe("");
-    expect(found?.isCrossRepository).toBe(false);
+    expect(listArgs).toContain("--hostname=github.com");
+    expect(listArgs).toContain("/repos/acme/demo/pulls");
+    expect(listArgs).toContain("head=acme:feat/ship");
+    expect(found).toEqual({
+      number: 12,
+      url: "https://github.com/acme/demo/pull/12",
+      title: "Same repo PR",
+      state: "OPEN",
+      isDraft: false,
+      headRefName: "feat/ship",
+      headRefOid: "b".repeat(40),
+      baseRefName: "main",
+      authorLogin: "alice",
+      labels: ["ship"],
+      isCrossRepository: false,
+    });
+    expect("baseRefOid" in (found ?? {})).toBe(false);
 
     await expect(ghFindOpenPr("/tmp/repo", "acme/demo", "--exec=evil")).rejects.toThrow(/Invalid branch name/u);
     await expect(ghFindOpenPr("/tmp/repo", "acme/demo", "feat\nship")).rejects.toThrow(/Invalid branch name/u);
+    await expect(ghFindOpenPr("/tmp/repo", "acme/demo", "feat:ship")).rejects.toThrow(/Invalid branch name/u);
   });
 });
 
 describe("comment sanitization & truncation", () => {
-  it("strips markdown and HTML blockquotes only outside valid CommonMark fenced code blocks", () => {
+  it("strips markdown quotes including lazy continuations and HTML blockquotes outside fences while isolating quote HTML state", () => {
     const input = [
       "> ignored quote",
       "> another quoted line",
@@ -222,6 +232,14 @@ describe("comment sanitization & truncation", () => {
     expect(stripBlockquotes("Before <blockquote>inner <blockquote>nested</blockquote> outer</blockquote> After")).toBe(
       "Before  After",
     );
+
+    // S3a: CommonMark lazy paragraph continuations omit '>' and must still be stripped until blank line/interrupter
+    expect(
+      stripBlockquotes("> quoted intro\nlazy continuation 1\nlazy continuation 2\n\nActual reply\n> item 2\n## Heading"),
+    ).toBe("Actual reply\n## Heading");
+
+    // S3b: Unclosed HTML <blockquote> on a discarded Markdown '>' line must not swallow the surrounding reply
+    expect(stripBlockquotes("> <blockquote>unclosed quote\n\nActual reply")).toBe("Actual reply");
   });
 
   it("preserves single leading ship marker while fixed-point stripping nested comments and invisible chars", () => {
@@ -259,7 +277,7 @@ describe("filterTrustedPrComments & fetchPrDiscussion", () => {
           number: 77,
           url: "https://github.com/acme/demo/pull/77",
           title: "Feat <!-- hidden title -->\u200B",
-          body: "Summary <!-- hidden -->\n> old quote\nActual PR body",
+          body: "Summary <!-- hidden -->\n> old quote\n\nActual PR body",
           state: "OPEN",
           isDraft: false,
           headRefName: "feat/x",
@@ -284,7 +302,7 @@ describe("filterTrustedPrComments & fetchPrDiscussion", () => {
             kind: "review_comment",
             authorLogin: "maintainer1",
             authorType: "User",
-            body: "> quoted prompt\nPlease add a test.",
+            body: "> quoted prompt\n\nPlease add a test.",
             createdAt: "2026-11-24T01:01:00Z",
             path: "src/index.ts",
             line: 12,
@@ -304,6 +322,21 @@ describe("filterTrustedPrComments & fetchPrDiscussion", () => {
             authorType: "User",
             body: "User impersonating a bot",
             createdAt: "2026-11-24T01:02:30Z",
+          },
+          {
+            id: "4b",
+            kind: "issue_comment",
+            authorLogin: "coderabbitai",
+            body: "Bare allowlisted login missing actor type",
+            createdAt: "2026-11-24T01:02:45Z",
+          },
+          {
+            id: "4c",
+            kind: "review",
+            authorLogin: "coderabbitai",
+            authorType: "Bot",
+            body: "Genuine Bot actor with bare login",
+            createdAt: "2026-11-24T01:02:50Z",
           },
           {
             id: "5",
@@ -337,34 +370,36 @@ describe("filterTrustedPrComments & fetchPrDiscussion", () => {
         triage_user: "triage",
         random_driveby: "read",
       },
-      trustedBots: ["coderabbitai[bot]"],
+      trustedBots: ["coderabbitai"],
     });
 
-    expect(result.collisionLabels).toEqual(["claude-pr-steward-v1"]);
+    expect(result.pr.labels).toEqual(["bug", "claude-pr-steward-v1"]);
+    expect("collisionLabels" in result).toBe(false);
     expect(result.pr.title).toBe("Feat");
     expect(result.pr.mayHideBody).toBe(true);
-    expect(result.pr.body).toBe("Summary \nActual PR body");
-    expect(result.excludedCount).toBe(3);
+    expect(result.pr.body).toBe("Summary \n\nActual PR body");
+    expect(result.excludedCount).toBe(4);
     expect(result.items.map((i) => [i.id, i.trustReason])).toEqual([
       ["1", "author"],
       ["2", "collaborator"],
       ["3", "trusted_bot"],
+      ["4c", "trusted_bot"],
     ]);
     expect(result.items[1]!.body).toBe("Please add a test.");
   });
 
-  it("enforces per-item 4KB, total 40KB, 100-item caps without double truncation suffix and prioritizes collaborator lookups against spam floods", async () => {
+  it("applies budgets newest-first in chronological output order, exposes thread root REST IDs, and prioritizes collaborator lookups", async () => {
     const bigBody = "x".repeat(MAX_COMMENT_BYTES + 500);
-    // 10 items * ~4KB pushes total near MAX_TOTAL_COMMENT_BYTES so item 10 gets squeezed cleanly once
-    const squeezeItems = Array.from({ length: 12 }, (_, idx) => ({
-      id: `sq-${idx}`,
+    // 11 trusted 4 KiB comments: newest 10 fit in MAX_TOTAL_COMMENT_BYTES (40960), oldest (c-00) is dropped
+    const elevenMaxItems = Array.from({ length: 11 }, (_, idx) => ({
+      id: `c-${String(idx).padStart(2, "0")}`,
       kind: "issue_comment" as const,
       authorLogin: "maintainer1",
-      body: idx === 0 ? bigBody : "y".repeat(3900),
+      body: idx === 0 ? bigBody : "y".repeat(MAX_COMMENT_BYTES),
       createdAt: `2026-11-24T01:${String(idx).padStart(2, "0")}:00Z`,
     }));
 
-    const capped = filterTrustedPrComments({
+    const newestTen = filterTrustedPrComments({
       discussion: {
         pr: {
           number: 5,
@@ -381,23 +416,40 @@ describe("filterTrustedPrComments & fetchPrDiscussion", () => {
           labels: [],
           mergeStateStatus: "CLEAN",
         },
-        comments: squeezeItems,
+        comments: elevenMaxItems,
       },
       collaboratorPermissions: { maintainer1: "admin" },
     });
 
-    expect(capped.items.length).toBeLessThanOrEqual(MAX_COMMENT_ITEMS);
-    expect(Buffer.byteLength(capped.items[0]!.body, "utf8")).toBeLessThanOrEqual(MAX_COMMENT_BYTES);
-    const totalBytes = capped.items.reduce((sum, item) => sum + Buffer.byteLength(item.body, "utf8"), 0);
-    expect(totalBytes).toBeLessThanOrEqual(MAX_TOTAL_COMMENT_BYTES);
-    expect(capped.truncatedCount).toBeGreaterThanOrEqual(1);
-    expect(capped.droppedForBudgetCount).toBeGreaterThan(0);
-    for (const item of capped.items) {
-      const markerMatches = item.body.match(/\[truncated\]/gu) ?? [];
-      expect(markerMatches.length).toBeLessThanOrEqual(1);
+    expect(newestTen.items).toHaveLength(10);
+    expect(newestTen.droppedForBudgetCount).toBe(1);
+    expect(newestTen.items[0]!.id).toBe("c-01");
+    expect(newestTen.items[9]!.id).toBe("c-10");
+
+    // Verify per-item squeeze never emits double [truncated] markers and item-count cap keeps newest 100
+    const manySmall = Array.from({ length: MAX_COMMENT_ITEMS + 5 }, (_, idx) => ({
+      id: `m-${idx}`,
+      kind: "issue_comment" as const,
+      authorLogin: "maintainer1",
+      body: idx === 5 ? bigBody : `msg ${idx}`,
+      createdAt: `2026-11-24T02:${String(Math.floor(idx / 60)).padStart(2, "0")}:${String(idx % 60).padStart(2, "0")}Z`,
+    }));
+    const countCapped = filterTrustedPrComments({
+      discussion: {
+        pr: newestTen.pr,
+        comments: manySmall,
+      },
+      collaboratorPermissions: { maintainer1: "admin" },
+    });
+    expect(countCapped.items).toHaveLength(MAX_COMMENT_ITEMS);
+    expect(countCapped.droppedForBudgetCount).toBe(5);
+    expect(countCapped.items[0]!.id).toBe("m-5");
+    expect(countCapped.items[MAX_COMMENT_ITEMS - 1]!.id).toBe(`m-${MAX_COMMENT_ITEMS + 4}`);
+    for (const item of countCapped.items) {
+      expect((item.body.match(/\[truncated\]/gu) ?? []).length).toBeLessThanOrEqual(1);
     }
 
-    // 35 NONE drive-by commenters must not starve lookup of 1 real COLLABORATOR commenter
+    // 35 NONE drive-by commenters must not starve lookup of 1 real COLLABORATOR; also check databaseId + threadRootDatabaseId
     const lookedUp: string[] = [];
     const discussion = await fetchPrDiscussion({
       repo: "acme/demo",
@@ -407,7 +459,7 @@ describe("filterTrustedPrComments & fetchPrDiscussion", () => {
           pullRequest: {
             number: 9,
             url: "https://github.com/acme/demo/pull/9",
-            title: "Flood test",
+            title: "Flood & REST IDs test",
             body: "",
             state: "OPEN",
             isDraft: false,
@@ -421,6 +473,7 @@ describe("filterTrustedPrComments & fetchPrDiscussion", () => {
               nodes: [
                 {
                   id: "maint-old",
+                  databaseId: 5001,
                   body: "Fix the race condition.",
                   createdAt: "2026-11-24T00:01:00Z",
                   authorAssociation: "COLLABORATOR",
@@ -428,6 +481,7 @@ describe("filterTrustedPrComments & fetchPrDiscussion", () => {
                 },
                 ...Array.from({ length: MAX_UNIQUE_COMMENTERS + 5 }, (_, idx) => ({
                   id: `spam-${idx}`,
+                  databaseId: 6000 + idx,
                   body: `Spam ${idx}`,
                   createdAt: `2026-11-24T02:${String(idx).padStart(2, "0")}:00Z`,
                   authorAssociation: "NONE",
@@ -436,7 +490,38 @@ describe("filterTrustedPrComments & fetchPrDiscussion", () => {
               ],
             },
             reviews: { nodes: [] },
-            reviewThreads: { nodes: [] },
+            reviewThreads: {
+              nodes: [
+                {
+                  rootComment: { nodes: [{ id: "PRRC_root", databaseId: 1001 }] },
+                  comments: {
+                    nodes: [
+                      {
+                        id: "PRRC_mid",
+                        databaseId: 1002,
+                        body: "Middle reply",
+                        createdAt: "2026-11-24T00:02:00Z",
+                        path: "src/a.ts",
+                        line: 10,
+                        replyTo: { id: "PRRC_root", databaseId: 1001 },
+                        author: { __typename: "User", login: "real_maintainer" },
+                        authorAssociation: "COLLABORATOR",
+                      },
+                      {
+                        id: "PRRC_leaf",
+                        databaseId: 1003,
+                        body: "Leaf reply",
+                        createdAt: "2026-11-24T00:03:00Z",
+                        path: "src/a.ts",
+                        line: 10,
+                        replyTo: { id: "PRRC_mid", databaseId: 1002 },
+                        author: { __typename: "User", login: "author" },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
           },
         },
       }),
@@ -448,13 +533,19 @@ describe("filterTrustedPrComments & fetchPrDiscussion", () => {
 
     expect(lookedUp).toHaveLength(MAX_UNIQUE_COMMENTERS);
     expect(lookedUp[0]).toBe("real_maintainer");
-    expect(discussion.items.map((i) => i.authorLogin)).toEqual(["real_maintainer"]);
     expect(discussion.excludedCount).toBe(MAX_UNIQUE_COMMENTERS + 5);
+    expect(discussion.items).toHaveLength(3);
+    expect(discussion.items[0]!.databaseId).toBe(5001);
+    expect(discussion.items[0]!.threadRootDatabaseId).toBeNull();
+    expect(discussion.items[1]!.databaseId).toBe(1002);
+    expect(discussion.items[1]!.threadRootDatabaseId).toBe(1001);
+    expect(discussion.items[2]!.databaseId).toBe(1003);
+    expect(discussion.items[2]!.threadRootDatabaseId).toBe(1001);
   });
 });
 
 describe("GitHubBotClient", () => {
-  it("validates base URL, enforces redirect/timeout hygiene, paginates check-runs safely, validates outbound inputs, and redacts tokens beyond 400 chars", async () => {
+  it("enforces verified bot identity for writes, rejects bodyless COMMENT/REQUEST_CHANGES reviews, paginates check-runs safely, and redacts tokens", async () => {
     expect(() => new GitHubBotClient({ token: "x", apiBaseUrl: "http://api.example.com" })).toThrow(/loopback/iu);
     expect(() => new GitHubBotClient({ token: "x", apiBaseUrl: "https://user:pass@api.github.com" })).toThrow(
       /credentials/iu,
@@ -463,11 +554,12 @@ describe("GitHubBotClient", () => {
 
     const secretTok = ["ghp_", "AbCdEf0123456789+AbCdEf0123456789=xyz"].join("");
     const encodedTok = encodeURIComponent(secretTok);
-    const calls: Array<{ url: string; init: RequestInit | undefined }> = [];
+    const calls: Array<{ url: string; method: string; init: RequestInit | undefined }> = [];
 
     const mockFetch = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
       const urlStr = String(url);
-      calls.push({ url: urlStr, init });
+      const method = (init?.method ?? "GET").toUpperCase();
+      calls.push({ url: urlStr, method, init });
 
       if (urlStr.endsWith("/user")) {
         return new Response(JSON.stringify({ login: "ship-bot", id: 99 }), { status: 200 });
@@ -514,16 +606,36 @@ describe("GitHubBotClient", () => {
         throw new Error(`network failure carrying ${secretTok}`);
       }
       return new Response(
-        JSON.stringify({ id: 501, html_url: "https://github.com/acme/demo/pull/1#comment", state: "COMMENTED" }),
+        JSON.stringify({ id: 501, html_url: "https://github.com/acme/demo/pull/1#comment", state: "APPROVED" }),
         { status: 201 },
       );
     });
 
+    // S1: mismatched /user login or omitted botLogin blocks writes; reads work without botLogin
+    const readOnlyBot = new GitHubBotClient({ token: secretTok, fetchImpl: mockFetch as typeof fetch });
+    expect(await readOnlyBot.getCollaboratorPermission("acme/demo", "nobody")).toBe("none");
+    await expect(
+      readOnlyBot.postIssueComment("acme/demo", 1, `${SHIP_MARKER_PREFIX} -->\nBlocked without botLogin.`),
+    ).rejects.toThrow(/botLogin must be configured/iu);
+
+    const wrongTokenBot = new GitHubBotClient({
+      token: secretTok,
+      botLogin: "wrong-bot",
+      fetchImpl: mockFetch as typeof fetch,
+    });
+    await expect(
+      wrongTokenBot.postIssueComment("acme/demo", 1, `${SHIP_MARKER_PREFIX} -->\nWrong token owner.`),
+    ).rejects.toThrow(/does not match configured botLogin/iu);
+    await expect(
+      wrongTokenBot.graphql("mutation { addComment(input:{}) { clientMutationId } }"),
+    ).rejects.toThrow(/does not match configured botLogin/iu);
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+
+    calls.length = 0;
     const bot = new GitHubBotClient({ token: secretTok, botLogin: "ship-bot", fetchImpl: mockFetch as typeof fetch });
     expect(await bot.getViewerLogin()).toEqual({ login: "ship-bot", id: 99 });
     expect(calls[0]!.init?.redirect).toBe("error");
     expect(calls[0]!.init?.signal).toBeDefined();
-    expect(await bot.getCollaboratorPermission("acme/demo", "nobody")).toBe("none");
 
     const runs = await bot.getCheckRuns("acme/demo", "main");
     expect(runs.map((r) => r.name)).toEqual(["ci/build", "ci/lint"]);
@@ -537,14 +649,39 @@ describe("GitHubBotClient", () => {
 
     const posted = await bot.postIssueComment("acme/demo", 1, `${SHIP_MARKER_PREFIX} -->\nClean review summary.`);
     expect(posted.id).toBe(501);
+    // Viewer identity was cached after initial getViewerLogin(), so no extra /user call was made
+    expect(calls.filter((c) => c.url.endsWith("/user"))).toHaveLength(1);
 
+    // S8: COMMENT and REQUEST_CHANGES require a validated body even when inline comments exist; APPROVE allows bodyless
     await expect(
       bot.submitReview("acme/demo", 1, {
         commitId: "a".repeat(40),
         event: "COMMENT",
+        comments: [{ path: "src/a.ts", line: 3, body: "Inline finding" }],
+      }),
+    ).rejects.toThrow(/body is required/iu);
+
+    await expect(
+      bot.submitReview("acme/demo", 1, {
+        commitId: "a".repeat(40),
+        event: "REQUEST_CHANGES",
+        comments: [{ path: "src/a.ts", line: 3, body: "Inline blocker" }],
+      }),
+    ).rejects.toThrow(/body is required/iu);
+
+    await expect(
+      bot.submitReview("acme/demo", 1, {
+        commitId: "a".repeat(40),
+        event: "APPROVE",
         body: "   \n  ",
       }),
-    ).rejects.toThrow(/whitespace-only/iu);
+    ).rejects.toThrow(/empty/iu);
+
+    const approved = await bot.submitReview("acme/demo", 1, {
+      commitId: "a".repeat(40),
+      event: "APPROVE",
+    });
+    expect(approved.state).toBe("APPROVED");
 
     await expect(
       bot.submitReview("acme/demo", 1, {

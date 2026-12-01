@@ -4,6 +4,7 @@ export type GhExec = (cwd: string, args: readonly string[], stdin?: string) => P
 export type AuthorGitExec = (cwd: string, args: readonly string[]) => Promise<ExecResult>;
 
 const REPO_REDIRECT_ENV_KEYS = new Set([
+  "GH_HOST",
   "GIT_DIR",
   "GIT_WORK_TREE",
   "GIT_IMPLICIT_WORK_TREE",
@@ -112,6 +113,10 @@ export function parseGitHubRemoteUrl(url: string): ParsedGitHubRemote | null {
     return cleanOwnerRepo(scpMatch[1]!, scpMatch[2]!);
   }
 
+  if (!/^(?:https?|ssh):\/\//iu.test(trimmed)) {
+    return null;
+  }
+
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
@@ -162,10 +167,8 @@ export interface PullRequestSummary {
   headRefName: string;
   headRefOid: string;
   baseRefName: string;
-  baseRefOid: string;
   authorLogin: string;
   labels: string[];
-  mergeStateStatus: string;
   isCrossRepository: boolean;
 }
 
@@ -214,6 +217,7 @@ export async function ghFetchRepoMeta(
 
   const res = await execGh(cwd, [
     "api",
+    "--hostname=github.com",
     "graphql",
     "-f",
     `owner=${parsedSlug.owner}`,
@@ -254,20 +258,22 @@ export async function ghFetchRepoMeta(
   };
 }
 
-interface RawGhPrListItem {
+interface RawGhRestPrItem {
   number: number;
-  url: string;
+  html_url: string;
   title: string;
   state: string;
-  isDraft: boolean;
-  headRefName: string;
-  headRefOid: string;
-  baseRefName: string;
-  baseRefOid?: string;
-  author?: { login?: string | null } | null;
+  draft?: boolean;
+  head?: {
+    ref?: string;
+    sha?: string;
+    repo?: { full_name?: string | null } | null;
+  } | null;
+  base?: {
+    ref?: string;
+  } | null;
+  user?: { login?: string | null } | null;
   labels?: Array<{ name?: string | null }>;
-  mergeStateStatus?: string;
-  isCrossRepository?: boolean;
 }
 
 export async function ghFindOpenPr(
@@ -280,55 +286,58 @@ export async function ghFindOpenPr(
   if (!parsedSlug) {
     throw new Error(`Invalid repository slug "${slug}".`);
   }
-  if (!headBranch || headBranch.startsWith("-") || /[\0\r\n]/u.test(headBranch)) {
+  if (!headBranch || headBranch.startsWith("-") || /[\0\s:~^?*[\]\\]/u.test(headBranch)) {
     throw new Error(`Invalid branch name "${headBranch}".`);
   }
 
   const res = await execGh(cwd, [
-    "pr",
-    "list",
-    `--repo=${parsedSlug.slug}`,
-    `--head=${headBranch}`,
-    "--state=open",
-    "--json=number,url,title,state,isDraft,headRefName,headRefOid,baseRefName,author,labels,mergeStateStatus,isCrossRepository",
-    "--limit=20",
+    "api",
+    "--hostname=github.com",
+    "-X",
+    "GET",
+    "-f",
+    "state=open",
+    "-f",
+    `head=${parsedSlug.owner}:${headBranch}`,
+    "-f",
+    "per_page=20",
+    `/repos/${parsedSlug.owner}/${parsedSlug.name}/pulls`,
   ]);
   if (res.errorCode !== undefined || res.code !== 0) {
-    throw new Error(formatExecError("gh pr list failed", res));
+    throw new Error(formatExecError("gh api pulls lookup failed", res));
   }
 
   let items: unknown;
   try {
     items = JSON.parse(res.stdout);
   } catch (err) {
-    throw new Error(`gh pr list returned invalid JSON: ${err instanceof Error ? err.message : String(err)}`);
+    throw new Error(`gh api pulls returned invalid JSON: ${err instanceof Error ? err.message : String(err)}`);
   }
   if (!Array.isArray(items)) {
-    throw new Error("gh pr list returned unexpected non-array JSON payload.");
+    throw new Error("gh api pulls returned unexpected non-array JSON payload.");
   }
 
-  const pr = (items as RawGhPrListItem[]).find(
+  const slugLower = parsedSlug.slug.toLowerCase();
+  const pr = (items as RawGhRestPrItem[]).find(
     (item) =>
       item &&
-      item.isCrossRepository !== true &&
-      item.headRefName === headBranch &&
-      (item.state ?? "OPEN").toUpperCase() === "OPEN",
+      (item.state ?? "").toUpperCase() === "OPEN" &&
+      item.head?.ref === headBranch &&
+      item.head?.repo?.full_name?.toLowerCase() === slugLower,
   );
   if (!pr) return null;
 
   return {
     number: pr.number,
-    url: pr.url,
+    url: pr.html_url,
     title: pr.title,
-    state: pr.state,
-    isDraft: Boolean(pr.isDraft),
-    headRefName: pr.headRefName,
-    headRefOid: pr.headRefOid,
-    baseRefName: pr.baseRefName,
-    baseRefOid: pr.baseRefOid ?? "",
-    authorLogin: pr.author?.login ?? "",
+    state: (pr.state ?? "OPEN").toUpperCase(),
+    isDraft: Boolean(pr.draft),
+    headRefName: pr.head?.ref ?? headBranch,
+    headRefOid: pr.head?.sha ?? "",
+    baseRefName: pr.base?.ref ?? "",
+    authorLogin: pr.user?.login ?? "",
     labels: (pr.labels ?? []).map((l) => l.name ?? "").filter(Boolean),
-    mergeStateStatus: pr.mergeStateStatus ?? "UNKNOWN",
-    isCrossRepository: Boolean(pr.isCrossRepository),
+    isCrossRepository: false,
   };
 }

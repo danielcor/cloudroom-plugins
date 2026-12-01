@@ -5,18 +5,10 @@ export const MAX_COMMENT_BYTES = 4096;
 export const MAX_TOTAL_COMMENT_BYTES = 40_960;
 export const MAX_COMMENT_ITEMS = 100;
 export const MAX_UNIQUE_COMMENTERS = 30;
-export const STEWARD_COLLISION_LABEL_PREFIXES = ["claude-pr-steward-", "claude-ship-"] as const;
 export const TRUSTED_COLLABORATOR_PERMISSIONS = new Set(["admin", "maintain", "write"]);
 
 const PRIORITIZED_AUTHOR_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 const MAX_TITLE_BYTES = 512;
-
-export function findCollisionLabels(labels: readonly string[]): string[] {
-  return labels.filter((label) => {
-    const lower = label.toLowerCase();
-    return STEWARD_COLLISION_LABEL_PREFIXES.some((prefix) => lower.startsWith(prefix));
-  });
-}
 
 interface BlockquoteScanState {
   depth: number;
@@ -85,20 +77,64 @@ function stripHtmlBlockquotesOnLine(
   return { kept, modified };
 }
 
+const THEMATIC_BREAK_RE = /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/u;
+const ATX_HEADING_RE = /^ {0,3}#{1,6}(?:[ \t]|$)/u;
+const LIST_ITEM_RE = /^ {0,3}(?:[-+*]|[0-9]{1,9}[.)])(?:[ \t]|$)/u;
+const HTML_BLOCK_OPEN_RE =
+  /^ {0,3}(?:<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|pre|script|search|section|style|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[\s/>]|$)|<!--|<\?|<![A-Z]|<!\[CDATA\[)/iu;
+
+function matchFenceOpener(line: string): { char: string; len: number } | null {
+  const openMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(line);
+  if (!openMatch) return null;
+  const seq = openMatch[1]!;
+  const info = openMatch[2]!;
+  if (seq[0] === "`" && info.includes("`")) return null;
+  return { char: seq[0]!, len: seq.length };
+}
+
+function isClosingFenceLine(line: string, fence: { char: string; len: number }): boolean {
+  const closeMatch = /^ {0,3}(`+|~+)[ \t]*$/u.exec(line);
+  return Boolean(closeMatch && closeMatch[1]![0] === fence.char && closeMatch[1]!.length >= fence.len);
+}
+
+function peelQuoteMarkers(line: string): string {
+  let cur = line;
+  while (/^ {0,3}>/u.test(cur)) {
+    cur = cur.replace(/^ {0,3}> ?/u, "");
+  }
+  return cur;
+}
+
+function isNonListBlockBoundary(line: string): boolean {
+  return (
+    /^[ \t]*$/u.test(line) ||
+    ATX_HEADING_RE.test(line) ||
+    THEMATIC_BREAK_RE.test(line) ||
+    matchFenceOpener(line) !== null ||
+    HTML_BLOCK_OPEN_RE.test(line)
+  );
+}
+
+function isCommonMarkBlockInterrupter(line: string): boolean {
+  return isNonListBlockBoundary(line) || LIST_ITEM_RE.test(line);
+}
+
 /**
- * Strip markdown blockquotes (`> ...`) and HTML `<blockquote>...</blockquote>` blocks outside
- * CommonMark fenced code blocks so quoted untrusted instructions cannot ride inside a trusted reply.
+ * Strip markdown blockquotes (`> ...`, including lazy paragraph continuations) and HTML
+ * `<blockquote>...</blockquote>` blocks outside CommonMark fenced code blocks so quoted
+ * untrusted instructions cannot ride inside a trusted reply.
  */
 export function stripBlockquotes(body: string): string {
   const lines = body.split(/\r?\n/u);
   const kept: string[] = [];
   let fence: { char: string; len: number } | null = null;
+  let inMdQuoteParagraph = false;
+  let mdQuoteFence: { char: string; len: number } | null = null;
   const htmlState: BlockquoteScanState = { depth: 0, inOpenTag: false };
 
   for (const line of lines) {
     if (fence !== null) {
-      const closeMatch = /^ {0,3}(`+|~+)[ \t]*$/u.exec(line);
-      if (closeMatch && closeMatch[1]![0] === fence.char && closeMatch[1]!.length >= fence.len) {
+      if (isClosingFenceLine(line, fence)) {
         fence = null;
       }
       kept.push(line);
@@ -106,28 +142,50 @@ export function stripBlockquotes(body: string): string {
     }
 
     if (htmlState.depth === 0 && !htmlState.inOpenTag) {
-      const openMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(line);
-      if (openMatch) {
-        const seq = openMatch[1]!;
-        const info = openMatch[2]!;
-        if (seq[0] === "~" || !info.includes("`")) {
-          fence = { char: seq[0]!, len: seq.length };
-          kept.push(line);
+      if (/^ {0,3}>/u.test(line)) {
+        const inner = peelQuoteMarkers(line);
+        if (mdQuoteFence !== null) {
+          if (isClosingFenceLine(inner, mdQuoteFence)) {
+            mdQuoteFence = null;
+          }
+          inMdQuoteParagraph = false;
+        } else {
+          const innerFence = matchFenceOpener(inner);
+          if (innerFence) {
+            mdQuoteFence = innerFence;
+            inMdQuoteParagraph = false;
+          } else if (/^(?: {4}|\t)/u.test(inner) || isNonListBlockBoundary(inner)) {
+            inMdQuoteParagraph = false;
+          } else {
+            inMdQuoteParagraph = true;
+          }
+        }
+        continue;
+      }
+
+      if (inMdQuoteParagraph) {
+        if (!isCommonMarkBlockInterrupter(line)) {
           continue;
         }
+        inMdQuoteParagraph = false;
+        mdQuoteFence = null;
+      } else {
+        mdQuoteFence = null;
+      }
+
+      const openFence = matchFenceOpener(line);
+      if (openFence) {
+        fence = openFence;
+        kept.push(line);
+        continue;
       }
     }
 
-    const startsWithMdQuote = htmlState.depth === 0 && !htmlState.inOpenTag && /^\s*>/u.test(line);
     const { kept: cleanedLine, modified } = stripHtmlBlockquotesOnLine(line, htmlState);
-
-    if (startsWithMdQuote) {
-      continue;
-    }
     if (modified && cleanedLine.trim() === "") {
       continue;
     }
-    if (htmlState.depth === 0 && !htmlState.inOpenTag && /^\s*>/u.test(cleanedLine)) {
+    if (htmlState.depth === 0 && !htmlState.inOpenTag && /^ {0,3}>/u.test(cleanedLine)) {
       continue;
     }
     kept.push(cleanedLine);
@@ -206,6 +264,8 @@ export function truncateUtf8(text: string, maxBytes: number): { text: string; tr
 
 export interface RawPrCommentItem {
   id: string;
+  databaseId?: number | null;
+  threadRootDatabaseId?: number | null;
   kind: "issue_comment" | "review" | "review_comment";
   authorLogin: string | null;
   authorType?: string | null;
@@ -240,6 +300,8 @@ export interface RawPrDiscussion {
 
 export interface TrustedPrComment {
   id: string;
+  databaseId: number | null;
+  threadRootDatabaseId: number | null;
   kind: "issue_comment" | "review" | "review_comment";
   authorLogin: string;
   body: string;
@@ -274,7 +336,6 @@ export interface FilteredPrDiscussion {
   excludedCount: number;
   truncatedCount: number;
   droppedForBudgetCount: number;
-  collisionLabels: string[];
 }
 
 export interface FilterCommentsInput {
@@ -284,45 +345,32 @@ export interface FilterCommentsInput {
   authorLogin?: string | null;
 }
 
-interface TrustedBotMatcher {
-  explicitSuffixKeys: Set<string>;
-  bareKeys: Set<string>;
-}
-
 function normalizeBotKey(login: string): string {
   return login.trim().toLowerCase().replace(/\[bot\]$/u, "");
 }
 
-function buildTrustedBotMatcher(trustedBots: readonly string[]): TrustedBotMatcher {
-  const explicitSuffixKeys = new Set<string>();
-  const bareKeys = new Set<string>();
+function buildTrustedBotKeys(trustedBots: readonly string[]): Set<string> {
+  const keys = new Set<string>();
   for (const raw of trustedBots) {
-    const lower = raw.trim().toLowerCase();
-    const base = normalizeBotKey(lower);
-    if (!base) continue;
-    if (lower.endsWith("[bot]")) {
-      explicitSuffixKeys.add(base);
-    } else {
-      bareKeys.add(base);
-    }
+    const base = normalizeBotKey(raw);
+    if (base) keys.add(base);
   }
-  return { explicitSuffixKeys, bareKeys };
+  return keys;
 }
 
 function isTrustedBot(
   loginLower: string,
   authorType: string | null | undefined,
-  matcher: TrustedBotMatcher,
+  trustedBotKeys: ReadonlySet<string>,
 ): boolean {
   const typeNorm = authorType?.trim() ?? "";
   if (typeNorm !== "" && typeNorm !== "Bot") {
     return false;
   }
-  const baseKey = normalizeBotKey(loginLower);
-  if (matcher.explicitSuffixKeys.has(baseKey)) {
-    return typeNorm === "Bot" || loginLower.endsWith("[bot]");
+  if (typeNorm !== "Bot" && !loginLower.endsWith("[bot]")) {
+    return false;
   }
-  return matcher.bareKeys.has(baseKey);
+  return trustedBotKeys.has(normalizeBotKey(loginLower));
 }
 
 function normalizePermissionMap(perms: Record<string, string>): Map<string, string> {
@@ -334,28 +382,29 @@ function normalizePermissionMap(perms: Record<string, string>): Map<string, stri
 }
 
 /**
- * Filter, sanitize, and budget-cap PR discussion items according to Ship's collaborator trust boundary.
+ * Filter, sanitize, and budget-cap PR discussion items (newest-first budget retention,
+ * returned in chronological order) according to Ship's collaborator trust boundary.
  */
 export function filterTrustedPrComments(input: FilterCommentsInput): FilteredPrDiscussion {
   const { discussion, trustedBots = [], authorLogin } = input;
   const prAuthorLower = discussion.pr.authorLogin.trim().toLowerCase();
   const explicitAuthorLower = authorLogin?.trim().toLowerCase() || "";
-  const botMatcher = buildTrustedBotMatcher(trustedBots);
+  const trustedBotKeys = buildTrustedBotKeys(trustedBots);
   const perms = normalizePermissionMap(input.collaboratorPermissions);
-  const collisionLabels = findCollisionLabels(discussion.pr.labels);
 
   const sanitizedPrTitle = sanitizeHiddenMarkup(discussion.pr.title ?? "");
   const cleanPrTitle = truncateUtf8(sanitizedPrTitle.text.replace(/[\r\n]+/gu, " ").trim(), MAX_TITLE_BYTES);
   const sanitizedPrBody = sanitizeHiddenMarkup(discussion.pr.body ?? "");
   const strippedPrBody = truncateUtf8(stripBlockquotes(sanitizedPrBody.text), MAX_COMMENT_BYTES);
 
-  const items: TrustedPrComment[] = [];
+  const retainedNewestFirst: TrustedPrComment[] = [];
   let excludedCount = 0;
   let truncatedCount = 0;
   let droppedForBudgetCount = 0;
   let totalBytes = 0;
 
-  for (const raw of discussion.comments) {
+  for (let i = discussion.comments.length - 1; i >= 0; i--) {
+    const raw = discussion.comments[i]!;
     if (raw.isMinimized) continue;
 
     const login = raw.authorLogin?.trim() ?? "";
@@ -368,7 +417,7 @@ export function filterTrustedPrComments(input: FilterCommentsInput): FilteredPrD
     let trustReason: TrustedPrComment["trustReason"] | null = null;
     if (loginLower === prAuthorLower || (explicitAuthorLower !== "" && loginLower === explicitAuthorLower)) {
       trustReason = "author";
-    } else if (isTrustedBot(loginLower, raw.authorType, botMatcher)) {
+    } else if (isTrustedBot(loginLower, raw.authorType, trustedBotKeys)) {
       trustReason = "trusted_bot";
     } else {
       const perm = perms.get(loginLower);
@@ -386,10 +435,14 @@ export function filterTrustedPrComments(input: FilterCommentsInput): FilteredPrD
     const stripped = stripBlockquotes(sanitized.text);
     const bounded = truncateUtf8(stripped, MAX_COMMENT_BYTES);
 
-    if (items.length >= MAX_COMMENT_ITEMS) {
+    if (retainedNewestFirst.length >= MAX_COMMENT_ITEMS) {
       droppedForBudgetCount += 1;
       continue;
     }
+
+    const databaseId = raw.databaseId ?? null;
+    const threadRootDatabaseId =
+      raw.kind === "review_comment" ? (raw.threadRootDatabaseId ?? raw.databaseId ?? null) : null;
 
     const itemBytes = Buffer.byteLength(bounded.text, "utf8");
     if (totalBytes + itemBytes > MAX_TOTAL_COMMENT_BYTES) {
@@ -401,8 +454,10 @@ export function filterTrustedPrComments(input: FilterCommentsInput): FilteredPrD
       const squeezed = truncateUtf8(stripped, Math.min(MAX_COMMENT_BYTES, remaining));
       totalBytes += Buffer.byteLength(squeezed.text, "utf8");
       if (squeezed.truncated) truncatedCount += 1;
-      items.push({
+      retainedNewestFirst.push({
         id: raw.id,
+        databaseId,
+        threadRootDatabaseId,
         kind: raw.kind,
         authorLogin: login,
         body: squeezed.text,
@@ -421,8 +476,10 @@ export function filterTrustedPrComments(input: FilterCommentsInput): FilteredPrD
     totalBytes += itemBytes;
     if (bounded.truncated) truncatedCount += 1;
 
-    items.push({
+    retainedNewestFirst.push({
       id: raw.id,
+      databaseId,
+      threadRootDatabaseId,
       kind: raw.kind,
       authorLogin: login,
       body: bounded.text,
@@ -454,11 +511,10 @@ export function filterTrustedPrComments(input: FilterCommentsInput): FilteredPrD
       labels: discussion.pr.labels,
       mergeStateStatus: discussion.pr.mergeStateStatus,
     },
-    items,
+    items: retainedNewestFirst.reverse(),
     excludedCount,
     truncatedCount,
     droppedForBudgetCount,
-    collisionLabels,
   };
 }
 
@@ -481,6 +537,7 @@ export const PR_DISCUSSION_GRAPHQL_QUERY = `query($owner: String!, $name: String
       comments(last: 100) {
         nodes {
           id
+          databaseId
           body
           createdAt
           isMinimized
@@ -491,6 +548,7 @@ export const PR_DISCUSSION_GRAPHQL_QUERY = `query($owner: String!, $name: String
       reviews(last: 100) {
         nodes {
           id
+          databaseId
           body
           createdAt
           isMinimized
@@ -500,9 +558,16 @@ export const PR_DISCUSSION_GRAPHQL_QUERY = `query($owner: String!, $name: String
       }
       reviewThreads(last: 100) {
         nodes {
+          rootComment: comments(first: 1) {
+            nodes {
+              id
+              databaseId
+            }
+          }
           comments(last: 50) {
             nodes {
               id
+              databaseId
               body
               createdAt
               path
@@ -510,7 +575,7 @@ export const PR_DISCUSSION_GRAPHQL_QUERY = `query($owner: String!, $name: String
               isMinimized
               authorAssociation
               pullRequestReview { id }
-              replyTo { id }
+              replyTo { id databaseId }
               author { __typename login }
             }
           }
@@ -544,6 +609,7 @@ export interface PrDiscussionGraphqlData {
       comments?: {
         nodes?: Array<{
           id: string;
+          databaseId?: number | null;
           body: string;
           createdAt: string;
           isMinimized?: boolean;
@@ -554,6 +620,7 @@ export interface PrDiscussionGraphqlData {
       reviews?: {
         nodes?: Array<{
           id: string;
+          databaseId?: number | null;
           body: string;
           createdAt: string;
           isMinimized?: boolean;
@@ -563,9 +630,16 @@ export interface PrDiscussionGraphqlData {
       } | null;
       reviewThreads?: {
         nodes?: Array<{
+          rootComment?: {
+            nodes?: Array<{
+              id: string;
+              databaseId?: number | null;
+            } | null> | null;
+          } | null;
           comments?: {
             nodes?: Array<{
               id: string;
+              databaseId?: number | null;
               body: string;
               createdAt: string;
               path?: string | null;
@@ -573,7 +647,7 @@ export interface PrDiscussionGraphqlData {
               isMinimized?: boolean;
               authorAssociation?: string | null;
               pullRequestReview?: { id?: string | null } | null;
-              replyTo?: { id?: string | null } | null;
+              replyTo?: { id?: string | null; databaseId?: number | null } | null;
               author?: GraphqlAuthorNode | null;
             } | null> | null;
           } | null;
@@ -597,7 +671,7 @@ function selectCommentersForPermissionLookup(
   comments: readonly RawPrCommentItem[],
   prAuthorLower: string,
   extraAuthorLower: string,
-  botMatcher: TrustedBotMatcher,
+  trustedBotKeys: ReadonlySet<string>,
 ): string[] {
   const seen = new Map<string, { login: string; prioritized: boolean }>();
   const order: string[] = [];
@@ -609,7 +683,7 @@ function selectCommentersForPermissionLookup(
     const lower = login.toLowerCase();
     if (!lower) continue;
     if (lower === prAuthorLower || (extraAuthorLower !== "" && lower === extraAuthorLower)) continue;
-    if (isTrustedBot(lower, c.authorType, botMatcher)) continue;
+    if (isTrustedBot(lower, c.authorType, trustedBotKeys)) continue;
 
     const assocUpper = (c.authorAssociation ?? "").toUpperCase();
     const isPrioritized = PRIORITIZED_AUTHOR_ASSOCIATIONS.has(assocUpper);
@@ -666,6 +740,7 @@ export async function fetchPrDiscussion(opts: {
     if (!c) continue;
     comments.push({
       id: c.id,
+      databaseId: c.databaseId ?? null,
       kind: "issue_comment",
       authorLogin: c.author?.login ?? null,
       authorType: c.author?.__typename ?? null,
@@ -679,6 +754,7 @@ export async function fetchPrDiscussion(opts: {
     if (!r || r.body?.trim() === "") continue;
     comments.push({
       id: r.id,
+      databaseId: r.databaseId ?? null,
       kind: "review",
       authorLogin: r.author?.login ?? null,
       authorType: r.author?.__typename ?? null,
@@ -690,11 +766,17 @@ export async function fetchPrDiscussion(opts: {
   }
   const seenThreadCommentIds = new Set<string>();
   for (const thread of pr.reviewThreads?.nodes ?? []) {
+    const threadRootDbId =
+      thread?.rootComment?.nodes?.[0]?.databaseId ??
+      thread?.comments?.nodes?.find((n) => n != null)?.databaseId ??
+      null;
     for (const tc of thread?.comments?.nodes ?? []) {
       if (!tc || seenThreadCommentIds.has(tc.id)) continue;
       seenThreadCommentIds.add(tc.id);
       comments.push({
         id: tc.id,
+        databaseId: tc.databaseId ?? null,
+        threadRootDatabaseId: threadRootDbId ?? tc.replyTo?.databaseId ?? tc.databaseId ?? null,
         kind: "review_comment",
         authorLogin: tc.author?.login ?? null,
         authorType: tc.author?.__typename ?? null,
@@ -714,12 +796,12 @@ export async function fetchPrDiscussion(opts: {
 
   const prAuthorLower = (pr.author?.login ?? "").trim().toLowerCase();
   const extraAuthorLower = opts.authorLogin?.trim().toLowerCase() ?? "";
-  const botMatcher = buildTrustedBotMatcher(opts.trustedBots ?? []);
+  const trustedBotKeys = buildTrustedBotKeys(opts.trustedBots ?? []);
   const selectedLogins = selectCommentersForPermissionLookup(
     comments,
     prAuthorLower,
     extraAuthorLower,
-    botMatcher,
+    trustedBotKeys,
   );
 
   const collaboratorPermissions: Record<string, string> = {};

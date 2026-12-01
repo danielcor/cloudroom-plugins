@@ -153,6 +153,7 @@ export class GitHubBotClient {
   private readonly apiBaseUrl: string;
   private readonly apiOrigin: string;
   private readonly timeoutMs: number;
+  private verifiedViewerLogin: string | null = null;
 
   constructor(opts: GitHubBotClientOptions) {
     this.token = opts.token.trim();
@@ -247,7 +248,20 @@ export class GitHubBotClient {
     if (!data?.login) {
       throw new Error("GitHub /user response did not include login.");
     }
+    this.verifiedViewerLogin = data.login;
     return { login: data.login, id: data.id };
+  }
+
+  private async assertWriteIdentity(): Promise<void> {
+    if (!this.botLogin) {
+      throw new Error("Refused GitHub bot write: botLogin must be configured to verify bot identity.");
+    }
+    const viewerLogin = this.verifiedViewerLogin ?? (await this.getViewerLogin()).login;
+    if (viewerLogin.toLowerCase() !== this.botLogin.toLowerCase()) {
+      throw new Error(
+        `Refused GitHub bot write: authenticated viewer "${viewerLogin}" does not match configured botLogin "${this.botLogin}".`,
+      );
+    }
   }
 
   async getCollaboratorPermission(repo: string, username: string): Promise<string> {
@@ -314,6 +328,7 @@ export class GitHubBotClient {
     if (!valid.ok) {
       throw new Error(`Refused to post PR comment: ${valid.reason}`);
     }
+    await this.assertWriteIdentity();
     const { data } = await this.requestJson<{ id: number; html_url?: string }>(
       "POST",
       `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/issues/${prNumber}/comments`,
@@ -330,6 +345,7 @@ export class GitHubBotClient {
     if (!valid.ok) {
       throw new Error(`Refused to post review reply: ${valid.reason}`);
     }
+    await this.assertWriteIdentity();
     const { data } = await this.requestJson<{ id: number; html_url?: string }>(
       "POST",
       `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/pulls/${prNumber}/comments/${commentId}/replies`,
@@ -356,19 +372,19 @@ export class GitHubBotClient {
     }
 
     const inlineComments = input.comments ?? [];
-    if (input.body !== undefined) {
-      if (input.body !== "" && input.body.trim() === "") {
-        throw new Error("Refused to submit PR review: body cannot be whitespace-only.");
+    if (input.event !== "APPROVE") {
+      if (input.body === undefined || input.body === "") {
+        throw new Error(`Refused to submit ${input.event} review: body is required.`);
       }
-      if (input.body !== "") {
-        const valid = validateCommentText(input.body);
-        if (!valid.ok) {
-          throw new Error(`Refused to submit PR review: ${valid.reason}`);
-        }
+      const valid = validateCommentText(input.body);
+      if (!valid.ok) {
+        throw new Error(`Refused to submit PR review: ${valid.reason}`);
       }
-    }
-    if ((!input.body || input.body === "") && input.event !== "APPROVE" && inlineComments.length === 0) {
-      throw new Error(`Refused to submit ${input.event} review without body or inline comments.`);
+    } else if (input.body !== undefined && input.body !== "") {
+      const valid = validateCommentText(input.body);
+      if (!valid.ok) {
+        throw new Error(`Refused to submit PR review: ${valid.reason}`);
+      }
     }
 
     for (const c of inlineComments) {
@@ -385,6 +401,7 @@ export class GitHubBotClient {
       }
     }
 
+    await this.assertWriteIdentity();
     const { data } = await this.requestJson<{ id: number; state?: string }>(
       "POST",
       `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/pulls/${prNumber}/reviews`,
@@ -448,6 +465,7 @@ export class GitHubBotClient {
       }
     }
 
+    await this.assertWriteIdentity();
     const truncatedDescription = Array.from(input.description).slice(0, 140).join("");
     const { data } = await this.requestJson<{ id: number; state?: string }>(
       "POST",
@@ -463,6 +481,9 @@ export class GitHubBotClient {
   }
 
   async graphql<T>(query: string, variables: Record<string, unknown> = {}): Promise<T> {
+    if (/^\s*mutation\b/iu.test(query.replace(/#[^\n]*/gu, ""))) {
+      await this.assertWriteIdentity();
+    }
     const { data } = await this.requestJson<{ data?: T; errors?: Array<{ message?: string }> }>(
       "POST",
       "/graphql",
