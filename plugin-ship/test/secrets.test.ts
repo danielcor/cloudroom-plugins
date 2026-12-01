@@ -274,6 +274,7 @@ describe("config and HTTP key/value scanner", () => {
       "token: []",
       "TOKEN=",
       "TOKEN=\n",
+      "TOKEN=\r\n",
       "# token: sample",
       "  # TOKEN=sample",
       "Auth::Token::get()",
@@ -299,7 +300,6 @@ describe("config and HTTP key/value scanner", () => {
       "match token:",
       "class AuthToken:",
       "// token: sample",
-      '{"token\u2028":"$TOKEN"}',
       "client!token: $TOKEN",
       "client~token: $TOKEN",
       "token!=abc",
@@ -439,9 +439,8 @@ describe("config and HTTP key/value scanner", () => {
       'token: "\u00a0$TOKEN"',
       'token: "\\u006eull"',
       '{"token":null}\u200B',
-      '{"token\u2028":"sample"}',
-      '{"token\u2029":"sample"}',
       '{"token":"$TOKEN\u2028"}',
+      '{"token":"sample\u2028"}',
       "client!token: sample",
       "client~token: sample",
       "client!token = sample",
@@ -491,13 +490,6 @@ describe("config and HTTP key/value scanner", () => {
       "\u00a0token: $TOKEN",
       "export\u00a0TOKEN=$TOKEN",
       "- \u00a0token: $TOKEN",
-      '{\u200B"token\u2028":"sample"}',
-      '{\u200B"token\u2028":"$TOKEN"}',
-      '{"token\u2028":"\u200B$TOKEN"}',
-      '{"token\u2028":"$TOKEN"}\u200B',
-      '{"token\u2028":\u2028"sample"}',
-      '{\u200B"token\u2028": "a\u2029b"}',
-      '  \u200B"token\u2028": "sample"',
       'token == "a"\u200B',
       "token !=\u00a0sample",
       "token == \u00a0sample",
@@ -543,10 +535,12 @@ describe("config and HTTP key/value scanner", () => {
     expect(findSecrets("'a\"b': '$TOKEN'\u2028TOKEN=sample")).toEqual([{ kind: LITERAL_KIND, line: 2 }]);
     expect(findSecrets('# "note\u2028TOKEN=sample')).toEqual([{ kind: LITERAL_KIND, line: 2 }]);
     expect(findSecrets("TOKEN=\u2028")).toEqual([{ kind: LITERAL_KIND, line: 1 }]);
+    expect(findSecrets("TOKEN=\u2029")).toEqual([{ kind: LITERAL_KIND, line: 1 }]);
+    expect(findSecrets("TOKEN=\n\u200B")).toEqual([{ kind: LITERAL_KIND, line: 1 }]);
     expect(findSecrets('{"token\u2028":"$TOKEN"}\u2029TOKEN=sample')).toEqual([{ kind: LITERAL_KIND, line: 3 }]);
     expect(findSecrets('LABEL=2" fitting\u2028TOKEN=sample')).toEqual([{ kind: LITERAL_KIND, line: 2 }]);
     expect(findSecrets('foo: "unclosed\u2028TOKEN=sample')).toEqual([{ kind: LITERAL_KIND, line: 2 }]);
-    expect(findSecrets('{"token\u2028":"sample"} "unclosed\u2028TOKEN=sample')).toEqual([
+    expect(findSecrets('{"token":"sample\u2028"} "unclosed\u2028TOKEN=sample')).toEqual([
       { kind: LITERAL_KIND, line: 1 },
       { kind: LITERAL_KIND, line: 3 },
     ]);
@@ -558,13 +552,13 @@ describe("config and HTTP key/value scanner", () => {
     expect(findSecrets('echo "hello\u2028TOKEN="sample"')).toEqual([{ kind: LITERAL_KIND, line: 2 }]);
     expect(findSecrets('token == "a\u2028TOKEN="sample"')).toEqual([{ kind: LITERAL_KIND, line: 2 }]);
     expect(findSecrets('TOKEN=$TOKEN\u200B\u2028TOKEN=$TOKEN')).toEqual([{ kind: LITERAL_KIND, line: 1 }]);
-    expect(findSecrets('{"token\u2028": "a\u2029b"}\u2028TOKEN=sample')).toEqual([
-      { kind: LITERAL_KIND, line: 1 },
-      { kind: LITERAL_KIND, line: 4 },
-    ]);
-    expect(findSecrets('{"token\u2028": "unclosed\u2028SECRET="sample"}')).toEqual([
+    expect(findSecrets('{"token": "a\u2029b"}\u2028TOKEN=sample')).toEqual([
       { kind: LITERAL_KIND, line: 1 },
       { kind: LITERAL_KIND, line: 3 },
+    ]);
+    expect(findSecrets('{"token": "unclosed\u2028SECRET="sample"}')).toEqual([
+      { kind: LITERAL_KIND, line: 1 },
+      { kind: LITERAL_KIND, line: 2 },
     ]);
     expect(findSecrets('LABEL=="heading\u2028TOKEN=sample # "')).toEqual([{ kind: LITERAL_KIND, line: 2 }]);
     expect(findSecrets('LABEL =="heading\u2028TOKEN=sample # "')).toEqual([{ kind: LITERAL_KIND, line: 2 }]);
@@ -587,6 +581,7 @@ describe("config and HTTP key/value scanner", () => {
     expect(findSecrets('{\u00a0"label":"a\u2028TOKEN=sample # "}')).toEqual([{ kind: LITERAL_KIND, line: 2 }]);
     expect(findSecrets('{"label": "a\u2028TOKEN=sample # "')).toEqual([{ kind: LITERAL_KIND, line: 2 }]);
     expect(findSecrets('{"label": "a\u2028TOKEN=sample # ",}')).toEqual([{ kind: LITERAL_KIND, line: 2 }]);
+    expect(findSecrets('{"label":"a\u2028TOKEN=sample # ",')).toEqual([{ kind: LITERAL_KIND, line: 2 }]);
     expect(findSecrets('{"token":"\\q\u2028TOKEN=sample # "}')).toEqual([
       { kind: LITERAL_KIND, line: 1 },
       { kind: LITERAL_KIND, line: 2 },
@@ -691,6 +686,8 @@ describe("config and HTTP key/value scanner", () => {
       "deploy --token sample",
       "FOO=1 TOKEN=sample",
       '{"a": 1, "token": "sample"}',
+      '{"token\u2028":"sample"}',
+      '{"token\u2029":"sample"}',
       "https://example.test/?token=abc",
     ];
     for (const s of outOfScope) expect(findSecrets(s), s).toEqual([]);
