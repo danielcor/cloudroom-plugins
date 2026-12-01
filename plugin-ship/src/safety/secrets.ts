@@ -9,7 +9,8 @@ import { stripInvisible } from "./never-edit.js";
  * TOML, INI (`=`), and HTTP `Authorization` / `Proxy-Authorization` headers:
  * optional YAML `- ` bullets, optional leading JSON `{`, or optional `.env`
  * `export`, followed by a double-quoted (`"` with `\` escapes; U+2028/U+2029
- * preserved inside line-anchored quoted strings), YAML/TOML single-quoted
+ * preserved only inside clean RFC-8259 JSON double-quoted members with ASCII
+ * framing whitespace), YAML/TOML single-quoted
  * (`'` literal, doubled `''` only, no `\` escapes), or unquoted
  * whitespace-free key (YAML `!`/`~`/`#`/`'` plain keys and TOML dotted/
  * numeric keys such as `1.Authorization`) and `:` or `=`. Safe whole-line
@@ -20,7 +21,7 @@ import { stripInvisible } from "./never-edit.js";
  * ASCII scalar keywords, empty `""`/`''`/`{ }`/`[ ]`, RFC-8259 JSON
  * double-quoted members (strict escape and U+0000..U+001F checks on
  * keys/values; single-pair YAML `- {...}`, optional `,` or `{...}`), and bare
- * `KEY=` at EOF; clean ASCII-indented `#` comments, clean comparison/arrow
+ * `KEY=` at EOF; clean ASCII-framed `#` comments, clean comparison/arrow
  * skips (` == ` / ` === ` / ` =~ ` / ` => `, `!=`/`!==`/`<=`/`>=`/`~=`,
  * unless preceded by `.env` `export`), and clean non-header `::` namespaces
  * (including spaces or Unicode identifiers) are skipped. Any stripped invisible
@@ -71,6 +72,7 @@ const AUTH_LABEL_RE = /^(?:[Bb][Ee][Aa][Rr][Ee][Rr]|[Bb][Aa][Ss][Ii][Cc]|[Dd][Pp
 const MEMBER_CHAIN_RE = /^[\p{ID_Start}0-9_$-][\p{ID_Continue}$-]*(?:\.[\p{ID_Start}0-9_$-][\p{ID_Continue}$-]*)*$/u;
 const NS_IDENT_RE = /^[\p{ID_Start}_][\p{ID_Continue}]*$/u;
 const EMPTY_CONTAINER_RE = /^(?:\{[ \t]*\}|\[[ \t]*\])$/u;
+const JSON_NUM_RE = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/u;
 const UNQUOTED_KEY_STOP_RE = /[\p{White_Space}\p{Cc}:[\]{}=,;"`()<>]/u;
 
 const isAlnumCode = (c: number): boolean => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57);
@@ -280,6 +282,14 @@ function isPureAuth(raw: string, allowSchemeLabel = false): boolean {
   return col > 0 && isStrictRef(trimHws(m[2]!).slice(0, col)) && isStrictRef(trimHws(m[2]!).slice(col + 1));
 }
 
+function isJsonPrimitiveTail(s: string, start: number, end: number, hasOpenBrace: boolean): boolean {
+  let tail = trimHws(s.slice(start, end)), hadCloser = false;
+  if (tail.endsWith(",")) { hadCloser = true; tail = trimHws(tail.slice(0, -1)); }
+  if (hasOpenBrace && tail.endsWith("}")) { hadCloser = true; tail = trimHws(tail.slice(0, -1)); }
+  if (hasOpenBrace && !hadCloser) return false;
+  return tail === "null" || tail === "true" || tail === "false" || EMPTY_CONTAINER_RE.test(tail) || JSON_NUM_RE.test(tail);
+}
+
 function splitConfigLines(text: string): Array<{ src: string; clean: boolean; line: number; eofNext: boolean }> {
   const out: Array<{ src: string; clean: boolean; line: number; eofNext: boolean }> = [];
   let lineNo = 1;
@@ -312,77 +322,56 @@ function splitConfigLines(text: string): Array<{ src: string; clean: boolean; li
         rStart = sep + 1;
       }
       const norm = chunks.join(""), lastPart = partEnd.length - 1;
-      const findEndPart = (a: number): number => {
+      for (let a = 0; a <= lastPart; ) {
         const lim = partEnd[a]!;
-        const a0 = skipHwsTo(norm, partStart[a]!, lim);
-        let p = skipWs(norm, partStart[a]!, lim);
-        if (p >= lim) return a;
-        if (norm[p] === "#") {
-          if (dirtyPrefix[a + 1] === dirtyPrefix[a] && a0 === p) return a;
-          while (p < lim && norm[p] === "#") p += 1;
-          p = skipWs(norm, p, lim);
-        }
-        let hadBullet = false, hasOpenBrace = false;
-        while (p < lim && norm[p] === "-" && p + 1 < lim && (norm[p + 1] === " " || norm[p + 1] === "\t")) {
-          hadBullet = true;
-          p = skipWs(norm, p + 1, lim);
-        }
+        let p = skipHwsTo(norm, partStart[a]!, lim), hasOpenBrace = false;
         if (p < lim && norm[p] === "{") {
           hasOpenBrace = true;
-          p = skipWs(norm, p + 1, lim);
+          p = skipHwsTo(norm, p + 1, lim);
         }
-        if (!hadBullet && !hasOpenBrace && norm.startsWith("export", p) && p + 6 < lim && /\p{White_Space}/u.test(norm[p + 6]!)) {
-          const nx = skipWs(norm, p + 6, lim);
-          if (nx < lim && norm[nx] !== ":" && norm[nx] !== "=") p = nx;
+        let endPart = a, validJson = false;
+        if (p < lim && norm[p] === '"') {
+          const kEnd = advanceQuotedEnd(norm, p);
+          if (kEnd >= 0 && kEnd - p > 2) {
+            let curPart = a;
+            while (partEnd[curPart]! < kEnd) curPart += 1;
+            const opLim = partEnd[curPart]!;
+            const op = skipHwsTo(norm, kEnd, opLim);
+            if (op < opLim && norm[op] === ":") {
+              const v = skipHwsTo(norm, op + 1, opLim);
+              if (v < opLim && norm[v] === '"') {
+                const vEnd = advanceQuotedEnd(norm, v);
+                if (vEnd >= 0) {
+                  let valPart = curPart;
+                  while (partEnd[valPart]! < vEnd) valPart += 1;
+                  if (valPart > a) {
+                    const valLim = partEnd[valPart]!;
+                    let t = skipHwsTo(norm, vEnd, valLim), hadCloser = false;
+                    if (hasOpenBrace && t < valLim && norm[t] === "}") { hadCloser = true; t = skipHwsTo(norm, t + 1, valLim); }
+                    if (t < valLim && norm[t] === ",") { hadCloser = true; t = skipHwsTo(norm, t + 1, valLim); }
+                    const valOk = t === valLim && (!hasOpenBrace || hadCloser) && isValidJsonStringContent(norm.slice(v + 1, vEnd - 1));
+                    endPart = valPart > curPart && !valOk ? curPart : valPart;
+                    validJson = valOk && isValidJsonStringContent(norm.slice(p + 1, kEnd - 1)) && dirtyPrefix[endPart + 1] === dirtyPrefix[a];
+                  }
+                } else {
+                  endPart = curPart;
+                }
+              } else if (curPart > a) {
+                endPart = curPart;
+                if (v < opLim && isValidJsonStringContent(norm.slice(p + 1, kEnd - 1))) {
+                  validJson = isJsonPrimitiveTail(norm, v, opLim, hasOpenBrace) && dirtyPrefix[curPart + 1] === dirtyPrefix[a];
+                }
+              }
+            }
+          }
         }
-        if (p >= lim) return a;
-        let kEnd: number, curPart = a;
-        const ch = norm[p]!, quoted = ch === '"' || ch === "'";
-        if (ch === '"') {
-          kEnd = advanceQuotedEnd(norm, p);
-          if (kEnd < 0 || kEnd - p <= 2) return a;
-          while (partEnd[curPart]! < kEnd) curPart += 1;
-        } else if (ch === "'") {
-          kEnd = advanceQuotedEnd(norm, p, lim);
-          if (kEnd < 0 || kEnd - p <= 2) return a;
-        } else {
-          let q = p;
-          while (q < lim && !UNQUOTED_KEY_STOP_RE.test(norm[q]!)) q += 1;
-          if (q === p) return a;
-          kEnd = q;
-        }
-        const opLim = partEnd[curPart]!;
-        const op = skipWs(norm, kEnd, opLim);
-        if (op >= opLim) return a;
-        const oc = norm[op]!;
-        if (oc === ":" || oc === "=") {
-          if (oc === "=" && !quoted && op === kEnd && kEnd - p > 1 && (norm[kEnd - 1] === "!" || norm[kEnd - 1] === "~")) return curPart;
-          const isColon = oc === ":";
-          const v = skipWs(norm, op + 1, opLim);
-          if (v >= opLim || norm[v] !== '"') return curPart;
-          const vEnd = advanceQuotedEnd(norm, v);
-          if (vEnd < 0) return curPart;
-          let valPart = curPart;
-          while (partEnd[valPart]! < vEnd) valPart += 1;
-          if (valPart === curPart) return curPart;
-          const valLim = partEnd[valPart]!;
-          let t = skipWs(norm, vEnd, valLim);
-          if (hasOpenBrace && t < valLim && norm[t] === "}") t = skipWs(norm, t + 1, valLim);
-          if (isColon && t < valLim && norm[t] === ",") t = skipWs(norm, t + 1, valLim);
-          return t === valLim ? valPart : curPart;
-        }
-        if ((oc === "<" || oc === ">" || oc === "!" || oc === "~") && op + 1 < opLim && norm[op + 1] === "=") return curPart;
-        return a;
-      };
-      for (let a = 0; a <= lastPart; ) {
-        const endPart = findEndPart(a);
         out.push({
           src: norm.slice(partStart[a]!, partEnd[endPart]!),
           clean: dirtyPrefix[endPart + 1] === dirtyPrefix[a],
           line: lineNo + a,
           eofNext: endPart === lastPart && physEof,
         });
-        a = endPart + 1;
+        a = endPart > a && !validJson ? a + 1 : endPart + 1;
       }
       lineNo += lastPart + 1;
     }
@@ -398,7 +387,7 @@ function parseAnchoredKV(src: string, clean: boolean): AnchoredKV | null {
   if (p >= src.length) return null;
   let hasOpenBrace = false, hadBullet = false, hadExport = false, asciiLead = a0 === p, asciiWs = a0 === p, jsonPrefix = a0 === p;
   if (src[p] === "#") {
-    if (clean && a0 === p) return null;
+    if (clean && a0 === p && hasAsciiTrail(src)) return null;
     while (p < src.length && src[p] === "#") p += 1;
     p = skipWs(src, p);
     asciiLead = false; asciiWs = false; jsonPrefix = false;
