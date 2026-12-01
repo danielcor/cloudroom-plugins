@@ -178,11 +178,16 @@ async function statBinaryMeta(binPath: string): Promise<string> {
   }
 }
 
+function joinRaw(base: string, rel: string): string {
+  if (base === "") return rel;
+  return base.endsWith("/") ? `${base}${rel}` : `${base}/${rel}`;
+}
+
 async function findExecutableOnPath(name: string, pathEnv: string | undefined, cwd: string): Promise<string | null> {
   const effectivePath = pathEnv === undefined ? DEFAULT_EXECVP_PATH : pathEnv;
   for (const seg of effectivePath.split(delimiter)) {
-    const dir = seg === "" ? cwd : isAbsolute(seg) ? seg : resolve(cwd, seg);
-    const candidate = join(dir, name);
+    const dir = seg === "" ? cwd : isAbsolute(seg) ? seg : joinRaw(cwd, seg);
+    const candidate = joinRaw(dir, name);
     try {
       await access(candidate, constants.X_OK);
       const st = await stat(candidate);

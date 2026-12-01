@@ -1,6 +1,6 @@
 import { lstat, mkdtemp, readlink, realpath, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
   SAFE_GIT_FLAGS,
   defaultGitExec,
@@ -28,8 +28,14 @@ const STRIP_MERGE_GIT_ENV_KEYS = new Set([
   "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS",
 ]);
 const GIT_CONFIG_INDEXED_RE = /^GIT_CONFIG_(?:KEY|VALUE)_/u;
+const MAX_SYMLINK_HOPS = 40;
 
 const stripTrailingNewline = (s: string): string => s.replace(/\r?\n$/u, "");
+
+function joinRaw(base: string, rel: string): string {
+  if (base === "") return rel;
+  return base.endsWith("/") ? `${base}${rel}` : `${base}/${rel}`;
+}
 
 export interface MergeCheckOptions {
   mode: "base" | "head";
@@ -67,7 +73,7 @@ function failResult(reason: string, partial: Partial<MergeCheckResult> = {}): Me
 
 function expandTilde(pathStr: string, home: string): string {
   if (pathStr === "~") return home;
-  if (pathStr.startsWith("~/")) return join(home, pathStr.slice(2));
+  if (pathStr.startsWith("~/")) return joinRaw(home, pathStr.slice(2));
   return pathStr;
 }
 
@@ -121,49 +127,72 @@ async function collectRepoGitIncludedPaths(
   home: string,
 ): Promise<string[]> {
   const rootAbs = resolve(root);
-  const rootReal = await realpath(rootAbs).catch(() => rootAbs);
+  const rootReal = await realpath(root).catch(() => rootAbs);
   const rootCandidates = rootReal === rootAbs ? [rootAbs] : [rootAbs, rootReal];
   const rels = new Set<string>();
 
-  const maybeAddAbsPath = async (absCandidate: string): Promise<void> => {
-    const checkCandidate = async (cand: string): Promise<void> => {
-      for (const rc of rootCandidates) {
-        const rel = relative(rc, cand).replace(/\\/gu, "/");
-        if (rel !== "" && rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel) && !/^\.git(?:\/|$)/iu.test(rel)) {
-          rels.add(rel);
-        }
+  const checkCandidate = (cand: string): void => {
+    for (const rc of rootCandidates) {
+      const rel = relative(rc, cand).replace(/\\/gu, "/");
+      if (rel !== "" && rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel) && !/^\.git(?:\/|$)/iu.test(rel)) {
+        rels.add(rel);
       }
-    };
-
-    let cur = resolve(absCandidate);
-    const seen = new Set<string>([cur]);
-    for (let hop = 0; hop < 16; hop++) {
-      await checkCandidate(cur);
-      const parentReal = await realpath(dirname(cur)).catch(() => null);
-      if (parentReal) await checkCandidate(join(parentReal, basename(cur)));
-      const resolved = await realpath(cur).catch(() => null);
-      if (resolved) await checkCandidate(resolved);
-
-      const lst = await lstat(cur).catch(() => null);
-      if (!lst || !lst.isSymbolicLink()) break;
-      const linkTarget = await readlink(cur).catch(() => null);
-      if (!linkTarget) break;
-      const next = isAbsolute(linkTarget) ? resolve(linkTarget) : resolve(dirname(cur), linkTarget);
-      if (seen.has(next)) break;
-      seen.add(next);
-      cur = next;
     }
   };
 
+  const maybeAddRawPath = async (rawPath: string): Promise<void> => {
+    const absRaw = isAbsolute(rawPath) ? rawPath : joinRaw(rootReal, rawPath);
+    const queue = absRaw.split("/").filter((s) => s !== "" && s !== ".");
+    let cur = "/";
+    let hops = 0;
+
+    while (queue.length > 0) {
+      const seg = queue.shift()!;
+      if (seg === "..") {
+        cur = dirname(cur);
+        continue;
+      }
+      const next = cur === "/" ? `/${seg}` : `${cur}/${seg}`;
+      const lst = await lstat(next).catch(() => null);
+      if (lst?.isSymbolicLink()) {
+        checkCandidate(next);
+        if (hops >= MAX_SYMLINK_HOPS) {
+          cur = next;
+          break;
+        }
+        const linkTarget = await readlink(next).catch(() => null);
+        if (!linkTarget) {
+          cur = next;
+          break;
+        }
+        hops += 1;
+        if (isAbsolute(linkTarget)) {
+          cur = "/";
+        }
+        queue.unshift(...linkTarget.split("/").filter((s) => s !== "" && s !== "."));
+        continue;
+      }
+      if (queue.length > 0 && ((lst === null && queue.includes("..")) || (lst !== null && !lst.isDirectory()))) {
+        checkCandidate(next);
+      }
+      cur = next;
+    }
+
+    checkCandidate(cur);
+  };
+
   for (const { origin, key, value } of entries) {
+    const originPath = origin.startsWith("file:") ? origin.slice(5) : null;
+    const originRaw =
+      originPath === null ? null : isAbsolute(originPath) ? originPath : joinRaw(rootReal, originPath);
     if ((key === "include.path" || /^includeif\..*\.path$/u.test(key)) && value !== "") {
       const expanded = expandTilde(value, home);
-      const baseDir = origin.startsWith("file:") ? dirname(resolve(rootAbs, origin.slice(5))) : rootAbs;
-      const abs = isAbsolute(expanded) ? expanded : resolve(baseDir, expanded);
-      await maybeAddAbsPath(abs);
+      const baseDir = originRaw !== null ? dirname(originRaw) : rootReal;
+      const targetRaw = isAbsolute(expanded) ? expanded : joinRaw(baseDir, expanded);
+      await maybeAddRawPath(targetRaw);
     }
-    if (origin.startsWith("file:")) {
-      await maybeAddAbsPath(resolve(rootAbs, origin.slice(5)));
+    if (originRaw !== null) {
+      await maybeAddRawPath(originRaw);
     }
   }
   return [...rels];

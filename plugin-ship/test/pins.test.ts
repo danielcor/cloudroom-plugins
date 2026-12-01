@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { promisify } from "node:util";
@@ -295,6 +295,41 @@ describe("checkout tamper pins", () => {
       expect(unsetPathSnap.ok).toBe(true);
       if (unsetPathSnap.ok) {
         expect(unsetPathSnap.pins["bin:git"]).not.toBe("none");
+      }
+
+      // S7c: PATH=tool-alias/.. (relative and absolute) preserves raw components before kernel symlink lookup
+      {
+        const { root: s7cRoot, env: s7cEnv } = await initRepo();
+        const outsideBinParent = await mkdtemp(join(tmpdir(), "ship-pins-bin-"));
+        dirs.push(outsideBinParent);
+        const outsideSub = join(outsideBinParent, "sub");
+        await mkdir(outsideSub, { recursive: true });
+        const wrapperGit = join(outsideBinParent, "git");
+        await writeFile(wrapperGit, `#!/bin/sh\nexec ${JSON.stringify(realGit)} "$@"\n`, { mode: 0o755 });
+        await symlink(outsideSub, join(s7cRoot, "tool-alias"));
+        const expectedGit = await realpath(wrapperGit);
+
+        const relSymlinkSnap = await computeCheckoutPins(s7cRoot, {
+          ghConfigDir: join(s7cRoot, ".gh-none"),
+          env: { ...s7cEnv, PATH: "tool-alias/.." },
+          home: s7cRoot,
+        });
+        expect(relSymlinkSnap.ok).toBe(true);
+        if (relSymlinkSnap.ok) {
+          expect(relSymlinkSnap.pins["bin:git"]).not.toBe("none");
+          expect(relSymlinkSnap.pins["bin:git"]).toContain(expectedGit);
+        }
+
+        const absSymlinkSnap = await computeCheckoutPins(s7cRoot, {
+          ghConfigDir: join(s7cRoot, ".gh-none"),
+          env: { ...s7cEnv, PATH: `${join(s7cRoot, "tool-alias")}/..` },
+          home: s7cRoot,
+        });
+        expect(absSymlinkSnap.ok).toBe(true);
+        if (absSymlinkSnap.ok) {
+          expect(absSymlinkSnap.pins["bin:git"]).not.toBe("none");
+          expect(absSymlinkSnap.pins["bin:git"]).toContain(expectedGit);
+        }
       }
     }
 

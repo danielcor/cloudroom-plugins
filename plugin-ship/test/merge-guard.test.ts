@@ -393,6 +393,74 @@ describe("parseRawDiffTreeZ and checkMergeSafe", () => {
       expect(danglingRes.safe).toBe(false);
       expect(danglingRes.blockedPaths).toContain("future.gitconfig");
     }
+
+    // S3c: global include.path crossing symlink/.. and dangling dir-symlink/file resolves before .. collapse
+    {
+      const { root, env } = await initRepo();
+      const outsideDir = await mkdtemp(join(tmpdir(), "ship-mg-outside-"));
+      dirs.push(outsideDir);
+
+      await commitFile(root, env, "sub/.keep", "keep\n", "track sub");
+      await commitFile(root, env, "tracked.gitconfig", "[user]\n\tname = Tracked\n", "track dotdot gitconfig");
+      await commitFile(root, env, "tilde-tracked.gitconfig", "[user]\n\tname = TildeTracked\n", "track tilde gitconfig");
+
+      await symlink(join(root, "sub"), join(outsideDir, "dir-link"));
+      await symlink(join(root, "future-dir"), join(outsideDir, "dangling-dir-link"));
+
+      const globalCfg = join(outsideDir, "global-dotdot.gitconfig");
+      await writeFile(
+        globalCfg,
+        [
+          "[include]",
+          "\tpath = dir-link/../tracked.gitconfig",
+          "[include]",
+          "\tpath = dangling-dir-link/future.gitconfig",
+          "[include]",
+          "\tpath = ~/dir-link/../tilde-tracked.gitconfig",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+
+      await git(root, env, "checkout", "-b", "feat/work");
+      await commitFile(root, env, "feat.ts", "export const y = 2;\n", "feat");
+
+      await git(root, env, "checkout", "-b", "branch-dotdot", "main");
+      await commitFile(root, env, "tracked.gitconfig", "[merge \"evil\"]\n\tdriver = true\n", "modify tracked");
+
+      await git(root, env, "checkout", "-b", "branch-dangling-dir", "main");
+      await commitFile(root, env, "future-dir/future.gitconfig", "[core]\n\tfsmonitor = true\n", "add future-dir cfg");
+
+      await git(root, env, "checkout", "-b", "branch-tilde", "main");
+      await commitFile(root, env, "tilde-tracked.gitconfig", "[core]\n\tfsmonitor = true\n", "modify tilde tracked");
+
+      await git(root, env, "checkout", "feat/work");
+      const checkEnv = { ...env, HOME: outsideDir, GIT_CONFIG_GLOBAL: globalCfg };
+
+      const dotdotRes = await checkMergeSafe(root, "branch-dotdot", {
+        mode: "base",
+        gitIncludedConfigs: [],
+        env: checkEnv,
+      });
+      expect(dotdotRes.safe).toBe(false);
+      expect(dotdotRes.blockedPaths).toContain("tracked.gitconfig");
+
+      const danglingDirRes = await checkMergeSafe(root, "branch-dangling-dir", {
+        mode: "base",
+        gitIncludedConfigs: [],
+        env: checkEnv,
+      });
+      expect(danglingDirRes.safe).toBe(false);
+      expect(danglingDirRes.blockedPaths).toContain("future-dir/future.gitconfig");
+
+      const tildeRes = await checkMergeSafe(root, "branch-tilde", {
+        mode: "base",
+        gitIncludedConfigs: [],
+        env: checkEnv,
+      });
+      expect(tildeRes.safe).toBe(false);
+      expect(tildeRes.blockedPaths).toContain("tilde-tracked.gitconfig");
+    }
   });
 
   it("detects symlinks on critical .git files and directories in checkGitDirPlain", async () => {
