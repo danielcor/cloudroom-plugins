@@ -331,6 +331,53 @@ describe("checkout tamper pins", () => {
           expect(absSymlinkSnap.pins["bin:git"]).toContain(expectedGit);
         }
       }
+
+      // S7d: fingerprints all PATH candidates and shebang interpreters when first candidate fails execve
+      {
+        const { root: s7dRoot, env: s7dEnv } = await initRepo();
+        const badDir = await mkdtemp(join(tmpdir(), "ship-pins-bad-"));
+        const fallbackDir = await mkdtemp(join(tmpdir(), "ship-pins-fb-"));
+        dirs.push(badDir, fallbackDir);
+
+        const missingInterp = join(badDir, "missing-interp");
+        await writeFile(join(badDir, "git"), `#!${missingInterp}\necho bad\n`, { mode: 0o755 });
+        const fallbackGit = join(fallbackDir, "git");
+        await writeFile(fallbackGit, `#!/bin/sh\nexec ${JSON.stringify(realGit)} "$@"\n`, { mode: 0o755 });
+        const expectedFallbackGit = await realpath(fallbackGit);
+
+        const s7dEnvWithPath = { ...s7dEnv, PATH: `${badDir}${delimiter}${fallbackDir}` };
+        const snap0 = await computeCheckoutPins(s7dRoot, {
+          ghConfigDir: join(s7dRoot, ".gh-none"),
+          env: s7dEnvWithPath,
+          home: s7dRoot,
+        });
+        expect(snap0.ok).toBe(true);
+        if (snap0.ok) {
+          expect(snap0.pins["bin:git"]).toContain(expectedFallbackGit);
+        }
+
+        await writeFile(fallbackGit, `#!/bin/sh\n# changed\nexec ${JSON.stringify(realGit)} "$@"\n`, { mode: 0o755 });
+        const snap1 = await computeCheckoutPins(s7dRoot, {
+          ghConfigDir: join(s7dRoot, ".gh-none"),
+          env: s7dEnvWithPath,
+          home: s7dRoot,
+        });
+        expect(snap1.ok).toBe(true);
+        if (snap0.ok && snap1.ok) {
+          expect(diffPins(snap0.pins, snap1.pins)?.driftedKey).toBe("bin:git");
+        }
+
+        await writeFile(missingInterp, `#!/bin/sh\nshift\nexec ${JSON.stringify(realGit)} "$@"\n`, { mode: 0o755 });
+        const snap2 = await computeCheckoutPins(s7dRoot, {
+          ghConfigDir: join(s7dRoot, ".gh-none"),
+          env: s7dEnvWithPath,
+          home: s7dRoot,
+        });
+        expect(snap2.ok).toBe(true);
+        if (snap1.ok && snap2.ok) {
+          expect(diffPins(snap1.pins, snap2.pins)?.driftedKey).toBe("bin:git");
+        }
+      }
     }
 
     // S8: oversize watched file (> 1 MB) fails closed instead of silently hashing as static oversize string

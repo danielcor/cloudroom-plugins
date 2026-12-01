@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { chmod, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { tmpdir, userInfo } from "node:os";
+import { dirname, join, relative } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { defaultGitExec, type GitExec } from "../src/safety/git-exec.js";
@@ -460,6 +460,34 @@ describe("parseRawDiffTreeZ and checkMergeSafe", () => {
       });
       expect(tildeRes.safe).toBe(false);
       expect(tildeRes.blockedPaths).toContain("tilde-tracked.gitconfig");
+    }
+
+    // S3d: global include.path using ~user/... is expanded via git config --type=path
+    {
+      const { root, env } = await initRepo();
+      const outsideDir = await mkdtemp(join(tmpdir(), "ship-mg-outside-"));
+      dirs.push(outsideDir);
+      const cfgDir = join(outsideDir, "nested");
+      await mkdir(cfgDir, { recursive: true });
+
+      const { username, homedir: userHome } = userInfo();
+      const relFromUserHome = relative(userHome, join(root, "tilde-user-future.gitconfig")).replace(/\\/gu, "/");
+      const globalCfg = join(cfgDir, "global-tilde-user.gitconfig");
+      await writeFile(globalCfg, `[include]\n\tpath = ~${username}/${relFromUserHome}\n`, "utf8");
+
+      await git(root, env, "checkout", "-b", "feat/work");
+      await commitFile(root, env, "feat.ts", "export const y = 2;\n", "feat");
+      await git(root, env, "checkout", "main");
+      await commitFile(root, env, "tilde-user-future.gitconfig", "[core]\n\tfsmonitor = true\n", "add ~user include");
+      await git(root, env, "checkout", "feat/work");
+
+      const res = await checkMergeSafe(root, "main", {
+        mode: "base",
+        gitIncludedConfigs: [],
+        env: { ...env, HOME: outsideDir, GIT_CONFIG_GLOBAL: globalCfg },
+      });
+      expect(res.safe).toBe(false);
+      expect(res.blockedPaths).toContain("tilde-user-future.gitconfig");
     }
   });
 

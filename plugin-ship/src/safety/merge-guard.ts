@@ -1,5 +1,5 @@
 import { lstat, mkdtemp, readlink, realpath, rm } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
   SAFE_GIT_FLAGS,
@@ -71,12 +71,6 @@ function failResult(reason: string, partial: Partial<MergeCheckResult> = {}): Me
   };
 }
 
-function expandTilde(pathStr: string, home: string): string {
-  if (pathStr === "~") return home;
-  if (pathStr.startsWith("~/")) return joinRaw(home, pathStr.slice(2));
-  return pathStr;
-}
-
 /** Parse NUL-delimited `git diff-tree -r -z --no-renames` records into mode + path entries. */
 export function parseRawDiffTreeZ(stdout: string): DiffTreeEntry[] {
   const tokens = stdout.split("\0");
@@ -121,10 +115,39 @@ async function readScopedGitConfig(
   return out;
 }
 
+interface GitIncludeEntry {
+  origin: string;
+  path: string;
+}
+
+async function readGitIncludeEntries(
+  root: string,
+  execGit: GitExec,
+  gitOpts: GitExecOptions,
+): Promise<GitIncludeEntry[] | null> {
+  const res = await execGit(
+    root,
+    ["config", "--show-origin", "--null", "--type=path", "--get-regexp", String.raw`^include(if\..*)?\.path$`],
+    gitOpts,
+  );
+  if (res.errorCode !== undefined || (res.code !== 0 && res.code !== 1)) return null;
+  if (res.code === 1 || res.stdout === "") return [];
+  const tokens = res.stdout.split("\0");
+  const out: GitIncludeEntry[] = [];
+  for (let i = 0; i + 1 < tokens.length; i += 2) {
+    const origin = tokens[i]!;
+    const kv = tokens[i + 1]!;
+    const nl = kv.indexOf("\n");
+    const value = nl === -1 ? "" : kv.slice(nl + 1);
+    if (value !== "") out.push({ origin, path: value });
+  }
+  return out;
+}
+
 async function collectRepoGitIncludedPaths(
   entries: readonly ScopedConfigEntry[],
+  includeEntries: readonly GitIncludeEntry[],
   root: string,
-  home: string,
 ): Promise<string[]> {
   const rootAbs = resolve(root);
   const rootReal = await realpath(root).catch(() => rootAbs);
@@ -181,16 +204,18 @@ async function collectRepoGitIncludedPaths(
     checkCandidate(cur);
   };
 
-  for (const { origin, key, value } of entries) {
+  for (const { origin } of entries) {
+    if (!origin.startsWith("file:")) continue;
+    const originPath = origin.slice(5);
+    await maybeAddRawPath(isAbsolute(originPath) ? originPath : joinRaw(rootReal, originPath));
+  }
+  for (const { origin, path } of includeEntries) {
     const originPath = origin.startsWith("file:") ? origin.slice(5) : null;
     const originRaw =
       originPath === null ? null : isAbsolute(originPath) ? originPath : joinRaw(rootReal, originPath);
-    if ((key === "include.path" || /^includeif\..*\.path$/u.test(key)) && value !== "") {
-      const expanded = expandTilde(value, home);
-      const baseDir = originRaw !== null ? dirname(originRaw) : rootReal;
-      const targetRaw = isAbsolute(expanded) ? expanded : joinRaw(baseDir, expanded);
-      await maybeAddRawPath(targetRaw);
-    }
+    const baseDir = originRaw !== null ? dirname(originRaw) : rootReal;
+    const targetRaw = isAbsolute(path) ? path : joinRaw(baseDir, path);
+    await maybeAddRawPath(targetRaw);
     if (originRaw !== null) {
       await maybeAddRawPath(originRaw);
     }
@@ -374,11 +399,12 @@ export async function checkMergeSafe(root: string, targetRef: string, opts: Merg
   const envs = buildEffectiveGitEnvs(opts.env);
   const gitOpts: GitExecOptions = { env: envs.execGitEnv };
 
-  const [replaceRes, gitPathRes, mergeHeadPathRes, configEntries] = await Promise.all([
+  const [replaceRes, gitPathRes, mergeHeadPathRes, configEntries, includeEntries] = await Promise.all([
     execGit(root, ["for-each-ref", "--count=1", "refs/replace"], gitOpts),
     execGit(root, ["rev-parse", "--path-format=absolute", "--git-path", "info/grafts"], gitOpts),
     execGit(root, ["rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD"], gitOpts),
     readScopedGitConfig(root, execGit, gitOpts),
+    readGitIncludeEntries(root, execGit, gitOpts),
   ]);
 
   if (replaceRes.errorCode !== undefined || replaceRes.code !== 0 || replaceRes.stdout.trim() !== "") {
@@ -403,12 +429,15 @@ export async function checkMergeSafe(root: string, targetRef: string, opts: Merg
   if (configEntries === null) {
     return failResult("git config --show-origin could not be read");
   }
+  if (includeEntries === null) {
+    return failResult("git config include paths could not be read");
+  }
   const configErr = findDangerousGitConfigReason(configEntries);
   if (configErr) return failResult(configErr);
 
   const repoIncludes = [
     ...new Set([
-      ...(await collectRepoGitIncludedPaths(configEntries, root, envs.childEnv.HOME || homedir())),
+      ...(await collectRepoGitIncludedPaths(configEntries, includeEntries, root)),
       ...(opts.gitIncludedConfigs ?? []),
     ]),
   ];

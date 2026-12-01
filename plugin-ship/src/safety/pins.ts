@@ -167,12 +167,35 @@ async function pinDirMeta(dirPath: string): Promise<string> {
   }
 }
 
-async function statBinaryMeta(binPath: string): Promise<string> {
+async function readShebangInterpreter(filePath: string): Promise<string | null> {
+  let fh: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    fh = await open(filePath, "r");
+    const buf = Buffer.alloc(256);
+    const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+    if (bytesRead < 2 || buf[0] !== 0x23 || buf[1] !== 0x21) return null;
+    const line = buf.subarray(2, bytesRead).toString("utf8").split(/\r?\n|\0/u, 1)[0] ?? "";
+    const interp = line.trimStart().split(/[ \t]/u, 1)[0] ?? "";
+    return interp === "" ? null : interp;
+  } catch {
+    return null;
+  } finally {
+    if (fh) await fh.close().catch(() => undefined);
+  }
+}
+
+async function statBinaryMeta(binPath: string, cwd: string, depth = 0): Promise<string> {
   try {
     const resolved = await realpath(binPath);
     const st = await stat(resolved);
     if (!st.isFile()) return "none";
-    return `${resolved} ${st.size} ${st.mtimeMs} ${st.ctimeMs} ${st.ino}`;
+    const base = `${resolved} ${st.size} ${st.mtimeMs} ${st.ctimeMs} ${st.ino}`;
+    if (depth >= 2) return base;
+    const interp = await readShebangInterpreter(resolved);
+    if (!interp) return base;
+    const interpPath = isAbsolute(interp) ? interp : joinRaw(cwd, interp);
+    const interpMeta = await statBinaryMeta(interpPath, cwd, depth + 1);
+    return `${base} interp=${interp}:${interpMeta}`;
   } catch {
     return "none";
   }
@@ -183,20 +206,21 @@ function joinRaw(base: string, rel: string): string {
   return base.endsWith("/") ? `${base}${rel}` : `${base}/${rel}`;
 }
 
-async function findExecutableOnPath(name: string, pathEnv: string | undefined, cwd: string): Promise<string | null> {
+async function findExecutablesOnPath(name: string, pathEnv: string | undefined, cwd: string): Promise<string[]> {
   const effectivePath = pathEnv === undefined ? DEFAULT_EXECVP_PATH : pathEnv;
+  const matches: string[] = [];
   for (const seg of effectivePath.split(delimiter)) {
     const dir = seg === "" ? cwd : isAbsolute(seg) ? seg : joinRaw(cwd, seg);
     const candidate = joinRaw(dir, name);
     try {
       await access(candidate, constants.X_OK);
       const st = await stat(candidate);
-      if (st.isFile()) return candidate;
+      if (st.isFile()) matches.push(candidate);
     } catch {
       // Keep scanning PATH.
     }
   }
-  return null;
+  return matches;
 }
 
 async function listDirFilesBounded(
@@ -372,8 +396,16 @@ export async function computeCheckoutPins(
   }
 
   for (const bin of ["git", "gh"] as const) {
-    const binPath = await findExecutableOnPath(bin, effectiveEnv.PATH, root);
-    pins[`bin:${bin}`] = binPath ? await statBinaryMeta(binPath) : "none";
+    const binPaths = await findExecutablesOnPath(bin, effectiveEnv.PATH, root);
+    const metas: string[] = [];
+    const seen = new Set<string>();
+    for (const binPath of binPaths) {
+      const meta = await statBinaryMeta(binPath, root);
+      if (meta === "none" || seen.has(meta)) continue;
+      seen.add(meta);
+      metas.push(meta);
+    }
+    pins[`bin:${bin}`] = metas.length > 0 ? metas.join("\n") : "none";
   }
 
   return { ok: true, pins };
