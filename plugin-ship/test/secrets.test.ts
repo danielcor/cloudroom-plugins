@@ -347,6 +347,7 @@ describe("config and HTTP key/value scanner", () => {
       "- - #token: sample",
       "-\t#token: sample",
       "- #token: sample  ",
+      "service;token: $TOKEN",
     ];
     for (const s of safe) expect(findSecrets(s), s).toEqual([]);
   });
@@ -392,6 +393,8 @@ describe("config and HTTP key/value scanner", () => {
       '{"token": off}',
       '{"token": $TOKEN}',
       '{token: "$TOKEN"}',
+      '- {token: "$TOKEN"}',
+      '- {token: "sample"}',
       "{'token': \"$TOKEN\"}",
       '{"token": "$TOKEN", "secret": "sample"}',
       "'token': null,",
@@ -545,6 +548,7 @@ describe("config and HTTP key/value scanner", () => {
       "- # - token: sample\u200B",
       "-#token: sample",
       "- client#token: sample",
+      "service;token: sample",
     ];
     for (const s of flagged) expect(findSecrets(s), s).toEqual([{ kind: LITERAL_KIND, line: 1 }]);
 
@@ -641,6 +645,8 @@ describe("config and HTTP key/value scanner", () => {
       "Authorization: Custom+V2 $TOKEN",
       "Authorization:Custom+V2 $TOKEN",
       '- "Authorization": "\tBearer $TOKEN"',
+      '{"Authorization":""}',
+      "Authorization: ''",
     ];
     for (const s of safe) expect(findSecrets(s), s).toEqual([]);
 
@@ -692,6 +698,10 @@ describe("config and HTTP key/value scanner", () => {
       ["Authorization: # $TOKEN", "Authorization header"],
       ["Authorization: $TOKEN $OTHER", "Authorization header"],
       ["export Authorization != Bearer $TOKEN", "bearer token"],
+      ['{"Authorization":" "}', "Authorization header"],
+      ['{"Authorization":"\t"}', "Authorization header"],
+      ['Authorization: " "', "Authorization header"],
+      ["Authorization: ' '", "Authorization header"],
     ];
     for (const [s, kind] of flagged) expect(findSecrets(s), s).toEqual([{ kind, line: 1 }]);
 

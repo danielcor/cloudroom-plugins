@@ -10,7 +10,7 @@ import { stripInvisible } from "./never-edit.js";
  * optional YAML `- ` bullets, optional leading JSON `{`, or optional `.env`
  * `export`, followed by a double-quoted (`"` with `\` escapes), YAML/TOML
  * single-quoted (`'` literal, doubled `''` only, no `\` escapes), or unquoted
- * whitespace-free key (YAML `!`/`~`/`#`/`'` plain keys and TOML dotted/
+ * whitespace-free key (YAML `!`/`~`/`#`/`'`/`;` plain keys and TOML dotted/
  * numeric keys such as `1.Authorization`) and `:` or `=`. Safe whole-line
  * exemptions require ASCII-only framing whitespace and cover pure refs
  * (including YAML/TOML raw tabs in quotes), HTTP `Authorization` /
@@ -20,7 +20,7 @@ import { stripInvisible } from "./never-edit.js";
  * double-quoted members & colon double-quoted key/value validation (RFC-8259
  * escape rules and U+0000..U+001F checks, allowing raw tabs on YAML `- `
  * block-sequence entries while non-JSON YAML escapes such as `\xNN` fail
- * closed; single-pair YAML `- {...}`, optional `,` or `{...}`), and bare
+ * closed; single-pair JSON-keyed YAML `- {"k": ...}`, optional `,` or `{"k": ...}`), and bare
  * `KEY=` at EOF; clean ASCII-framed `#` comments (including after YAML `-` bullets), clean comparison/arrow
  * skips (` == ` / ` === ` / ` =~ ` / ` => `, `!=`/`!==`/`<=`/`>=`/`~=`,
  * unless preceded by `.env` `export`), and clean non-header `::` namespaces
@@ -39,7 +39,8 @@ import { stripInvisible } from "./never-edit.js";
  * inside JSON strings (split as line breaks, matching PR 1A-2a), YAML non-JSON
  * double-quoted escapes (e.g. `\xNN`, fail closed on exemptions), YAML plain
  * keys with embedded colons or NBSP (`- service:token: ...`, `-\u00a0#token: ...`),
- * TOML mixed-quoted or spaced dotted keys (`a."k" = ...`, `a . k = ...`), CLI flags
+ * TOML mixed-quoted or spaced dotted keys (`a."k" = ...`, `a . k = ...`),
+ * unquoted flow-object keys (`{token: "$TOKEN"}`, `- {token: "$TOKEN"}`, fail closed), CLI flags
  * (`--token sample`), escape decoding, hyphen-glued JWTs, cross-detector
  * Bearer masking, quoted/spaced URL userinfo, and tab-split URLs.
  */
@@ -76,7 +77,7 @@ const AUTH_LABEL_RE = /^(?:[Bb][Ee][Aa][Rr][Ee][Rr]|[Bb][Aa][Ss][Ii][Cc]|[Dd][Pp
 const MEMBER_CHAIN_RE = /^[\p{ID_Start}0-9_$-][\p{ID_Continue}$-]*(?:\.[\p{ID_Start}0-9_$-][\p{ID_Continue}$-]*)*$/u;
 const NS_IDENT_RE = /^[\p{ID_Start}_][\p{ID_Continue}]*$/u;
 const EMPTY_CONTAINER_RE = /^(?:\{[ \t]*\}|\[[ \t]*\])$/u;
-const UNQUOTED_KEY_STOP_RE = /[\p{White_Space}\p{Cc}:[\]{}=,;"`()<>]/u;
+const UNQUOTED_KEY_STOP_RE = /[\p{White_Space}\p{Cc}:[\]{}=,"`()<>]/u;
 
 const isAlnumCode = (c: number): boolean => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57);
 const skipHws = (s: string, i: number): number => { while (i < s.length && (s[i] === " " || s[i] === "\t")) i += 1; return i; };
@@ -276,7 +277,7 @@ function isPureAuth(raw: string, allowSchemeLabel = false): boolean {
   const v = trimHws(raw), q = unwrapQuoted(v);
   if (v !== "" && (v[0] === '"' || v[0] === "'") && q === null) return false;
   const rawInner = q ?? v, inner = trimHws(rawInner);
-  if (inner === "" || (allowSchemeLabel && q === null && AUTH_LABEL_RE.test(inner)) || isPureRef(rawInner)) return true;
+  if (rawInner === "" || (allowSchemeLabel && q === null && AUTH_LABEL_RE.test(inner)) || isPureRef(rawInner)) return true;
   const m = AUTH_SCHEME_RE.exec(inner);
   if (!m) return false;
   if (isPureRef(m[2]!)) return true;
