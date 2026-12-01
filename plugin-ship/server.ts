@@ -111,6 +111,11 @@ export default async function shipPlugin(bb: BbPluginApi): Promise<void> {
     return matching.find((s) => s.isDefault) ?? matching[0];
   }
 
+  function isPathWithin(candidate: string, base: string): boolean {
+    if (!base) return false;
+    return candidate === base || candidate.startsWith(base.endsWith("/") ? base : `${base}/`);
+  }
+
   async function resolveHostAndRoot(
     ctx: PluginCliContext,
     hostOverride?: string,
@@ -120,8 +125,9 @@ export default async function shipPlugin(bb: BbPluginApi): Promise<void> {
     const explicitPath = pathOverride !== undefined && pathOverride !== "" ? pathOverride : undefined;
     const cwdPath = ctx.cwd !== undefined && ctx.cwd !== "" ? ctx.cwd : undefined;
 
+    const hosts = await bb.sdk.hosts.list();
+    let targetHostId: string | undefined;
     if (explicitHost) {
-      const hosts = await bb.sdk.hosts.list();
       const matched = hosts.find((h) => h.id === explicitHost || h.name === explicitHost);
       if (!matched) {
         throw new PluginCliError(`Unknown Cloudroom host "${explicitHost}".`, {
@@ -129,32 +135,71 @@ export default async function shipPlugin(bb: BbPluginApi): Promise<void> {
           hint: "Check `room-cli hosts` or pass a connected host id or name.",
         });
       }
-      const targetHostId = matched.id;
+      targetHostId = matched.id;
       if (explicitPath !== undefined) {
         return { hostId: targetHostId, root: explicitPath };
       }
-      if (ctx.threadId) {
-        try {
-          const thread = await bb.sdk.threads.get({ threadId: ctx.threadId });
-          if (thread.environmentId) {
-            const env = await bb.sdk.environments.get({ environmentId: thread.environmentId });
-            if (env.hostId === targetHostId && env.path) {
-              return { hostId: targetHostId, root: env.path };
-            }
-          }
-          if (thread.projectId) {
-            const project = await bb.sdk.projects.get({ projectId: thread.projectId });
-            const src = pickSource(project.sources, targetHostId);
-            if (src?.path) return { hostId: targetHostId, root: src.path };
-          }
-        } catch {
-          // Fall through to project lookup.
+    }
+
+    let envHostId: string | undefined;
+    let envPath: string | undefined;
+    let projectSources: Array<{ hostId: string; path: string; isDefault?: boolean }> | undefined;
+
+    if (ctx.threadId) {
+      try {
+        const thread = await bb.sdk.threads.get({ threadId: ctx.threadId });
+        if (thread.environmentId) {
+          const env = await bb.sdk.environments.get({ environmentId: thread.environmentId });
+          if (env.hostId) envHostId = env.hostId;
+          if (env.path) envPath = env.path;
+        }
+        if (thread.projectId) {
+          const project = await bb.sdk.projects.get({ projectId: thread.projectId });
+          projectSources = project.sources;
+        }
+      } catch {
+        // Fall through to ctx.projectId / host lookup.
+      }
+    }
+    if (!projectSources && ctx.projectId) {
+      const project = await bb.sdk.projects.get({ projectId: ctx.projectId });
+      projectSources = project.sources;
+    }
+
+    let cwdHostId: string | undefined;
+    if (cwdPath !== undefined) {
+      if (envHostId) {
+        cwdHostId = envHostId;
+      } else if (hosts.length === 1) {
+        cwdHostId = hosts[0]!.id;
+      } else if (projectSources && projectSources.length > 0) {
+        const matchingHosts = new Set(
+          projectSources.filter((s) => s.path && isPathWithin(cwdPath, s.path)).map((s) => s.hostId),
+        );
+        if (matchingHosts.size === 1) {
+          cwdHostId = [...matchingHosts][0];
         }
       }
-      if (ctx.projectId) {
-        const project = await bb.sdk.projects.get({ projectId: ctx.projectId });
-        const src = pickSource(project.sources, targetHostId);
-        if (src?.path) return { hostId: targetHostId, root: src.path };
+    }
+
+    if (targetHostId) {
+      if (cwdPath !== undefined) {
+        if (cwdHostId === targetHostId) {
+          return { hostId: targetHostId, root: cwdPath };
+        }
+        if (cwdHostId === undefined) {
+          throw new PluginCliError(`Cannot confirm that working directory belongs to host "${explicitHost}".`, {
+            code: "no_checkout_path",
+            hint: "Pass --path <dir> for the selected host.",
+          });
+        }
+      }
+      if (envHostId === targetHostId && envPath) {
+        return { hostId: targetHostId, root: envPath };
+      }
+      const src = pickSource(projectSources ?? [], targetHostId);
+      if (src?.path) {
+        return { hostId: targetHostId, root: src.path };
       }
       throw new PluginCliError(`No project checkout path found on host "${explicitHost}".`, {
         code: "no_checkout_path",
@@ -162,65 +207,50 @@ export default async function shipPlugin(bb: BbPluginApi): Promise<void> {
       });
     }
 
-    let hostId: string | undefined;
-    let root = explicitPath;
-
-    if (ctx.threadId) {
-      try {
-        const thread = await bb.sdk.threads.get({ threadId: ctx.threadId });
-        if (thread.environmentId) {
-          const env = await bb.sdk.environments.get({ environmentId: thread.environmentId });
-          if (env.hostId) {
-            hostId = env.hostId;
-            if (!root && env.path) root = env.path;
-          }
+    if (explicitPath !== undefined) {
+      const hostId = envHostId ?? pickSource(projectSources ?? [])?.hostId ?? (hosts.length === 1 ? hosts[0]!.id : undefined);
+      if (!hostId) {
+        if (hosts.length === 0) {
+          throw new PluginCliError("No connected Cloudroom host found.", {
+            code: "no_host",
+            hint: "Pass --host <hostId> or run inside a local project thread.",
+          });
         }
-        if ((!hostId || !root) && thread.projectId) {
-          const project = await bb.sdk.projects.get({ projectId: thread.projectId });
-          const src = pickSource(project.sources, hostId);
-          if (src) {
-            hostId ??= src.hostId;
-            if (!root && src.path) root = src.path;
-          }
-        }
-      } catch {
-        // Fall through to project/host lookup.
-      }
-    }
-
-    if ((!hostId || !root) && ctx.projectId) {
-      const project = await bb.sdk.projects.get({ projectId: ctx.projectId });
-      const src = pickSource(project.sources, hostId);
-      if (src) {
-        hostId ??= src.hostId;
-        if (!root && src.path) root = src.path;
-      }
-    }
-
-    if (!root && cwdPath !== undefined) {
-      root = cwdPath;
-    }
-
-    if (!hostId) {
-      const hosts = await bb.sdk.hosts.list();
-      const first = hosts[0];
-      if (!first) {
-        throw new PluginCliError("No connected Cloudroom host found.", {
-          code: "no_host",
-          hint: "Pass --host <hostId> or run inside a local project thread.",
+        throw new PluginCliError("Multiple Cloudroom hosts connected; specify --host for --path.", {
+          code: "ambiguous_host",
+          hint: "Pass --host <hostId> alongside --path <dir>.",
         });
       }
-      hostId = first.id;
+      return { hostId, root: explicitPath };
     }
 
-    if (!root) {
-      throw new PluginCliError("Could not determine checkout directory.", {
+    if (cwdPath !== undefined) {
+      if (cwdHostId !== undefined) {
+        return { hostId: cwdHostId, root: cwdPath };
+      }
+      throw new PluginCliError("Cannot determine which Cloudroom host owns the current working directory.", {
         code: "no_checkout_path",
-        hint: "Pass --path <dir> or run from inside a repository checkout.",
+        hint: "Pass --host <hostId> and --path <dir>.",
       });
     }
 
-    return { hostId, root };
+    if (envHostId && envPath) {
+      return { hostId: envHostId, root: envPath };
+    }
+    const src = pickSource(projectSources ?? [], envHostId);
+    if (src?.path) {
+      return { hostId: envHostId ?? src.hostId, root: src.path };
+    }
+    if (hosts.length === 0) {
+      throw new PluginCliError("No connected Cloudroom host found.", {
+        code: "no_host",
+        hint: "Pass --host <hostId> or run inside a local project thread.",
+      });
+    }
+    throw new PluginCliError("Could not determine checkout directory.", {
+      code: "no_checkout_path",
+      hint: "Pass --path <dir> or run from inside a repository checkout.",
+    });
   }
 
   bb.rpc.register(rpcContract, {

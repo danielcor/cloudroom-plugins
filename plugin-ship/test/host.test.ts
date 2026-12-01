@@ -1,5 +1,5 @@
-import { execFile } from "node:child_process";
-import { dirname, join } from "node:path";
+import { execFile, spawnSync } from "node:child_process";
+import { basename, dirname, join } from "node:path";
 import { access, link, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
@@ -204,6 +204,7 @@ describe("host entry RPC handlers", () => {
       dirs.push(markerDir);
       const cleanMarker = join(markerDir, "clean.hit");
       const procMarker = join(markerDir, "proc.hit");
+      const branchMarker = join(markerDir, "onbranch.hit");
 
       await writeFile(join(root, ".gitattributes"), "a.txt filter=evil=1\nb.bin filter=My.Proc\n", "utf8");
       await writeFile(join(root, "a.txt"), "1111\n", "utf8");
@@ -213,9 +214,16 @@ describe("host entry RPC handlers", () => {
 
       await mkdir(join(root, ".git", "info"), { recursive: true });
       await writeFile(join(root, ".git", "info", "attributes"), "*.txt filter=evil=1\n", "utf8");
+      const branchCfg = join(markerDir, "branch.gitconfig");
+      await writeFile(
+        branchCfg,
+        `[filter "onbranch"]\n\tclean = touch ${JSON.stringify(branchMarker)}; cat\n`,
+        "utf8",
+      );
       await git(root, env, "config", "filter.evil=1.clean", `touch ${JSON.stringify(cleanMarker)}; cat`);
       await git(root, env, "config", "filter.evil=1.required", "true");
       await git(root, env, "config", "filter.My.Proc.process", `touch ${JSON.stringify(procMarker)}; cat`);
+      await git(root, env, "config", "includeIf.onbranch:main.path", branchCfg);
 
       // Same-size edits force Git content comparison during status
       await writeFile(join(root, "a.txt"), "AAAA\n", "utf8");
@@ -224,6 +232,9 @@ describe("host entry RPC handlers", () => {
       await git(root, env, "remote", "set-url", "origin", "https://alice:secret_pat_123@github.com/octocat/hello-world.git");
       await git(root, env, "remote", "add", "tokenonly", "https://ghp_onlytoken@github.com/octocat/hello-world.git");
       await git(root, env, "remote", "add", "sshpw", "ssh://git:sshpass@github.com/octocat/hello-world.git");
+      await git(root, env, "remote", "add", "helper", "https::https://user:helper_secret@github.com/octocat/hello-world.git");
+      await git(root, env, "remote", "add", "exthelper", "ext::git-remote-custom https://user:ext_secret@example.com/repo");
+      await git(root, env, "remote", "add", "opaque", "custom::opaque_secret");
 
       const harness = experimental_createHostEntryHarness(hostEntry);
       harnesses.push(harness);
@@ -232,18 +243,24 @@ describe("host entry RPC handlers", () => {
       expect(info.changedFiles).toEqual(expect.arrayContaining(["a.txt", "b.bin"]));
       await expect(access(cleanMarker)).rejects.toThrow();
       await expect(access(procMarker)).rejects.toThrow();
+      await expect(access(branchMarker)).rejects.toThrow();
 
       expect(info.remotes).toEqual(
         expect.arrayContaining([
           { name: "origin", url: "https://github.com/octocat/hello-world.git", kind: "fetch" },
           { name: "tokenonly", url: "https://github.com/octocat/hello-world.git", kind: "fetch" },
           { name: "sshpw", url: "ssh://git@github.com/octocat/hello-world.git", kind: "fetch" },
+          { name: "helper", url: "https::https://github.com/octocat/hello-world.git", kind: "fetch" },
         ]),
       );
+      expect(info.remotes.some((r) => r.name === "exthelper" || r.name === "opaque")).toBe(false);
       const serialized = JSON.stringify(info.remotes);
       expect(serialized).not.toContain("secret_pat_123");
       expect(serialized).not.toContain("ghp_onlytoken");
       expect(serialized).not.toContain("sshpass");
+      expect(serialized).not.toContain("helper_secret");
+      expect(serialized).not.toContain("ext_secret");
+      expect(serialized).not.toContain("opaque_secret");
     }
 
     // S3: subdirectory passed to computePins, verifyPins, checkMergeSafe, and scanOutboundForLocalSecrets uses worktree root
@@ -360,9 +377,22 @@ describe("host entry RPC handlers", () => {
       const symInfo = await harness.experimental_call("inspectCheckout", { root: symRepo });
       expect(symInfo.gitDirLinkIssue).toBe(origGitDir);
       expect(symInfo.isClean).toBe(false);
+
+      // S6b: linked worktree gitfile pointing to a symlinked metadata directory fails before status
+      const linkWt = await mkdtemp(join(tmpdir(), "ship-gitfile-sym-"));
+      dirs.push(linkWt);
+      const wtSymTarget = join(linkWt, "sym-meta");
+      const wtMetaDir = join(root, ".git", "worktrees", basename(wtDir));
+      await symlink(wtMetaDir, wtSymTarget);
+      const fakeWtDir = join(linkWt, "checkout");
+      await mkdir(fakeWtDir, { recursive: true });
+      await writeFile(join(fakeWtDir, ".git"), `gitdir: ${wtSymTarget}\n`, "utf8");
+      const fakeWtInfo = await harness.experimental_call("inspectCheckout", { root: fakeWtDir });
+      expect(fakeWtInfo.gitDirLinkIssue).toBe(wtSymTarget);
+      expect(fakeWtInfo.isClean).toBe(false);
     }
 
-    // S9 + S10: unborn branch on fresh repo + path ending in trailing whitespace
+    // S9 + S10: unborn branch, branch literally named "(detached)", trailing whitespace & Unix trailing CR
     {
       const baseTmp = await mkdtemp(join(tmpdir(), "ship-trailing-"));
       dirs.push(baseTmp);
@@ -376,6 +406,110 @@ describe("host entry RPC handlers", () => {
       expect(info.isDetached).toBe(false);
       expect(info.headSha).toBeNull();
       expect(info.isClean).toBe(true);
+
+      if (process.platform !== "win32") {
+        const crRoot = join(baseTmp, "repo-cr\r");
+        await mkdir(crRoot, { recursive: true });
+        await git(crRoot, env, "init", "-b", "(detached)");
+        const crUnborn = await inspectCheckoutAt(crRoot, env);
+        expect(crUnborn.root).toBe(crRoot);
+        expect(crUnborn.branch).toBe("(detached)");
+        expect(crUnborn.isDetached).toBe(false);
+
+        await git(crRoot, env, "config", "user.name", "T");
+        await git(crRoot, env, "config", "user.email", "t@t");
+        await writeFile(join(crRoot, "f.txt"), "1\n", "utf8");
+        await git(crRoot, env, "add", "f.txt");
+        const sha = await git(crRoot, env, "commit", "-m", "init").then(() => git(crRoot, env, "rev-parse", "HEAD"));
+        const crCommitted = await inspectCheckoutAt(crRoot, env);
+        expect(crCommitted.branch).toBe("(detached)");
+        expect(crCommitted.isDetached).toBe(false);
+        expect(crCommitted.headSha).toBe(sha);
+
+        await git(crRoot, env, "checkout", "--detach", sha);
+        const crDetached = await inspectCheckoutAt(crRoot, env);
+        expect(crDetached.branch).toBeNull();
+        expect(crDetached.isDetached).toBe(true);
+      }
+    }
+
+    // S13: streaming gitlink discovery handles >10 MiB clean index & HEAD tree without buffer overflow
+    {
+      const big = await mkdtemp(join(tmpdir(), "ship-big-index-"));
+      dirs.push(big);
+      const env = isolatedGitEnv(big);
+      await git(big, env, "init", "-b", "main");
+      await git(big, env, "config", "user.name", "Big");
+      await git(big, env, "config", "user.email", "big@example.com");
+      const emptyBlobRes = spawnSync("git", ["hash-object", "-w", "--stdin"], {
+        cwd: big,
+        env,
+        input: "",
+        encoding: "utf8",
+      });
+      expect(emptyBlobRes.status).toBe(0);
+      const blobSha = emptyBlobRes.stdout.trim();
+      const pad = "a".repeat(200);
+      const entries = Array.from({ length: 45_000 }, (_, i) => `100644 ${blobSha}\t${pad}/f${String(i).padStart(5, "0")}\n`).join("");
+      const updRes = spawnSync("git", ["update-index", "--index-info"], {
+        cwd: big,
+        env,
+        input: entries,
+        encoding: "utf8",
+      });
+      expect(updRes.status).toBe(0);
+      const treeSha = await git(big, env, "write-tree");
+      const commitSha = await git(big, env, "commit-tree", treeSha, "-m", "big");
+      await git(big, env, "update-ref", "HEAD", commitSha);
+      await git(big, env, "config", "core.sparseCheckout", "true");
+      await mkdir(join(big, ".git", "info"), { recursive: true });
+      await writeFile(join(big, ".git", "info", "sparse-checkout"), "!/\n", "utf8");
+      await git(big, env, "read-tree", "-mu", "HEAD");
+
+      const bigInfo = await inspectCheckoutAt(big, env);
+      expect(bigInfo.isClean).toBe(true);
+      expect(bigInfo.changedFiles).toEqual([]);
+      expect(bigInfo.submodules).toEqual([]);
+    }
+
+    // S14: SHA-256 repository and submodule object IDs
+    {
+      const s256Root = await mkdtemp(join(tmpdir(), "ship-sha256-"));
+      const s256SubOrigin = await mkdtemp(join(tmpdir(), "ship-sha256-sub-"));
+      dirs.push(s256Root, s256SubOrigin);
+      const env = isolatedGitEnv(s256Root);
+
+      for (const dir of [s256Root, s256SubOrigin]) {
+        await git(dir, env, "init", "--object-format=sha256", "-b", "main");
+        await git(dir, env, "config", "user.name", "Sha256");
+        await git(dir, env, "config", "user.email", "s256@example.com");
+      }
+      await writeFile(join(s256SubOrigin, "s.txt"), "sub\n", "utf8");
+      await git(s256SubOrigin, env, "add", "s.txt");
+      await git(s256SubOrigin, env, "commit", "-m", "sub");
+
+      await writeFile(join(s256Root, "main.txt"), "root\n", "utf8");
+      await git(s256Root, env, "add", "main.txt");
+      await git(s256Root, env, "commit", "-m", "root");
+      await execFileAsync("git", ["-c", "protocol.file.allow=always", "submodule", "add", "-q", s256SubOrigin, "submod"], {
+        cwd: s256Root,
+        env,
+      });
+      await git(s256Root, env, "commit", "-m", "add sha256 submod");
+      const expectedSha256 = await git(s256Root, env, "rev-parse", "HEAD");
+      expect(expectedSha256).toMatch(/^[0-9a-f]{64}$/u);
+
+      const clean256 = await inspectCheckoutAt(s256Root, env);
+      expect(clean256.headSha).toBe(expectedSha256);
+      expect(clean256.branch).toBe("main");
+      expect(clean256.isClean).toBe(true);
+
+      await writeFile(join(s256Root, "main.txt"), "dirty\n", "utf8");
+      await writeFile(join(s256Root, "submod", "s.txt"), "dirty-sub\n", "utf8");
+      const dirty256 = await inspectCheckoutAt(s256Root, env);
+      expect(dirty256.isClean).toBe(false);
+      expect(dirty256.changedFiles).toEqual(expect.arrayContaining(["main.txt", "submod"]));
+      expect(dirty256.submodules).toContain("submod");
     }
   });
 });

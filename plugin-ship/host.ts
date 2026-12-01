@@ -1,5 +1,17 @@
-import { lstat, readdir } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { spawn } from "node:child_process";
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, isAbsolute, join } from "node:path";
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
 import { hostContract, type CheckoutInspection } from "./src/contract.js";
 import {
@@ -15,7 +27,38 @@ import { checkGitDirPlain, checkMergeSafe } from "./src/safety/merge-guard.js";
 import { computeCheckoutPins, diffPins } from "./src/safety/pins.js";
 
 const MAX_SUBMODULE_DEPTH = 8;
-const SHA_RE = /^[0-9a-f]{40}$/u;
+const MAX_GITFILE_BYTES = 8192;
+const MAX_GITLINK_RECORD_BYTES = 65_536;
+const MAX_GITLINK_RECORDS = 50_000;
+const GIT_TIMEOUT_MS = 20_000;
+const GITLINK_PREFIX = Buffer.from("160000 ");
+const OID_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
+const SUPPORTED_REMOTE_HELPERS = new Set(["http", "https", "ftp", "ftps", "ssh", "git", "file"]);
+const ALLOWED_URL_PROTOCOLS = new Set([
+  "http:",
+  "https:",
+  "git+http:",
+  "git+https:",
+  "ftp:",
+  "ftps:",
+  "ssh:",
+  "git+ssh:",
+  "git:",
+  "file:",
+]);
+const SAFE_STATUS_CONFIG_KEYS = new Set([
+  "core.filemode",
+  "core.ignorecase",
+  "core.precomposeunicode",
+  "core.symlinks",
+  "core.autocrlf",
+  "core.safecrlf",
+  "core.eol",
+  "core.excludesfile",
+  "core.sparsecheckout",
+  "core.sparsecheckoutcone",
+  "extensions.objectformat",
+]);
 const STRIP_HOST_GIT_ENV_KEYS = new Set([
   "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
   "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX",
@@ -27,7 +70,8 @@ const STRIP_HOST_GIT_ENV_KEYS = new Set([
 ]);
 const GIT_CONFIG_INDEXED_RE = /^GIT_CONFIG_(?:KEY|VALUE)_/u;
 
-const stripTrailingNewline = (s: string): string => s.replace(/\r?\n$/u, "");
+const stripGitOutputLineDelimiter = (s: string): string =>
+  process.platform === "win32" ? s.replace(/\r?\n$/u, "") : s.endsWith("\n") ? s.slice(0, -1) : s;
 
 interface EffectiveGitEnvs {
   childEnv: NodeJS.ProcessEnv;
@@ -68,16 +112,7 @@ function buildEffectiveGitEnvs(callerEnv?: NodeJS.ProcessEnv): EffectiveGitEnvs 
   return { childEnv, execGitEnv };
 }
 
-/**
- * Run read-only `git status`, `git remote`, or `git ls-files` with full callback/lock
- * hardening without widening `defaultGitExec`'s strict plumbing allowlist.
- */
-async function runSafeReadOnlyGit(
-  cwd: string,
-  args: readonly ["status" | "remote" | "ls-files", ...string[]],
-  envs: EffectiveGitEnvs,
-  extraEnv?: NodeJS.ProcessEnv,
-): Promise<ExecResult> {
+async function assertSupportedGitVersion(cwd: string, envs: EffectiveGitEnvs): Promise<ExecResult | null> {
   const versionRes = await defaultGitExec(cwd, ["--version"], { env: envs.execGitEnv });
   if (versionRes.errorCode !== undefined || versionRes.code !== 0) {
     return { ...versionRes, stdout: "" };
@@ -90,118 +125,304 @@ async function runSafeReadOnlyGit(
       errorCode: "ENOTSUP",
     };
   }
-  return runProcess("git", [...SAFE_GIT_FLAGS, ...args], {
-    cwd,
-    env: extraEnv ? mergeEnv(envs.childEnv, extraEnv) : envs.childEnv,
-    timeoutMs: 20_000,
-  });
+  return null;
 }
 
 /**
- * Neutralize all configured `filter.*` clean/smudge/process callbacks (plus `filter.*.required`)
- * and `diff.*` drivers via `GIT_CONFIG_COUNT` so `git status` never executes repo filters.
+ * Run read-only `git remote` or `git symbolic-ref` with full callback/lock
+ * hardening without widening `defaultGitExec`'s strict plumbing allowlist.
  */
-async function buildNeutralizedFilterEnv(
-  repoRoot: string,
-  execGitEnv: NodeJS.ProcessEnv,
-): Promise<NodeJS.ProcessEnv> {
-  const res = await defaultGitExec(repoRoot, ["config", "--show-scope", "--null", "--list"], { env: execGitEnv });
-  if (res.errorCode !== undefined || res.code !== 0) {
-    throw new Error("git config audit failed inside checkout");
-  }
-  const filterNames = new Set<string>();
-  const diffNames = new Set<string>();
-  const tokens = res.stdout.split("\0");
-  for (let i = 0; i + 1 < tokens.length; i += 2) {
-    const kv = tokens[i + 1]!;
-    const nl = kv.indexOf("\n");
-    const key = nl === -1 ? kv : kv.slice(0, nl);
-    const filterMatch = /^filter\.(.+)\.(?:clean|smudge|process|required)$/u.exec(key);
-    if (filterMatch) {
-      filterNames.add(filterMatch[1]!);
-      continue;
-    }
-    const diffMatch = /^diff\.(.+)\.(?:textconv|command)$/u.exec(key);
-    if (diffMatch) {
-      diffNames.add(diffMatch[1]!);
-    }
-  }
-  const pairs: Array<[string, string]> = [];
-  for (const sub of filterNames) {
-    if (/[\n\0]/u.test(sub)) throw new Error("invalid git filter subsection name");
-    pairs.push(
-      [`filter.${sub}.clean`, ""],
-      [`filter.${sub}.smudge`, ""],
-      [`filter.${sub}.process`, ""],
-      [`filter.${sub}.required`, "false"],
-    );
-  }
-  for (const sub of diffNames) {
-    if (/[\n\0]/u.test(sub)) throw new Error("invalid git diff subsection name");
-    pairs.push([`diff.${sub}.textconv`, ""], [`diff.${sub}.command`, ""]);
-  }
-  if (pairs.length === 0) return {};
-  const out: NodeJS.ProcessEnv = { GIT_CONFIG_COUNT: String(pairs.length) };
-  for (let i = 0; i < pairs.length; i++) {
-    out[`GIT_CONFIG_KEY_${i}`] = pairs[i]![0];
-    out[`GIT_CONFIG_VALUE_${i}`] = pairs[i]![1];
-  }
-  return out;
+async function runSafeReadOnlyGit(
+  cwd: string,
+  args: readonly ["remote" | "symbolic-ref", ...string[]],
+  envs: EffectiveGitEnvs,
+): Promise<ExecResult> {
+  const verErr = await assertSupportedGitVersion(cwd, envs);
+  if (verErr) return verErr;
+  return runProcess("git", [...SAFE_GIT_FLAGS, ...args], {
+    cwd,
+    env: envs.childEnv,
+    timeoutMs: GIT_TIMEOUT_MS,
+  });
 }
 
-function sanitizeRemoteUrl(rawUrl: string): string {
+function escapeGitConfigValue(value: string): string {
+  if (value.includes("\0")) {
+    throw new Error("git config value contains NUL byte");
+  }
+  const escaped = value
+    .replace(/\\/gu, "\\\\")
+    .replace(/"/gu, '\\"')
+    .replace(/\n/gu, "\\n")
+    .replace(/\t/gu, "\\t")
+    .replace(/\r/gu, "\\r");
+  return `"${escaped}"`;
+}
+
+/**
+ * Execute `git status` against a freshly created scratch `GIT_DIR` whose immutable `config`
+ * contains only allowlisted format keys (zero filters, diff drivers, includes, or fsmonitor),
+ * preventing concurrent branch switches or `.git/config` writes from enabling callbacks.
+ */
+async function runStatusInScratchGitDir(
+  repoRoot: string,
+  gitDir: string,
+  commonDir: string,
+  headSha: string | null,
+  envs: EffectiveGitEnvs,
+): Promise<ExecResult> {
+  const cfgRes = await defaultGitExec(repoRoot, ["config", "--null", "--list"], { env: envs.execGitEnv });
+  if (cfgRes.errorCode !== undefined || cfgRes.code !== 0) {
+    throw new Error("git config audit failed inside checkout");
+  }
+  const safeCfg = new Map<string, string>();
+  for (const tok of cfgRes.stdout.split("\0")) {
+    if (!tok) continue;
+    const nl = tok.indexOf("\n");
+    const key = (nl === -1 ? tok : tok.slice(0, nl)).toLowerCase();
+    if (!SAFE_STATUS_CONFIG_KEYS.has(key)) continue;
+    safeCfg.set(key, nl === -1 ? "" : tok.slice(nl + 1));
+  }
+
+  const isSha256 = safeCfg.get("extensions.objectformat")?.toLowerCase() === "sha256" || headSha?.length === 64;
+  const scratch = await mkdtemp(join(tmpdir(), "ship-host-status-"));
   try {
-    const parsed = new URL(rawUrl);
-    if (parsed.username !== "" || parsed.password !== "") {
+    const coreLines = [`[core]`, `\trepositoryformatversion = ${isSha256 ? "1" : "0"}`];
+    for (const [key, val] of safeCfg) {
+      if (!key.startsWith("core.") || val.includes("\0")) continue;
+      coreLines.push(`\t${key.slice(5)} = ${escapeGitConfigValue(val)}`);
+    }
+    if (isSha256) {
+      coreLines.push(`[extensions]`, `\tobjectformat = sha256`);
+    }
+    await writeFile(join(scratch, "config"), `${coreLines.join("\n")}\n`, "utf8");
+    await writeFile(
+      join(scratch, "HEAD"),
+      headSha !== null ? `${headSha}\n` : "ref: refs/heads/__ship_unborn__\n",
+      "utf8",
+    );
+    await mkdir(join(scratch, "refs"));
+    await symlink(join(commonDir, "objects"), join(scratch, "objects"));
+
+    const indexSrc = join(gitDir, "index");
+    if (await lstat(indexSrc).then(() => true, () => false)) {
+      await symlink(indexSrc, join(scratch, "index"));
+    }
+    const gitDirEntries = await readdir(gitDir).catch(() => [] as string[]);
+    for (const entry of gitDirEntries) {
+      if (entry.startsWith("sharedindex.")) {
+        await symlink(join(gitDir, entry), join(scratch, entry));
+      }
+    }
+
+    await mkdir(join(scratch, "info"));
+    const excludeSrc = join(commonDir, "info", "exclude");
+    if (await lstat(excludeSrc).then(() => true, () => false)) {
+      await symlink(excludeSrc, join(scratch, "info", "exclude"));
+    }
+    const sparseSrc = join(gitDir, "info", "sparse-checkout");
+    if (await lstat(sparseSrc).then(() => true, () => false)) {
+      await symlink(sparseSrc, join(scratch, "info", "sparse-checkout"));
+    }
+
+    return await runProcess(
+      "git",
+      [
+        ...SAFE_GIT_FLAGS,
+        "--git-dir",
+        scratch,
+        "--work-tree",
+        repoRoot,
+        "status",
+        "--porcelain=v2",
+        "-z",
+        "--untracked-files=all",
+        "--no-renames",
+        "--ignore-submodules=all",
+      ],
+      {
+        cwd: repoRoot,
+        env: {
+          ...envs.childEnv,
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          GIT_CONFIG_SYSTEM: "/dev/null",
+          GIT_ATTR_NOSYSTEM: "1",
+        },
+        timeoutMs: GIT_TIMEOUT_MS,
+      },
+    );
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Stream `ls-files --stage -z` or `ls-tree -r -z` retaining ONLY `160000` gitlink records,
+ * dropping normal blobs/trees at buffer scan time so large clean repos stay within tight memory limits.
+ */
+async function streamGitlinkRecords(
+  cwd: string,
+  args: readonly ["ls-files" | "ls-tree", ...string[]],
+  envs: EffectiveGitEnvs,
+): Promise<string[]> {
+  const verErr = await assertSupportedGitVersion(cwd, envs);
+  if (verErr) {
+    throw new Error(verErr.stderr || "Unsupported git version");
+  }
+
+  return new Promise<string[]>((resolvePromise, rejectPromise) => {
+    const child = spawn("git", [...SAFE_GIT_FLAGS, ...args], {
+      cwd,
+      env: envs.childEnv,
+      detached: process.platform !== "win32",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    const records: string[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stderrBytes = 0;
+    let remainder: Buffer = Buffer.alloc(0);
+    let settled = false;
+
+    const killTree = (): void => {
+      if (child.pid === undefined) return;
+      try {
+        if (process.platform !== "win32") process.kill(-child.pid, "SIGKILL");
+        else child.kill("SIGKILL");
+      } catch {
+        // Ignore already exited process.
+      }
+    };
+
+    const fail = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      killTree();
+      rejectPromise(err);
+    };
+
+    const timer = setTimeout(() => {
+      fail(new Error(`git ${args[0]} timed out after ${GIT_TIMEOUT_MS}ms`));
+    }, GIT_TIMEOUT_MS);
+
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (stderrBytes >= 8192) return;
+      const slice = chunk.subarray(0, 8192 - stderrBytes);
+      stderrChunks.push(slice);
+      stderrBytes += slice.length;
+    });
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      const buf = remainder.length > 0 ? Buffer.concat([remainder, chunk]) : chunk;
+      let start = 0;
+      for (;;) {
+        const nul = buf.indexOf(0, start);
+        if (nul === -1) break;
+        const recLen = nul - start;
+        if (recLen > MAX_GITLINK_RECORD_BYTES) {
+          fail(new Error(`git ${args[0]} record exceeded byte limit`));
+          return;
+        }
+        if (recLen >= 7 && buf.subarray(start, start + 7).equals(GITLINK_PREFIX)) {
+          if (records.length >= MAX_GITLINK_RECORDS) {
+            fail(new Error(`git ${args[0]} gitlink count exceeded limit`));
+            return;
+          }
+          records.push(buf.subarray(start, nul).toString("utf8"));
+        }
+        start = nul + 1;
+      }
+      const remLen = buf.length - start;
+      if (remLen > MAX_GITLINK_RECORD_BYTES) {
+        fail(new Error(`git ${args[0]} record exceeded byte limit`));
+        return;
+      }
+      remainder = remLen > 0 ? Buffer.from(buf.subarray(start)) : Buffer.alloc(0);
+    });
+
+    child.on("error", (err) => {
+      fail(err);
+    });
+
+    child.on("close", (code, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (remainder.length >= 7 && remainder.subarray(0, 7).equals(GITLINK_PREFIX)) {
+        records.push(remainder.toString("utf8"));
+      }
+      if (code !== 0) {
+        const errText = Buffer.concat(stderrChunks).toString("utf8").trim();
+        rejectPromise(new Error(`git ${args[0]} failed (${signal ?? `exit ${code}`}): ${errText}`));
+        return;
+      }
+      resolvePromise(records);
+    });
+  });
+}
+
+function sanitizeRemoteAddress(addr: string): string | null {
+  if (!addr) return null;
+  if (addr.includes("://")) {
+    try {
+      const parsed = new URL(addr);
+      if (!ALLOWED_URL_PROTOCOLS.has(parsed.protocol)) return null;
+      if (parsed.protocol !== "file:" && parsed.hostname === "") return null;
       if (parsed.protocol === "ssh:" || parsed.protocol === "git+ssh:") {
         parsed.password = "";
+        if (parsed.username !== "" && !/^[a-zA-Z0-9._-]+$/u.test(parsed.username)) {
+          parsed.username = "";
+        }
       } else {
         parsed.username = "";
         parsed.password = "";
       }
+      parsed.search = "";
+      parsed.hash = "";
       return parsed.toString();
+    } catch {
+      return null;
     }
-    return rawUrl;
-  } catch {
-    const protoMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/@\s]+)@(.+)$/u.exec(rawUrl);
-    if (protoMatch) {
-      const scheme = protoMatch[1]!;
-      const userInfo = protoMatch[2]!;
-      const rest = protoMatch[3]!;
-      if (/^(?:git\+)?ssh:\/\/$/iu.test(scheme)) {
-        const colon = userInfo.indexOf(":");
-        const safeUser = colon === -1 ? userInfo : userInfo.slice(0, colon);
-        return safeUser ? `${scheme}${safeUser}@${rest}` : `${scheme}${rest}`;
-      }
-      return `${scheme}${rest}`;
-    }
-    const scpMatch = /^([^/:@\s]+):([^/@\s]+)@([^/\s]+:.+)$/u.exec(rawUrl);
-    if (scpMatch) {
-      return `${scpMatch[1]}@${scpMatch[3]}`;
-    }
-    return rawUrl;
   }
+  const scpPlain = /^([a-zA-Z0-9._-]+)@([a-zA-Z0-9.-]+):([^\s@]+)$/u.exec(addr);
+  if (scpPlain) {
+    return addr;
+  }
+  const scpWithPass = /^([a-zA-Z0-9._-]+):([^/@\s]+)@([a-zA-Z0-9.-]+):([^\s@]+)$/u.exec(addr);
+  if (scpWithPass) {
+    return `${scpWithPass[1]}@${scpWithPass[3]}:${scpWithPass[4]}`;
+  }
+  if ((addr.startsWith("/") || addr.startsWith("./") || addr.startsWith("../")) && !addr.includes("::")) {
+    return addr;
+  }
+  return null;
 }
 
-function parsePorcelainV2Z(stdout: string): {
-  changedFiles: string[];
-  submodules: string[];
-  branchHead: string | null;
-} {
+function sanitizeRemoteUrl(rawUrl: string): string | null {
+  const helperMatch = /^([a-zA-Z0-9][a-zA-Z0-9+._-]*)::(.*)$/su.exec(rawUrl);
+  if (helperMatch) {
+    const helper = helperMatch[1]!;
+    const addr = helperMatch[2]!;
+    if (!SUPPORTED_REMOTE_HELPERS.has(helper.toLowerCase()) || addr.includes("::")) {
+      return null;
+    }
+    const cleanAddr = sanitizeRemoteAddress(addr);
+    return cleanAddr === null ? null : `${helper}::${cleanAddr}`;
+  }
+  return sanitizeRemoteAddress(rawUrl);
+}
+
+function parsePorcelainV2Z(stdout: string): { changedFiles: string[]; submodules: string[] } {
   const tokens = stdout.split("\0");
   const changed = new Set<string>();
   const submodules = new Set<string>();
-  let branchHead: string | null = null;
 
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i]!;
-    if (!tok) continue;
-    if (tok.startsWith("# ")) {
-      if (tok.startsWith("# branch.head ")) {
-        branchHead = tok.slice("# branch.head ".length);
-      }
-      continue;
-    }
+    if (!tok || tok.startsWith("# ")) continue;
     if (tok.startsWith("? ")) {
       const p = tok.slice(2);
       if (p) {
@@ -227,31 +448,29 @@ function parsePorcelainV2Z(stdout: string): {
     }
   }
 
-  return { changedFiles: [...changed], submodules: [...submodules], branchHead };
+  return { changedFiles: [...changed], submodules: [...submodules] };
 }
 
-function parseLsFilesStageZ(stdout: string): Map<string, { sha: string; unmerged: boolean }> {
+function parseLsFilesStageRecords(records: readonly string[]): Map<string, { sha: string; unmerged: boolean }> {
   const out = new Map<string, { sha: string; unmerged: boolean }>();
-  for (const tok of stdout.split("\0")) {
-    if (!tok) continue;
-    const match = /^(160000) ([0-9a-f]{40}) (\d)\t(.+)$/su.exec(tok);
+  for (const tok of records) {
+    const match = /^160000 ([0-9a-f]{40}|[0-9a-f]{64}) (\d)\t(.+)$/su.exec(tok);
     if (!match) continue;
-    const path = match[4]!;
-    const stage = match[3]!;
+    const path = match[3]!;
+    const stage = match[2]!;
     const existing = out.get(path);
     out.set(path, {
-      sha: match[2]!,
+      sha: match[1]!,
       unmerged: stage !== "0" || (existing?.unmerged ?? false),
     });
   }
   return out;
 }
 
-function parseLsTreeGitlinksZ(stdout: string): Map<string, string> {
+function parseLsTreeGitlinkRecords(records: readonly string[]): Map<string, string> {
   const out = new Map<string, string>();
-  for (const tok of stdout.split("\0")) {
-    if (!tok) continue;
-    const match = /^160000 commit ([0-9a-f]{40})\t(.+)$/su.exec(tok);
+  for (const tok of records) {
+    const match = /^160000 commit ([0-9a-f]{40}|[0-9a-f]{64})\t(.+)$/su.exec(tok);
     if (match) {
       out.set(match[2]!, match[1]!);
     }
@@ -262,10 +481,12 @@ function parseLsTreeGitlinksZ(stdout: string): Map<string, string> {
 function parseRemotes(stdout: string): CheckoutInspection["remotes"] {
   const out: CheckoutInspection["remotes"] = [];
   for (const rawLine of stdout.split("\n")) {
-    const line = rawLine.replace(/\r$/u, "");
+    const line = process.platform === "win32" ? rawLine.replace(/\r$/u, "") : rawLine;
     const m = /^(\S+)\t(.+) \((fetch|push)\)(?: \[[^\]]*\])?$/u.exec(line);
-    if (m) {
-      out.push({ name: m[1]!, url: sanitizeRemoteUrl(m[2]!), kind: m[3]! as "fetch" | "push" });
+    if (!m) continue;
+    const url = sanitizeRemoteUrl(m[2]!);
+    if (url !== null) {
+      out.push({ name: m[1]!, url, kind: m[3]! as "fetch" | "push" });
     }
   }
   return out;
@@ -291,14 +512,64 @@ async function detectInProgressOp(gitDir: string): Promise<string | null> {
   return null;
 }
 
+async function validatePlainDirTarget(
+  baseDir: string,
+  target: string,
+): Promise<{ ok: true; dir: string } | { ok: false; issue: string }> {
+  let cur: string;
+  try {
+    cur = isAbsolute(target) ? "/" : await realpath(baseDir);
+  } catch {
+    return { ok: false, issue: baseDir };
+  }
+  const segs = target.split("/").filter((s) => s !== "" && s !== ".");
+  for (const seg of segs) {
+    if (seg === "..") {
+      cur = dirname(cur);
+      continue;
+    }
+    const next = cur === "/" ? `/${seg}` : `${cur}/${seg}`;
+    const lst = await lstat(next).catch(() => null);
+    if (!lst || lst.isSymbolicLink()) {
+      return { ok: false, issue: next };
+    }
+    cur = next;
+  }
+  const finalStat = await lstat(cur).catch(() => null);
+  if (!finalStat || finalStat.isSymbolicLink() || !finalStat.isDirectory()) {
+    return { ok: false, issue: cur };
+  }
+  return { ok: true, dir: cur };
+}
+
 async function checkWorktreeDotGit(worktreeRoot: string): Promise<string | null> {
   const dotGitPath = join(worktreeRoot, ".git");
   try {
     const st = await lstat(dotGitPath);
-    if (!st.isSymbolicLink() && (st.isDirectory() || st.isFile())) {
-      return null;
+    if (st.isSymbolicLink()) return dotGitPath;
+    if (st.isDirectory()) return null;
+    if (!st.isFile() || st.size > MAX_GITFILE_BYTES) return dotGitPath;
+    const raw = stripGitOutputLineDelimiter(await readFile(dotGitPath, "utf8"));
+    const match = /^gitdir:[ \t]+(.+)$/su.exec(raw);
+    if (!match || !match[1]) return dotGitPath;
+    const targetRes = await validatePlainDirTarget(worktreeRoot, match[1]);
+    if (!targetRes.ok) return targetRes.issue;
+
+    const commonDirFile = join(targetRes.dir, "commondir");
+    let commonStat: Awaited<ReturnType<typeof lstat>> | null = null;
+    try {
+      commonStat = await lstat(commonDirFile);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+      return commonDirFile;
     }
-    return dotGitPath;
+    if (commonStat.isSymbolicLink() || !commonStat.isFile() || commonStat.size > MAX_GITFILE_BYTES) {
+      return commonDirFile;
+    }
+    const commonRaw = stripGitOutputLineDelimiter(await readFile(commonDirFile, "utf8"));
+    if (!commonRaw) return commonDirFile;
+    const commonRes = await validatePlainDirTarget(targetRes.dir, commonRaw);
+    return commonRes.ok ? null : commonRes.issue;
   } catch {
     return dotGitPath;
   }
@@ -311,7 +582,7 @@ export async function resolveWorktreeRoot(root: string, env?: NodeJS.ProcessEnv)
   }
   const envs = buildEffectiveGitEnvs(env);
   const topRes = await defaultGitExec(root, ["rev-parse", "--show-toplevel"], { env: envs.execGitEnv });
-  const topRoot = stripTrailingNewline(topRes.stdout);
+  const topRoot = stripGitOutputLineDelimiter(topRes.stdout);
   if (topRes.errorCode !== undefined || topRes.code !== 0 || topRoot === "") {
     throw new Error(`Not a git repository: ${topRes.stderr.trim() || root}`);
   }
@@ -333,21 +604,23 @@ async function inspectSubmoduleDirty(
   }
 
   const subDotGitPath = join(subAbs, ".git");
-  let dotGitStat: Awaited<ReturnType<typeof lstat>> | null = null;
-  try {
-    dotGitStat = await lstat(subDotGitPath);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-      const entries = await readdir(subAbs).catch(() => null);
-      if (entries !== null && entries.length === 0) {
-        return { dirty: false, gitDirLinkIssue: null };
-      }
-      return { dirty: true, gitDirLinkIssue: null };
+  const hasDotGit = await lstat(subDotGitPath).then(
+    () => true,
+    (err) => {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+      return true;
+    },
+  );
+  if (!hasDotGit) {
+    const entries = await readdir(subAbs).catch(() => null);
+    if (entries !== null && entries.length === 0) {
+      return { dirty: false, gitDirLinkIssue: null };
     }
-    return { dirty: true, gitDirLinkIssue: subDotGitPath };
+    return { dirty: true, gitDirLinkIssue: null };
   }
-  if (dotGitStat.isSymbolicLink() || (!dotGitStat.isDirectory() && !dotGitStat.isFile())) {
-    return { dirty: true, gitDirLinkIssue: subDotGitPath };
+  const subDotGitIssue = await checkWorktreeDotGit(subAbs);
+  if (subDotGitIssue !== null) {
+    return { dirty: true, gitDirLinkIssue: subDotGitIssue };
   }
 
   const gitOpts = { env: envs.execGitEnv };
@@ -356,8 +629,8 @@ async function inspectSubmoduleDirty(
     defaultGitExec(subAbs, ["rev-parse", "--path-format=absolute", "--git-common-dir"], gitOpts),
     defaultGitExec(subAbs, ["rev-parse", "--verify", "--quiet", "--end-of-options", "HEAD^{commit}"], gitOpts),
   ]);
-  const subGitDir = stripTrailingNewline(gitDirRes.stdout);
-  const subCommonDir = stripTrailingNewline(commonDirRes.stdout);
+  const subGitDir = stripGitOutputLineDelimiter(gitDirRes.stdout);
+  const subCommonDir = stripGitOutputLineDelimiter(commonDirRes.stdout);
   if (
     gitDirRes.errorCode !== undefined ||
     commonDirRes.errorCode !== undefined ||
@@ -375,30 +648,17 @@ async function inspectSubmoduleDirty(
     return { dirty: true, gitDirLinkIssue: subLinkIssue };
   }
 
-  const rawHeadSha = stripTrailingNewline(headRes.stdout);
-  const subHeadSha = headRes.code === 0 && SHA_RE.test(rawHeadSha) ? rawHeadSha : null;
-  const filterEnv = await buildNeutralizedFilterEnv(subAbs, envs.execGitEnv);
-  const [statusRes, lsFilesRes, lsTreeRes] = await Promise.all([
-    runSafeReadOnlyGit(
-      subAbs,
-      ["status", "--porcelain=v2", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=all"],
-      envs,
-      filterEnv,
-    ),
-    runSafeReadOnlyGit(subAbs, ["ls-files", "--stage", "-z"], envs),
+  const rawHeadSha = stripGitOutputLineDelimiter(headRes.stdout);
+  const subHeadSha = headRes.code === 0 && OID_RE.test(rawHeadSha) ? rawHeadSha : null;
+  const [statusRes, lsFilesRecords, lsTreeRecords] = await Promise.all([
+    runStatusInScratchGitDir(subAbs, subGitDir, subCommonDir, subHeadSha, envs),
+    streamGitlinkRecords(subAbs, ["ls-files", "--stage", "-z"], envs),
     subHeadSha !== null
-      ? defaultGitExec(subAbs, ["ls-tree", "-r", "-z", "--end-of-options", subHeadSha], gitOpts)
-      : Promise.resolve<ExecResult>({ code: 0, stdout: "", stderr: "" }),
+      ? streamGitlinkRecords(subAbs, ["ls-tree", "-r", "-z", "--end-of-options", subHeadSha], envs)
+      : Promise.resolve([]),
   ]);
 
-  if (
-    statusRes.errorCode !== undefined ||
-    lsFilesRes.errorCode !== undefined ||
-    lsTreeRes.errorCode !== undefined ||
-    statusRes.code !== 0 ||
-    lsFilesRes.code !== 0 ||
-    lsTreeRes.code !== 0
-  ) {
+  if (statusRes.errorCode !== undefined || statusRes.code !== 0) {
     throw new Error(`git status inspection failed inside submodule: ${subAbs}`);
   }
 
@@ -406,8 +666,8 @@ async function inspectSubmoduleDirty(
   let dirty = subHeadSha !== expectedSha || parsed.changedFiles.length > 0;
   let gitDirLinkIssue: string | null = null;
 
-  const headGitlinks = parseLsTreeGitlinksZ(lsTreeRes.stdout);
-  const indexGitlinks = parseLsFilesStageZ(lsFilesRes.stdout);
+  const headGitlinks = parseLsTreeGitlinkRecords(lsTreeRecords);
+  const indexGitlinks = parseLsFilesStageRecords(lsFilesRecords);
   for (const subRel of new Set([...headGitlinks.keys(), ...indexGitlinks.keys()])) {
     const headChildSha = headGitlinks.get(subRel);
     const idxEntry = indexGitlinks.get(subRel);
@@ -431,17 +691,35 @@ export async function inspectCheckoutAt(root: string, env?: NodeJS.ProcessEnv): 
   const topRoot = await resolveWorktreeRoot(root, env);
   const worktreeDotGitIssue = await checkWorktreeDotGit(topRoot);
 
+  if (worktreeDotGitIssue !== null) {
+    return {
+      root: topRoot,
+      gitDir: join(topRoot, ".git"),
+      commonDir: join(topRoot, ".git"),
+      headSha: null,
+      branch: null,
+      isDetached: true,
+      isClean: false,
+      inProgressOp: null,
+      remotes: [],
+      changedFiles: [],
+      hardLinks: [],
+      submodules: [],
+      gitDirLinkIssue: worktreeDotGitIssue,
+    };
+  }
+
   const gitOpts = { env: envs.execGitEnv };
   const [gitDirRes, commonDirRes, headRes, symRefRes, remoteRes] = await Promise.all([
     defaultGitExec(topRoot, ["rev-parse", "--path-format=absolute", "--git-dir"], gitOpts),
     defaultGitExec(topRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"], gitOpts),
     defaultGitExec(topRoot, ["rev-parse", "--verify", "--quiet", "--end-of-options", "HEAD^{commit}"], gitOpts),
-    defaultGitExec(topRoot, ["rev-parse", "--symbolic-full-name", "--end-of-options", "HEAD"], gitOpts),
+    runSafeReadOnlyGit(topRoot, ["symbolic-ref", "--quiet", "HEAD"], envs),
     runSafeReadOnlyGit(topRoot, ["remote", "-v"], envs),
   ]);
 
-  const gitDir = stripTrailingNewline(gitDirRes.stdout);
-  const commonDir = stripTrailingNewline(commonDirRes.stdout);
+  const gitDir = stripGitOutputLineDelimiter(gitDirRes.stdout);
+  const commonDir = stripGitOutputLineDelimiter(commonDirRes.stdout);
   if (
     gitDirRes.errorCode !== undefined ||
     commonDirRes.errorCode !== undefined ||
@@ -450,6 +728,7 @@ export async function inspectCheckoutAt(root: string, env?: NodeJS.ProcessEnv): 
     remoteRes.errorCode !== undefined ||
     gitDirRes.code !== 0 ||
     commonDirRes.code !== 0 ||
+    (symRefRes.code !== 0 && symRefRes.code !== 1) ||
     remoteRes.code !== 0 ||
     gitDir === "" ||
     commonDir === ""
@@ -457,13 +736,14 @@ export async function inspectCheckoutAt(root: string, env?: NodeJS.ProcessEnv): 
     throw new Error("git inspection failed inside checkout");
   }
 
-  const rawHead = stripTrailingNewline(headRes.stdout);
-  const headSha = headRes.code === 0 && SHA_RE.test(rawHead) ? rawHead : null;
-  const rawSym = symRefRes.code === 0 ? stripTrailingNewline(symRefRes.stdout) : "";
-  const fallbackBranch = rawSym.startsWith("refs/heads/") ? rawSym.slice("refs/heads/".length) : null;
+  const rawHead = stripGitOutputLineDelimiter(headRes.stdout);
+  const headSha = headRes.code === 0 && OID_RE.test(rawHead) ? rawHead : null;
+  const rawSym = symRefRes.code === 0 ? stripGitOutputLineDelimiter(symRefRes.stdout) : "";
+  const branch = rawSym.startsWith("refs/heads/") ? rawSym.slice("refs/heads/".length) : null;
+  const isDetached = symRefRes.code === 1 || branch === null;
   const remotes = parseRemotes(remoteRes.stdout);
 
-  let gitDirLinkIssue = worktreeDotGitIssue ?? (await checkGitDirPlain(gitDir, commonDir));
+  let gitDirLinkIssue = await checkGitDirPlain(gitDir, commonDir);
   const inProgressOp = await detectInProgressOp(gitDir);
 
   if (gitDirLinkIssue !== null) {
@@ -472,8 +752,8 @@ export async function inspectCheckoutAt(root: string, env?: NodeJS.ProcessEnv): 
       gitDir,
       commonDir,
       headSha,
-      branch: fallbackBranch,
-      isDetached: fallbackBranch === null,
+      branch,
+      isDetached,
       isClean: false,
       inProgressOp,
       remotes,
@@ -484,39 +764,22 @@ export async function inspectCheckoutAt(root: string, env?: NodeJS.ProcessEnv): 
     };
   }
 
-  const filterEnv = await buildNeutralizedFilterEnv(topRoot, envs.execGitEnv);
-  const [statusRes, lsFilesRes, lsTreeRes] = await Promise.all([
-    runSafeReadOnlyGit(
-      topRoot,
-      ["status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all", "--no-renames", "--ignore-submodules=all"],
-      envs,
-      filterEnv,
-    ),
-    runSafeReadOnlyGit(topRoot, ["ls-files", "--stage", "-z"], envs),
-    headSha !== null
-      ? defaultGitExec(topRoot, ["ls-tree", "-r", "-z", "--end-of-options", headSha], gitOpts)
-      : Promise.resolve<ExecResult>({ code: 0, stdout: "", stderr: "" }),
+  const [statusRes, lsFilesRecords, lsTreeRecords] = await Promise.all([
+    runStatusInScratchGitDir(topRoot, gitDir, commonDir, headSha, envs),
+    streamGitlinkRecords(topRoot, ["ls-files", "--stage", "-z"], envs),
+    headSha !== null ? streamGitlinkRecords(topRoot, ["ls-tree", "-r", "-z", "--end-of-options", headSha], envs) : Promise.resolve([]),
   ]);
 
-  if (
-    statusRes.errorCode !== undefined ||
-    lsFilesRes.errorCode !== undefined ||
-    lsTreeRes.errorCode !== undefined ||
-    statusRes.code !== 0 ||
-    lsFilesRes.code !== 0 ||
-    lsTreeRes.code !== 0
-  ) {
+  if (statusRes.errorCode !== undefined || statusRes.code !== 0) {
     throw new Error("git inspection failed inside checkout");
   }
 
   const parsed = parsePorcelainV2Z(statusRes.stdout);
-  const branch =
-    parsed.branchHead !== null ? (parsed.branchHead === "(detached)" ? null : parsed.branchHead) : fallbackBranch;
   const changedSet = new Set<string>(parsed.changedFiles);
   const submoduleSet = new Set<string>(parsed.submodules);
 
-  const headGitlinks = parseLsTreeGitlinksZ(lsTreeRes.stdout);
-  const indexGitlinks = parseLsFilesStageZ(lsFilesRes.stdout);
+  const headGitlinks = parseLsTreeGitlinkRecords(lsTreeRecords);
+  const indexGitlinks = parseLsFilesStageRecords(lsFilesRecords);
   for (const subRel of new Set([...headGitlinks.keys(), ...indexGitlinks.keys()])) {
     const headSubSha = headGitlinks.get(subRel);
     const idxEntry = indexGitlinks.get(subRel);
@@ -553,7 +816,7 @@ export async function inspectCheckoutAt(root: string, env?: NodeJS.ProcessEnv): 
     commonDir,
     headSha,
     branch,
-    isDetached: branch === null,
+    isDetached,
     isClean: changedFiles.length === 0 && gitDirLinkIssue === null,
     inProgressOp,
     remotes,

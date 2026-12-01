@@ -306,4 +306,121 @@ describe("ship server plugin", () => {
 
     rawDb.exec("DROP TRIGGER fail_audit;");
   });
+
+  it("preserves feature-worktree cwd when tied to a host and rejects ambiguous multi-host cwd (S12)", async () => {
+    const baseTmp = await mkdtemp(join(tmpdir(), "ship-s12-"));
+    tempDirs.push(baseTmp);
+    const repoA = join(baseTmp, "main-a");
+    const wtA = join(baseTmp, "feat-wt-a");
+    const repoB = join(baseTmp, "main-b");
+    await mkdir(repoA, { recursive: true });
+    await mkdir(repoB, { recursive: true });
+
+    const env = isolatedGitEnv(baseTmp);
+    await git(repoA, env, "init", "-b", "main");
+    await git(repoA, env, "config", "user.name", "T");
+    await git(repoA, env, "config", "user.email", "t@t");
+    await writeFile(join(repoA, "a.ts"), "export const a = 1;\n", "utf8");
+    await git(repoA, env, "add", "a.ts");
+    await git(repoA, env, "commit", "-m", "init a");
+    await git(repoA, env, "worktree", "add", "-q", "-b", "feat/wt", wtA);
+
+    await git(repoB, env, "init", "-b", "main");
+    await git(repoB, env, "config", "user.name", "T");
+    await git(repoB, env, "config", "user.email", "t@t");
+    await writeFile(join(repoB, "b.ts"), "export const b = 1;\n", "utf8");
+    await git(repoB, env, "add", "b.ts");
+    await git(repoB, env, "commit", "-m", "init b");
+
+    const hostWorker = experimental_createHostEntryHarness(hostEntry);
+    hostHarnesses.push(hostWorker);
+
+    // 1. Single host: cwd feature worktree takes precedence over proj_a default source
+    {
+      const host = createFakePluginHost({
+        pluginId: "ship",
+        sdk: {
+          hosts: { list: async () => [{ id: "host_a", name: "alpha" }] as never },
+          projects: {
+            get: async () =>
+              ({
+                id: "proj_a",
+                name: "a",
+                kind: "standard",
+                sources: [{ id: "src_a", projectId: "proj_a", hostId: "host_a", path: repoA, isDefault: true }],
+              }) as never,
+          },
+        },
+        experimental_callHostRpc: ({ method, input, signal }) =>
+          hostWorker.experimental_call(method as never, input as never, { signal }),
+      });
+      fakeHosts.push(host);
+      await shipPlugin(host.bb);
+
+      const res = await host.harness.runCli(["safety-check", "--json"], { projectId: "proj_a", cwd: wtA });
+      expect(res.exitCode).toBe(0);
+      const parsed = JSON.parse(res.stdout);
+      expect(parsed.hostId).toBe("host_a");
+      expect(parsed.inspection.root).toBe(wtA);
+      expect(parsed.inspection.branch).toBe("feat/wt");
+    }
+
+    // 2. Multi-host: thread env ties cwd to host_a; without thread env, ambiguous cwd refuses instead of falling back to repoA
+    {
+      let rpcCalled = false;
+      const host = createFakePluginHost({
+        pluginId: "ship",
+        sdk: {
+          hosts: {
+            list: async () =>
+              [
+                { id: "host_a", name: "alpha" },
+                { id: "host_b", name: "beta" },
+              ] as never,
+          },
+          threads: {
+            get: async () =>
+              ({ id: "thr_1", projectId: "proj_both", environmentId: "env_a" }) as never,
+          },
+          environments: {
+            get: async () => ({ id: "env_a", hostId: "host_a", path: repoA }) as never,
+          },
+          projects: {
+            get: async () =>
+              ({
+                id: "proj_both",
+                name: "both",
+                kind: "standard",
+                sources: [
+                  { id: "src_a", projectId: "proj_both", hostId: "host_a", path: repoA, isDefault: true },
+                  { id: "src_b", projectId: "proj_both", hostId: "host_b", path: repoB, isDefault: false },
+                ],
+              }) as never,
+          },
+        },
+        experimental_callHostRpc: ({ method, input, signal }) => {
+          rpcCalled = true;
+          return hostWorker.experimental_call(method as never, input as never, { signal });
+        },
+      });
+      fakeHosts.push(host);
+      await shipPlugin(host.bb);
+
+      const tiedRes = await host.harness.runCli(["safety-check", "--json"], {
+        projectId: "proj_both",
+        threadId: "thr_1",
+        cwd: wtA,
+      });
+      expect(tiedRes.exitCode).toBe(0);
+      expect(JSON.parse(tiedRes.stdout).inspection.root).toBe(wtA);
+
+      rpcCalled = false;
+      const ambigRes = await host.harness.runCli(["safety-check", "--json"], {
+        projectId: "proj_both",
+        cwd: wtA,
+      });
+      expect(ambigRes.exitCode).not.toBe(0);
+      expect(rpcCalled).toBe(false);
+    }
+  });
 });
