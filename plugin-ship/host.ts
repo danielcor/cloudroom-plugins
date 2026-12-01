@@ -149,19 +149,6 @@ async function runSafeReadOnlyGit(
   });
 }
 
-function escapeGitConfigValue(value: string): string {
-  if (value.includes("\0")) {
-    throw new Error("git config value contains NUL byte");
-  }
-  const escaped = value
-    .replace(/\\/gu, "\\\\")
-    .replace(/"/gu, '\\"')
-    .replace(/\n/gu, "\\n")
-    .replace(/\t/gu, "\\t")
-    .replace(/\r/gu, "\\r");
-  return `"${escaped}"`;
-}
-
 /**
  * Execute `git status` against a freshly created scratch `GIT_DIR` whose immutable `config`
  * contains only allowlisted format keys (zero filters, diff drivers, includes, or fsmonitor),
@@ -178,27 +165,49 @@ async function runStatusInScratchGitDir(
   if (cfgRes.errorCode !== undefined || cfgRes.code !== 0) {
     throw new Error("git config audit failed inside checkout");
   }
-  const safeCfg = new Map<string, string>();
+  const safeCfg = new Map<string, string | null>();
   for (const tok of cfgRes.stdout.split("\0")) {
     if (!tok) continue;
     const nl = tok.indexOf("\n");
     const key = (nl === -1 ? tok : tok.slice(0, nl)).toLowerCase();
     if (!SAFE_STATUS_CONFIG_KEYS.has(key)) continue;
-    safeCfg.set(key, nl === -1 ? "" : tok.slice(nl + 1));
+    safeCfg.set(key, nl === -1 ? null : tok.slice(nl + 1));
   }
 
   const isSha256 = safeCfg.get("extensions.objectformat")?.toLowerCase() === "sha256" || headSha?.length === 64;
   const scratch = await mkdtemp(join(tmpdir(), "ship-host-status-"));
+  const scratchEnv: NodeJS.ProcessEnv = {
+    ...envs.childEnv,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_SYSTEM: "/dev/null",
+  };
   try {
     const coreLines = [`[core]`, `\trepositoryformatversion = ${isSha256 ? "1" : "0"}`];
+    const valueEntries: Array<[string, string]> = [];
     for (const [key, val] of safeCfg) {
-      if (!key.startsWith("core.") || val.includes("\0")) continue;
-      coreLines.push(`\t${key.slice(5)} = ${escapeGitConfigValue(val)}`);
+      if (!key.startsWith("core.")) continue;
+      if (val === null) {
+        coreLines.push(`\t${key.slice(5)}`);
+      } else if (!val.includes("\0")) {
+        valueEntries.push([key, val]);
+      }
     }
     if (isSha256) {
       coreLines.push(`[extensions]`, `\tobjectformat = sha256`);
     }
-    await writeFile(join(scratch, "config"), `${coreLines.join("\n")}\n`, "utf8");
+    const scratchConfig = join(scratch, "config");
+    await writeFile(scratchConfig, `${coreLines.join("\n")}\n`, "utf8");
+    for (const [key, val] of valueEntries) {
+      const setRes = await runProcess(
+        "git",
+        ["config", "--file", scratchConfig, "--replace-all", "--", key, val],
+        { cwd: scratch, env: scratchEnv, timeoutMs: GIT_TIMEOUT_MS },
+      );
+      if (setRes.errorCode !== undefined || setRes.code !== 0) {
+        throw new Error(`git config scratch write failed for ${key}`);
+      }
+    }
     await writeFile(
       join(scratch, "HEAD"),
       headSha !== null ? `${headSha}\n` : "ref: refs/heads/__ship_unborn__\n",
@@ -249,12 +258,7 @@ async function runStatusInScratchGitDir(
       ],
       {
         cwd: repoRoot,
-        env: {
-          ...envs.childEnv,
-          GIT_CONFIG_NOSYSTEM: "1",
-          GIT_CONFIG_GLOBAL: "/dev/null",
-          GIT_CONFIG_SYSTEM: "/dev/null",
-        },
+        env: scratchEnv,
         timeoutMs: GIT_TIMEOUT_MS,
       },
     );
@@ -391,6 +395,14 @@ function isProtocolCompatibleWithHelper(protocol: string, allowedHelper: string)
 
 function sanitizeRemoteAddress(addr: string, allowedHelper?: string): string | null {
   if (!addr) return null;
+  if (
+    (allowedHelper === undefined || allowedHelper === "file") &&
+    (addr.startsWith("/") || addr.startsWith("./") || addr.startsWith("../")) &&
+    !addr.includes("\0") &&
+    !addr.includes("::")
+  ) {
+    return addr;
+  }
   if (addr.includes("://")) {
     try {
       const parsed = new URL(addr);
@@ -590,9 +602,10 @@ async function checkWorktreeDotGit(worktreeRoot: string): Promise<string | null>
     } else {
       if (!st.isFile() || st.size > MAX_GITFILE_BYTES) return dotGitPath;
       const raw = stripGitfileLineEndings(await readFile(dotGitPath, "utf8"));
-      const match = /^gitdir:[ \t]+(.+)$/su.exec(raw);
-      if (!match || !match[1]) return dotGitPath;
-      const targetRes = await validatePlainDirTarget(worktreeRoot, match[1]);
+      if (!raw.startsWith("gitdir: ")) return dotGitPath;
+      const rawTarget = raw.slice("gitdir: ".length);
+      if (!rawTarget) return dotGitPath;
+      const targetRes = await validatePlainDirTarget(worktreeRoot, rawTarget);
       if (!targetRes.ok) return targetRes.issue;
       gitDirPath = targetRes.dir;
     }

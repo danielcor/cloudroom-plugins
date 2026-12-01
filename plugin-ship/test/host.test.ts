@@ -1,6 +1,6 @@
 import { execFile, spawnSync } from "node:child_process";
 import { basename, dirname, join } from "node:path";
-import { access, link, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { access, chmod, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
@@ -563,5 +563,70 @@ describe("host entry RPC handlers", () => {
       expect(dirty256.changedFiles).toEqual(expect.arrayContaining(["main.txt", "submod"]));
       expect(dirty256.submodules).toContain("submod");
     }
+  });
+
+  it("preserves exact 'gitdir: ' prefix leading whitespace when validating gitfile targets (S6)", async () => {
+    const base = await mkdtemp(join(tmpdir(), "ship-gitdir-space-"));
+    dirs.push(base);
+    const env = isolatedGitEnv(base);
+    const seed = join(base, "seed");
+    await mkdir(seed, { recursive: true });
+    await git(seed, env, "init", "-b", "main");
+
+    const wt = join(base, "wt");
+    await mkdir(wt, { recursive: true });
+    await mkdir(join(wt, "metadata"), { recursive: true });
+    await symlink(join(seed, ".git"), join(wt, " metadata"));
+    await writeFile(join(wt, ".git"), "gitdir:  metadata\n", "utf8");
+
+    const info = await inspectCheckoutAt(wt, env);
+    expect(info.gitDirLinkIssue).toBe(join(wt, " metadata"));
+    expect(info.isClean).toBe(false);
+  });
+
+  it("preserves explicit local remote paths containing '@' while rejecting invalid helper combinations (S18)", async () => {
+    const { root, env } = await setupRepo();
+    await git(root, env, "remote", "add", "local-at", "./mirror@stable.git");
+    await git(root, env, "remote", "add", "file-helper-at", "file::./mirror@stable.git");
+    await git(root, env, "remote", "add", "bad-http-local", "http::/tmp/mirror@stable.git");
+
+    const info = await inspectCheckoutAt(root, env);
+    expect(info.remotes).toEqual(
+      expect.arrayContaining([
+        { name: "local-at", url: "./mirror@stable.git", kind: "fetch" },
+        { name: "local-at", url: "./mirror@stable.git", kind: "push" },
+        { name: "file-helper-at", url: "file::./mirror@stable.git", kind: "fetch" },
+        { name: "file-helper-at", url: "file::./mirror@stable.git", kind: "push" },
+      ]),
+    );
+    expect(info.remotes.some((r) => r.name === "bad-http-local")).toBe(false);
+  });
+
+  it("preserves valueless core.filemode booleans and literal CR characters in scratch git config (S20)", async () => {
+    if (process.platform === "win32") return;
+
+    const { root, env } = await setupRepo();
+    const attrParent = await mkdtemp(join(tmpdir(), "ship-s20-"));
+    dirs.push(attrParent);
+    const crAttrFile = join(attrParent, "attr-\r.txt");
+    await writeFile(crAttrFile, "*.txt text\n", "utf8");
+    await git(root, env, "config", "core.attributesFile", crAttrFile);
+
+    const cfgPath = join(root, ".git", "config");
+    const cfgRaw = await readFile(cfgPath, "utf8");
+    const stripped = cfgRaw
+      .split("\n")
+      .filter((line) => !/^\s*filemode\s*=/u.test(line))
+      .join("\n");
+    await writeFile(cfgPath, `${stripped.trimEnd()}\n[core]\n\tfilemode\n`, "utf8");
+
+    const cleanInfo = await inspectCheckoutAt(root, env);
+    expect(cleanInfo.isClean).toBe(true);
+    expect(cleanInfo.changedFiles).toEqual([]);
+
+    await chmod(join(root, "index.ts"), 0o755);
+    const dirtyInfo = await inspectCheckoutAt(root, env);
+    expect(dirtyInfo.isClean).toBe(false);
+    expect(dirtyInfo.changedFiles).toContain("index.ts");
   });
 });
