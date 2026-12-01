@@ -341,6 +341,12 @@ describe("config and HTTP key/value scanner", () => {
       '- "token": "\t$TOKEN"',
       '- "\ttoken": "$TOKEN"',
       '- - "token": "\t$TOKEN"',
+      "- #token: sample",
+      "- # token: sample",
+      "  - #token: sample",
+      "- - #token: sample",
+      "-\t#token: sample",
+      "- #token: sample  ",
     ];
     for (const s of safe) expect(findSecrets(s), s).toEqual([]);
   });
@@ -528,6 +534,16 @@ describe("config and HTTP key/value scanner", () => {
       "# token: sample\u000C",
       '- "token": "\u0000$TOKEN"',
       '- "token": "\t$TOKEN",',
+      '- "\\q-token": "$TOKEN"',
+      '- "\\u123g-token": "$TOKEN"',
+      '- "\u0000token": "$TOKEN"',
+      "- #token: sample\u200B",
+      "- #token: sample\u00a0",
+      "\u00a0- #token: sample",
+      "- \u00a0#token: sample",
+      "- # - token: sample\u200B",
+      "-#token: sample",
+      "- client#token: sample",
     ];
     for (const s of flagged) expect(findSecrets(s), s).toEqual([{ kind: LITERAL_KIND, line: 1 }]);
 

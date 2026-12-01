@@ -20,7 +20,7 @@ import { stripInvisible } from "./never-edit.js";
  * ASCII scalar keywords, empty `""`/`''`/`{ }`/`[ ]`, RFC-8259 JSON
  * double-quoted members (strict escape and U+0000..U+001F checks on
  * keys/values; single-pair YAML `- {...}`, optional `,` or `{...}`), and bare
- * `KEY=` at EOF; clean ASCII-framed `#` comments, clean comparison/arrow
+ * `KEY=` at EOF; clean ASCII-framed `#` comments (including after YAML `-` bullets), clean comparison/arrow
  * skips (` == ` / ` === ` / ` =~ ` / ` => `, `!=`/`!==`/`<=`/`>=`/`~=`,
  * unless preceded by `.env` `export`), and clean non-header `::` namespaces
  * (including spaces or Unicode identifiers) are skipped. Any stripped invisible
@@ -233,10 +233,10 @@ function advanceQuotedEnd(s: string, start: number): number {
   return -1;
 }
 
-function isValidJsonStringContent(s: string): boolean {
+function isValidJsonStringContent(s: string, allowTab = false): boolean {
   for (let i = 0; i < s.length; i++) {
     const c = s.charCodeAt(i);
-    if (c <= 0x1f) return false;
+    if (c <= 0x1f && !(allowTab && c === 0x09)) return false;
     if (c === 0x5c) {
       if (i + 1 >= s.length) return false;
       const n = s[i + 1]!;
@@ -285,17 +285,22 @@ function parseAnchoredKV(src: string, clean: boolean): AnchoredKV | null {
   let p = skipWs(src, 0);
   if (p >= src.length) return null;
   let hasOpenBrace = false, hadBullet = false, hadExport = false, asciiLead = a0 === p, asciiWs = a0 === p, jsonPrefix = a0 === p;
-  if (src[p] === "#") {
-    if (clean && a0 === p && hasAsciiTrail(src)) return null;
-    while (p < src.length && src[p] === "#") p += 1;
-    p = skipWs(src, p);
-    asciiLead = false; asciiWs = false; jsonPrefix = false;
-  }
-  while (p < src.length && src[p] === "-" && p + 1 < src.length && (src[p + 1] === " " || src[p + 1] === "\t")) {
-    hadBullet = true; asciiLead = false; jsonPrefix = false;
-    const a = skipHws(src, p + 1);
-    p = skipWs(src, p + 1);
-    asciiWs = asciiWs && a === p;
+  for (;;) {
+    if (p < src.length && src[p] === "#") {
+      if (clean && asciiWs && hasAsciiTrail(src)) return null;
+      while (p < src.length && src[p] === "#") p += 1;
+      p = skipWs(src, p);
+      asciiLead = false; asciiWs = false; jsonPrefix = false;
+      continue;
+    }
+    if (p < src.length && src[p] === "-" && p + 1 < src.length && (src[p + 1] === " " || src[p + 1] === "\t")) {
+      hadBullet = true; asciiLead = false; jsonPrefix = false;
+      const a = skipHws(src, p + 1);
+      p = skipWs(src, p + 1);
+      asciiWs = asciiWs && a === p;
+      continue;
+    }
+    break;
   }
   if (p < src.length && src[p] === "{") {
     hasOpenBrace = true; asciiLead = false;
@@ -409,11 +414,11 @@ function tryWholeLineExempt(orig: string, eofNext: boolean, kv: AnchoredKV, isAu
   }
   const isHttpHeader = kv.isColon && !kv.quoted && kv.asciiLead && AUTH_HEADER_RE.test(kv.name) && kv.kEnd === kv.sepPos;
   if (!hasColonWs) return isHttpHeader && isPureAuth(afterRaw, true);
-  if (kv.isColon && kv.isDbl && !kv.hadBullet) {
-    if (!isValidJsonStringContent(kv.name)) return false;
+  if (kv.isColon && kv.isDbl) {
+    if (!isValidJsonStringContent(kv.name, kv.hadBullet)) return false;
     if (afterRaw.startsWith('"')) {
       const inner = unwrapQuoted(afterRaw);
-      if (inner === null || !isValidJsonStringContent(inner)) return false;
+      if (inner === null || !isValidJsonStringContent(inner, kv.hadBullet)) return false;
     }
   }
   if (isAuth && isPureAuth(afterRaw, isHttpHeader)) return true;
