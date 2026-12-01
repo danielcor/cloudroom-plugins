@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -183,5 +183,127 @@ describe("ship server plugin", () => {
     });
     expect(unknownHostRes.exitCode).not.toBe(0);
     expect(`${unknownHostRes.stdout}\n${unknownHostRes.stderr}`).toContain("Unknown Cloudroom host");
+  });
+
+  it("enforces host/path pairing (S4), atomic repo/audit transactions (S7), case-insensitive repo slugs (S8), trailing spaces (S10), and stripped remote creds in CLI JSON (S2)", async () => {
+    const baseTmp = await mkdtemp(join(tmpdir(), "ship-srv-edge-"));
+    tempDirs.push(baseTmp);
+    const repoA = join(baseTmp, "repo-a");
+    const repoB = join(baseTmp, "repo-b space ");
+    await mkdir(repoA, { recursive: true });
+    await mkdir(repoB, { recursive: true });
+
+    const envA = isolatedGitEnv(repoA);
+    await git(repoA, envA, "init", "-b", "main");
+    await git(repoA, envA, "config", "user.name", "Test");
+    await git(repoA, envA, "config", "user.email", "t@example.com");
+    await git(repoA, envA, "remote", "add", "origin", "https://bot:tok_secret_xyz@github.com/danielcor/repo-a.git");
+    await writeFile(join(repoA, "a.ts"), "export const a = 1;\n", "utf8");
+    await git(repoA, envA, "add", "a.ts");
+    await git(repoA, envA, "commit", "-m", "init a");
+
+    const envB = isolatedGitEnv(repoB);
+    await git(repoB, envB, "init", "-b", "main");
+    await git(repoB, envB, "config", "user.name", "Test");
+    await git(repoB, envB, "config", "user.email", "t@example.com");
+    await writeFile(join(repoB, "b.ts"), "export const b = 1;\n", "utf8");
+    await git(repoB, envB, "add", "b.ts");
+    await git(repoB, envB, "commit", "-m", "init b");
+
+    const hostWorker = experimental_createHostEntryHarness(hostEntry);
+    hostHarnesses.push(hostWorker);
+    const calledOn: Array<{ hostId?: string; method: string; root: string }> = [];
+
+    const host = createFakePluginHost({
+      pluginId: "ship",
+      sdk: {
+        hosts: {
+          list: async () =>
+            [
+              { id: "host_a", name: "alpha" },
+              { id: "host_b", name: "beta" },
+            ] as never,
+        },
+        projects: {
+          get: async ({ projectId }: { projectId: string }) => {
+            if (projectId === "proj_only_a") {
+              return {
+                id: "proj_only_a",
+                name: "only-a",
+                kind: "standard",
+                sources: [{ id: "src_a", projectId, hostId: "host_a", path: repoA, isDefault: true }],
+              } as never;
+            }
+            return {
+              id: "proj_both",
+              name: "both",
+              kind: "standard",
+              sources: [
+                { id: "src_a", projectId, hostId: "host_a", path: repoA, isDefault: true },
+                { id: "src_b", projectId, hostId: "host_b", path: repoB, isDefault: false },
+              ],
+            } as never;
+          },
+        },
+      },
+      experimental_callHostRpc: ({ method, input, hostId, signal }) => {
+        const rootArg = (input as { root: string }).root;
+        calledOn.push({ hostId, method, root: rootArg });
+        return hostWorker.experimental_call(method as never, input as never, { signal });
+      },
+    });
+    fakeHosts.push(host);
+    await shipPlugin(host.bb);
+
+    // S2: CLI JSON strips credentials from remote URLs
+    const checkA = await host.harness.runCli(["safety-check", "--json"], { projectId: "proj_only_a" });
+    expect(checkA.exitCode).toBe(0);
+    expect(checkA.stdout).not.toContain("tok_secret_xyz");
+    expect(checkA.stdout).toContain("https://github.com/danielcor/repo-a.git");
+
+    // S4: --host host_b on proj_only_a (even with cwd) refuses without pairing host_a's path
+    const beforeCalls = calledOn.length;
+    const mismatchRes = await host.harness.runCli(["safety-check", "--host", "host_b"], {
+      projectId: "proj_only_a",
+      cwd: repoA,
+    });
+    expect(mismatchRes.exitCode).not.toBe(0);
+    expect(calledOn.length).toBe(beforeCalls);
+
+    // S4 + S10: --host host_b on proj_both selects host_b's path preserving trailing space
+    const pairedRes = await host.harness.runCli(["safety-check", "--host", "host_b", "--json"], {
+      projectId: "proj_both",
+    });
+    expect(pairedRes.exitCode).toBe(0);
+    expect(JSON.parse(pairedRes.stdout).inspection.root).toBe(repoB);
+
+    // S10: explicit --path ending in whitespace is preserved verbatim
+    const explicitPathRes = await host.harness.runCli(["safety-check", "--host", "host_b", "--path", repoB, "--json"]);
+    expect(explicitPathRes.exitCode).toBe(0);
+    expect(JSON.parse(explicitPathRes.stdout).inspection.root).toBe(repoB);
+
+    // S8: repo slug normalization across CLI + RPC avoids duplicate casing rows
+    const disabledRes = await host.harness.runCli(["repos", "set", "Example/Repo", "--disabled", "--json"]);
+    expect(disabledRes.exitCode).toBe(0);
+    expect(JSON.parse(disabledRes.stdout)).toMatchObject({ repo: "example/repo", enabled: false });
+
+    const rpcUpdated = (await host.harness.callRpc("upsertRepo", {
+      repo: "example/repo",
+      reviewMode: "sol-loop",
+    })) as { repo: string; enabled: boolean; reviewMode: string };
+    expect(rpcUpdated).toMatchObject({ repo: "example/repo", enabled: false, reviewMode: "sol-loop" });
+    const allRepos = (await host.harness.callRpc("listRepos", {})) as Array<{ repo: string }>;
+    expect(allRepos.map((r) => r.repo)).toEqual(["example/repo"]);
+
+    // S7: audit failure rolls back repo upsert atomically in both RPC and CLI
+    const rawDb = host.bb.storage.database();
+    rawDb.exec("CREATE TRIGGER fail_audit BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT, 'audit blocked'); END;");
+    await expect(host.harness.callRpc("upsertRepo", { repo: "atomic/FailRpc", enabled: false })).rejects.toThrow();
+    const cliFailRes = await host.harness.runCli(["repos", "set", "atomic/FailCli", "--disabled"]);
+    expect(cliFailRes.exitCode).not.toBe(0);
+    const reposAfterRollback = (await host.harness.callRpc("listRepos", {})) as Array<{ repo: string }>;
+    expect(reposAfterRollback.map((r) => r.repo)).toEqual(["example/repo"]);
+
+    rawDb.exec("DROP TRIGGER fail_audit;");
   });
 });

@@ -103,29 +103,84 @@ export default async function shipPlugin(bb: BbPluginApi): Promise<void> {
     };
   }
 
+  function pickSource<T extends { hostId: string; path: string; isDefault?: boolean }>(
+    sources: readonly T[],
+    requiredHostId?: string,
+  ): T | undefined {
+    const matching = requiredHostId ? sources.filter((s) => s.hostId === requiredHostId) : sources;
+    return matching.find((s) => s.isDefault) ?? matching[0];
+  }
+
   async function resolveHostAndRoot(
     ctx: PluginCliContext,
     hostOverride?: string,
     pathOverride?: string,
   ): Promise<{ hostId: string; root: string }> {
-    let hostId = hostOverride?.trim() || undefined;
-    let root = pathOverride?.trim() || ctx.cwd?.trim() || undefined;
-    const explicitHost = hostId;
+    const explicitHost = hostOverride?.trim() || undefined;
+    const explicitPath = pathOverride !== undefined && pathOverride !== "" ? pathOverride : undefined;
+    const cwdPath = ctx.cwd !== undefined && ctx.cwd !== "" ? ctx.cwd : undefined;
 
-    if ((!hostId || !root) && ctx.threadId) {
+    if (explicitHost) {
+      const hosts = await bb.sdk.hosts.list();
+      const matched = hosts.find((h) => h.id === explicitHost || h.name === explicitHost);
+      if (!matched) {
+        throw new PluginCliError(`Unknown Cloudroom host "${explicitHost}".`, {
+          code: "unknown_host",
+          hint: "Check `room-cli hosts` or pass a connected host id or name.",
+        });
+      }
+      const targetHostId = matched.id;
+      if (explicitPath !== undefined) {
+        return { hostId: targetHostId, root: explicitPath };
+      }
+      if (ctx.threadId) {
+        try {
+          const thread = await bb.sdk.threads.get({ threadId: ctx.threadId });
+          if (thread.environmentId) {
+            const env = await bb.sdk.environments.get({ environmentId: thread.environmentId });
+            if (env.hostId === targetHostId && env.path) {
+              return { hostId: targetHostId, root: env.path };
+            }
+          }
+          if (thread.projectId) {
+            const project = await bb.sdk.projects.get({ projectId: thread.projectId });
+            const src = pickSource(project.sources, targetHostId);
+            if (src?.path) return { hostId: targetHostId, root: src.path };
+          }
+        } catch {
+          // Fall through to project lookup.
+        }
+      }
+      if (ctx.projectId) {
+        const project = await bb.sdk.projects.get({ projectId: ctx.projectId });
+        const src = pickSource(project.sources, targetHostId);
+        if (src?.path) return { hostId: targetHostId, root: src.path };
+      }
+      throw new PluginCliError(`No project checkout path found on host "${explicitHost}".`, {
+        code: "no_checkout_path",
+        hint: "Pass --path <dir> for the selected host.",
+      });
+    }
+
+    let hostId: string | undefined;
+    let root = explicitPath;
+
+    if (ctx.threadId) {
       try {
         const thread = await bb.sdk.threads.get({ threadId: ctx.threadId });
         if (thread.environmentId) {
           const env = await bb.sdk.environments.get({ environmentId: thread.environmentId });
-          if (!hostId && env.hostId) hostId = env.hostId;
-          if (!root && env.path) root = env.path;
+          if (env.hostId) {
+            hostId = env.hostId;
+            if (!root && env.path) root = env.path;
+          }
         }
         if ((!hostId || !root) && thread.projectId) {
           const project = await bb.sdk.projects.get({ projectId: thread.projectId });
-          const src = project.sources.find((x) => x.isDefault) ?? project.sources[0];
+          const src = pickSource(project.sources, hostId);
           if (src) {
             hostId ??= src.hostId;
-            root ??= src.path;
+            if (!root && src.path) root = src.path;
           }
         }
       } catch {
@@ -135,11 +190,15 @@ export default async function shipPlugin(bb: BbPluginApi): Promise<void> {
 
     if ((!hostId || !root) && ctx.projectId) {
       const project = await bb.sdk.projects.get({ projectId: ctx.projectId });
-      const src = project.sources.find((x) => x.isDefault) ?? project.sources[0];
+      const src = pickSource(project.sources, hostId);
       if (src) {
         hostId ??= src.hostId;
-        root ??= src.path;
+        if (!root && src.path) root = src.path;
       }
+    }
+
+    if (!root && cwdPath !== undefined) {
+      root = cwdPath;
     }
 
     if (!hostId) {
@@ -152,19 +211,6 @@ export default async function shipPlugin(bb: BbPluginApi): Promise<void> {
         });
       }
       hostId = first.id;
-    } else {
-      const hosts = await bb.sdk.hosts.list();
-      const matched = hosts.find((h) => h.id === hostId || h.name === hostId);
-      if (!matched) {
-        if (explicitHost) {
-          throw new PluginCliError(`Unknown Cloudroom host "${explicitHost}".`, {
-            code: "unknown_host",
-            hint: "Check `room-cli hosts` or pass a connected host id or name.",
-          });
-        }
-      } else {
-        hostId = matched.id;
-      }
     }
 
     if (!root) {
@@ -182,14 +228,11 @@ export default async function shipPlugin(bb: BbPluginApi): Promise<void> {
     listRepos: async () => store.listRepos(),
     upsertRepo: async (input) => {
       const { repoDefaults } = await currentDefaults();
-      const updated = store.upsertRepo(input, repoDefaults);
-      store.appendAudit({
+      return store.upsertRepo(input, repoDefaults, {
         actor: "rpc",
         action: "repo.upsert",
-        outcome: "ok",
-        detail: { repo: updated.repo, reviewMode: updated.reviewMode, approvalsMode: updated.approvalsMode },
+        detail: (saved) => ({ repo: saved.repo, reviewMode: saved.reviewMode, approvalsMode: saved.approvalsMode }),
       });
-      return updated;
     },
     listWatches: async (input) => store.listWatches(input),
     listAudit: async (input) => store.listAudit(input),
@@ -312,13 +355,12 @@ export default async function shipPlugin(bb: BbPluginApi): Promise<void> {
                 ...(options["max-rounds"] !== undefined ? { maxReviewRounds: options["max-rounds"] } : {}),
               },
               repoDefaults,
+              {
+                actor: "cli",
+                action: "repo.set",
+                detail: (row) => ({ repo: row.repo }),
+              },
             );
-            store.appendAudit({
-              actor: "cli",
-              action: "repo.set",
-              outcome: "ok",
-              detail: { repo: saved.repo },
-            });
             if (options.json) {
               return { exitCode: 0, stdout: `${JSON.stringify(saved, null, 2)}\n` };
             }

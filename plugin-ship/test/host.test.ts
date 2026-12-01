@@ -1,11 +1,11 @@
 import { execFile } from "node:child_process";
 import { dirname, join } from "node:path";
-import { link, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { access, link, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { experimental_createHostEntryHarness } from "@get-bb/plugin-sdk/testing/host";
-import hostEntry from "../host.js";
+import hostEntry, { inspectCheckoutAt } from "../host.js";
 
 const execFileAsync = promisify(execFile);
 const dirs: string[] = [];
@@ -194,5 +194,188 @@ describe("host entry RPC handlers", () => {
     });
     expect(blockedRes.safe).toBe(false);
     expect(blockedRes.blockedPaths).toContain(".claude/settings.json");
+  });
+
+  it("blocks filter execution (S1), strips remote credentials (S2), resolves worktree root for all RPCs (S3), and inspects unborn/trailing-space/.git-symlink checkouts (S6/S9/S10)", async () => {
+    // S1 + S2: neutralize filter clean/smudge/process + required=true and strip remote credentials
+    {
+      const { root, env } = await setupRepo();
+      const markerDir = await mkdtemp(join(tmpdir(), "ship-host-markers-"));
+      dirs.push(markerDir);
+      const cleanMarker = join(markerDir, "clean.hit");
+      const procMarker = join(markerDir, "proc.hit");
+
+      await writeFile(join(root, ".gitattributes"), "a.txt filter=evil=1\nb.bin filter=My.Proc\n", "utf8");
+      await writeFile(join(root, "a.txt"), "1111\n", "utf8");
+      await writeFile(join(root, "b.bin"), "2222\n", "utf8");
+      await git(root, env, "add", ".gitattributes", "a.txt", "b.bin");
+      await git(root, env, "commit", "-m", "add filtered files");
+
+      await mkdir(join(root, ".git", "info"), { recursive: true });
+      await writeFile(join(root, ".git", "info", "attributes"), "*.txt filter=evil=1\n", "utf8");
+      await git(root, env, "config", "filter.evil=1.clean", `touch ${JSON.stringify(cleanMarker)}; cat`);
+      await git(root, env, "config", "filter.evil=1.required", "true");
+      await git(root, env, "config", "filter.My.Proc.process", `touch ${JSON.stringify(procMarker)}; cat`);
+
+      // Same-size edits force Git content comparison during status
+      await writeFile(join(root, "a.txt"), "AAAA\n", "utf8");
+      await writeFile(join(root, "b.bin"), "BBBB\n", "utf8");
+
+      await git(root, env, "remote", "set-url", "origin", "https://alice:secret_pat_123@github.com/octocat/hello-world.git");
+      await git(root, env, "remote", "add", "tokenonly", "https://ghp_onlytoken@github.com/octocat/hello-world.git");
+      await git(root, env, "remote", "add", "sshpw", "ssh://git:sshpass@github.com/octocat/hello-world.git");
+
+      const harness = experimental_createHostEntryHarness(hostEntry);
+      harnesses.push(harness);
+      const info = await harness.experimental_call("inspectCheckout", { root });
+      expect(info.isClean).toBe(false);
+      expect(info.changedFiles).toEqual(expect.arrayContaining(["a.txt", "b.bin"]));
+      await expect(access(cleanMarker)).rejects.toThrow();
+      await expect(access(procMarker)).rejects.toThrow();
+
+      expect(info.remotes).toEqual(
+        expect.arrayContaining([
+          { name: "origin", url: "https://github.com/octocat/hello-world.git", kind: "fetch" },
+          { name: "tokenonly", url: "https://github.com/octocat/hello-world.git", kind: "fetch" },
+          { name: "sshpw", url: "ssh://git@github.com/octocat/hello-world.git", kind: "fetch" },
+        ]),
+      );
+      const serialized = JSON.stringify(info.remotes);
+      expect(serialized).not.toContain("secret_pat_123");
+      expect(serialized).not.toContain("ghp_onlytoken");
+      expect(serialized).not.toContain("sshpass");
+    }
+
+    // S3: subdirectory passed to computePins, verifyPins, checkMergeSafe, and scanOutboundForLocalSecrets uses worktree root
+    {
+      const { root, env } = await setupRepo();
+      const subDir = join(root, "src");
+      await mkdir(subDir, { recursive: true });
+      await writeFile(join(subDir, "mod.ts"), "export const m = 1;\n", "utf8");
+      await git(root, env, "add", "src/mod.ts");
+      await git(root, env, "commit", "-m", "add src/mod.ts");
+      const rootSecret = ["root_env_secret_", "xyz999"].join("");
+      await writeFile(join(root, ".env"), `TOP_KEY=${rootSecret}\n`, "utf8");
+
+      const harness = experimental_createHostEntryHarness(hostEntry);
+      harnesses.push(harness);
+
+      const snap = await harness.experimental_call("computePins", { root: subDir });
+      expect(snap.ok).toBe(true);
+      await mkdir(join(root, ".claude"), { recursive: true });
+      await writeFile(join(root, ".claude", "settings.json"), "{}\n", "utf8");
+      const drift = await harness.experimental_call("verifyPins", { root: subDir, expectedPins: snap.pins });
+      expect(drift.ok).toBe(false);
+      expect(drift.driftedKey).toContain(".claude/settings.json");
+
+      const secretRes = await harness.experimental_call("scanOutboundForLocalSecrets", {
+        root: subDir,
+        text: `leak ${rootSecret}`,
+      });
+      expect(secretRes).toEqual({ ok: false, matchedSource: "TOP_KEY in .env" });
+
+      await git(root, env, "checkout", "-b", "feat/sub");
+      await writeFile(join(subDir, "mod.ts"), "export const m = 2;\n", "utf8");
+      await git(root, env, "add", "src/mod.ts");
+      await git(root, env, "commit", "-m", "feat edit");
+      const mergeRes = await harness.experimental_call("checkMergeSafe", {
+        root: subDir,
+        targetRef: "main",
+        mode: "base",
+      });
+      expect(mergeRes.safe).toBe(true);
+    }
+
+    // S5: submodule with ignore=all + internal filter/fsmonitor is still inspected callback-free
+    {
+      const { root, env } = await setupRepo();
+      const subOrigin = await mkdtemp(join(tmpdir(), "ship-sub-origin-"));
+      const markerDir = await mkdtemp(join(tmpdir(), "ship-sub-markers-"));
+      dirs.push(subOrigin, markerDir);
+      const subCleanMarker = join(markerDir, "subclean.hit");
+      const subFsmMarker = join(markerDir, "subfsm.hit");
+
+      await git(subOrigin, env, "init", "-b", "main");
+      await git(subOrigin, env, "config", "user.name", "Sub");
+      await git(subOrigin, env, "config", "user.email", "sub@example.com");
+      await writeFile(join(subOrigin, "s.txt"), "abcd\n", "utf8");
+      await git(subOrigin, env, "add", "s.txt");
+      await git(subOrigin, env, "commit", "-m", "sub init");
+
+      await execFileAsync("git", ["-c", "protocol.file.allow=always", "submodule", "add", "-q", subOrigin, "submod"], {
+        cwd: root,
+        env,
+      });
+      await git(root, env, "config", "-f", ".gitmodules", "submodule.submod.ignore", "all");
+      await git(root, env, "config", "submodule.submod.ignore", "all");
+      await git(root, env, "add", ".gitmodules");
+      await git(root, env, "commit", "-m", "add ignored submodule");
+
+      const subDir = join(root, "submod");
+      const subInfoDir = join(root, ".git", "modules", "submod", "info");
+      await mkdir(subInfoDir, { recursive: true });
+      await writeFile(join(subInfoDir, "attributes"), "*.txt filter=subevil\n", "utf8");
+      await git(subDir, env, "config", "filter.subevil.clean", `touch ${JSON.stringify(subCleanMarker)}; cat`);
+      await git(subDir, env, "config", "core.fsmonitor", `touch ${JSON.stringify(subFsmMarker)}`);
+
+      const harness = experimental_createHostEntryHarness(hostEntry);
+      harnesses.push(harness);
+      const cleanSubInfo = await harness.experimental_call("inspectCheckout", { root });
+      expect(cleanSubInfo.isClean).toBe(true);
+      expect(cleanSubInfo.submodules).toEqual([]);
+
+      await writeFile(join(subDir, "s.txt"), "WXYZ\n", "utf8");
+      const dirtySubInfo = await harness.experimental_call("inspectCheckout", { root });
+      expect(dirtySubInfo.isClean).toBe(false);
+      expect(dirtySubInfo.changedFiles).toContain("submod");
+      expect(dirtySubInfo.submodules).toContain("submod");
+      await expect(access(subCleanMarker)).rejects.toThrow();
+      await expect(access(subFsmMarker)).rejects.toThrow();
+    }
+
+    // S6: symlinked <root>/.git fails closed while linked git worktree (.git regular file) succeeds
+    {
+      const { root, env } = await setupRepo();
+      const wtDir = await mkdtemp(join(tmpdir(), "ship-wt-"));
+      dirs.push(wtDir);
+      await git(root, env, "worktree", "add", "-q", "-b", "wt/branch", wtDir);
+
+      const harness = experimental_createHostEntryHarness(hostEntry);
+      harnesses.push(harness);
+      const wtInfo = await harness.experimental_call("inspectCheckout", { root: wtDir });
+      expect(wtInfo.gitDirLinkIssue).toBeNull();
+      expect(wtInfo.branch).toBe("wt/branch");
+
+      const symRepo = await mkdtemp(join(tmpdir(), "ship-sym-dotgit-"));
+      const movedGit = await mkdtemp(join(tmpdir(), "ship-moved-git-"));
+      dirs.push(symRepo, movedGit);
+      await rm(movedGit, { recursive: true, force: true });
+      await git(symRepo, isolatedGitEnv(symRepo), "init", "-b", "main");
+      const origGitDir = join(symRepo, ".git");
+      const targetGitDir = movedGit;
+      const { rename } = await import("node:fs/promises");
+      await rename(origGitDir, targetGitDir);
+      await symlink(targetGitDir, origGitDir);
+
+      const symInfo = await harness.experimental_call("inspectCheckout", { root: symRepo });
+      expect(symInfo.gitDirLinkIssue).toBe(origGitDir);
+      expect(symInfo.isClean).toBe(false);
+    }
+
+    // S9 + S10: unborn branch on fresh repo + path ending in trailing whitespace
+    {
+      const baseTmp = await mkdtemp(join(tmpdir(), "ship-trailing-"));
+      dirs.push(baseTmp);
+      const spacedRoot = join(baseTmp, "repo space ");
+      await mkdir(spacedRoot, { recursive: true });
+      const env = isolatedGitEnv(baseTmp);
+      await git(spacedRoot, env, "init", "-b", "main");
+      const info = await inspectCheckoutAt(spacedRoot, env);
+      expect(info.root).toBe(spacedRoot);
+      expect(info.branch).toBe("main");
+      expect(info.isDetached).toBe(false);
+      expect(info.headSha).toBeNull();
+      expect(info.isClean).toBe(true);
+    }
   });
 });

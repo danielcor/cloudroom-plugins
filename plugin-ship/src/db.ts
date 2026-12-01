@@ -128,6 +128,18 @@ export interface RepoDefaults {
   maxPushesPerCause: number;
 }
 
+export interface RepoUpsertAudit {
+  actor: string;
+  action: string;
+  outcome?: string;
+  detail?: (saved: RepoConfig) => Record<string, unknown>;
+}
+
+/** Normalize a GitHub `owner/repo` slug consistently across reads and writes. */
+export function normalizeRepoSlug(repo: string): string {
+  return repo.trim().toLowerCase();
+}
+
 interface RepoRow {
   repo: string;
   enabled: number;
@@ -228,7 +240,8 @@ export class ShipStore {
   constructor(private readonly db: Database.Database) {}
 
   getRepo(repo: string): RepoConfig | null {
-    const row = this.db.prepare("SELECT * FROM repos WHERE repo = ?").get(repo) as RepoRow | undefined;
+    const normalized = normalizeRepoSlug(repo);
+    const row = this.db.prepare("SELECT * FROM repos WHERE repo = ?").get(normalized) as RepoRow | undefined;
     return row ? toRepoConfig(row) : null;
   }
 
@@ -237,11 +250,17 @@ export class ShipStore {
     return rows.map(toRepoConfig);
   }
 
-  upsertRepo(patch: RepoUpsertPatch, defaults: RepoDefaults, nowMs = Date.now()): RepoConfig {
+  upsertRepo(
+    patch: RepoUpsertPatch,
+    defaults: RepoDefaults,
+    audit?: RepoUpsertAudit,
+    nowMs = Date.now(),
+  ): RepoConfig {
     const tx = this.db.transaction(() => {
-      const current = this.getRepo(patch.repo);
+      const repoKey = normalizeRepoSlug(patch.repo);
+      const current = this.getRepo(repoKey);
       const next: RepoConfig = {
-        repo: patch.repo,
+        repo: repoKey,
         enabled: patch.enabled ?? current?.enabled ?? true,
         reviewMode: patch.reviewMode ?? current?.reviewMode ?? defaults.reviewMode,
         reviewEffort: patch.reviewEffort ?? current?.reviewEffort ?? defaults.reviewEffort,
@@ -285,6 +304,16 @@ export class ShipStore {
           next.maxReviewRounds,
           next.updatedAt,
         );
+
+      if (audit) {
+        this.appendAudit({
+          ts: nowMs,
+          actor: audit.actor,
+          action: audit.action,
+          outcome: audit.outcome ?? "ok",
+          detail: audit.detail ? audit.detail(next) : { repo: next.repo },
+        });
+      }
 
       return next;
     });
