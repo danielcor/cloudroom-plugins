@@ -1,4 +1,4 @@
-import { lstat, mkdtemp, realpath, rm } from "node:fs/promises";
+import { lstat, mkdtemp, readlink, realpath, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
@@ -126,16 +126,32 @@ async function collectRepoGitIncludedPaths(
   const rels = new Set<string>();
 
   const maybeAddAbsPath = async (absCandidate: string): Promise<void> => {
-    const resolvedDirect = resolve(absCandidate);
-    const parentReal = await realpath(dirname(resolvedDirect)).catch(() => null);
-    const candidates = parentReal ? [resolvedDirect, join(parentReal, basename(resolvedDirect))] : [resolvedDirect];
-    for (const cand of candidates) {
+    const checkCandidate = async (cand: string): Promise<void> => {
       for (const rc of rootCandidates) {
         const rel = relative(rc, cand).replace(/\\/gu, "/");
         if (rel !== "" && rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel) && !/^\.git(?:\/|$)/iu.test(rel)) {
           rels.add(rel);
         }
       }
+    };
+
+    let cur = resolve(absCandidate);
+    const seen = new Set<string>([cur]);
+    for (let hop = 0; hop < 16; hop++) {
+      await checkCandidate(cur);
+      const parentReal = await realpath(dirname(cur)).catch(() => null);
+      if (parentReal) await checkCandidate(join(parentReal, basename(cur)));
+      const resolved = await realpath(cur).catch(() => null);
+      if (resolved) await checkCandidate(resolved);
+
+      const lst = await lstat(cur).catch(() => null);
+      if (!lst || !lst.isSymbolicLink()) break;
+      const linkTarget = await readlink(cur).catch(() => null);
+      if (!linkTarget) break;
+      const next = isAbsolute(linkTarget) ? resolve(linkTarget) : resolve(dirname(cur), linkTarget);
+      if (seen.has(next)) break;
+      seen.add(next);
+      cur = next;
     }
   };
 
@@ -199,24 +215,38 @@ function shouldStripGitEnvKey(key: string): boolean {
   return STRIP_MERGE_GIT_ENV_KEYS.has(key) || GIT_CONFIG_INDEXED_RE.test(key) || key.startsWith("GIT_TRACE");
 }
 
-function buildEffectiveGitEnv(callerEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+function buildEffectiveGitEnvs(callerEnv?: NodeJS.ProcessEnv): {
+  childEnv: NodeJS.ProcessEnv;
+  execGitEnv: NodeJS.ProcessEnv;
+} {
   const base: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(process.env)) {
     if (v === undefined || shouldStripGitEnvKey(k)) continue;
     base[k] = v;
   }
-  const merged = mergeEnv(base, callerEnv);
-  for (const k of Object.keys(merged)) {
-    if (shouldStripGitEnvKey(k)) delete merged[k];
+  const childEnv = mergeEnv(base, callerEnv);
+  for (const k of Object.keys(childEnv)) {
+    if (shouldStripGitEnvKey(k)) delete childEnv[k];
   }
-  merged.GIT_TERMINAL_PROMPT = "0";
-  merged.GIT_TEST_COMMIT_GRAPH = "0";
-  merged.GIT_NO_LAZY_FETCH = "1";
-  merged.GIT_PAGER = "cat";
-  merged.GIT_TRACE2 = "0";
-  merged.GIT_TRACE2_EVENT = "0";
-  merged.GIT_TRACE2_PERF = "0";
-  return merged;
+  childEnv.GIT_TERMINAL_PROMPT = "0";
+  childEnv.GIT_TEST_COMMIT_GRAPH = "0";
+  childEnv.GIT_NO_LAZY_FETCH = "1";
+  childEnv.GIT_PAGER = "cat";
+  childEnv.GIT_TRACE2 = "0";
+  childEnv.GIT_TRACE2_EVENT = "0";
+  childEnv.GIT_TRACE2_PERF = "0";
+
+  // Forward explicit `undefined` unsets so `execGit`'s `mergeEnv(strip(process.env), opts.env)` drops them too.
+  const execGitEnv: NodeJS.ProcessEnv = { ...childEnv };
+  for (const k of Object.keys(process.env)) {
+    if (!(k in childEnv)) execGitEnv[k] = undefined;
+  }
+  if (callerEnv) {
+    for (const k of Object.keys(callerEnv)) {
+      if (!(k in childEnv)) execGitEnv[k] = undefined;
+    }
+  }
+  return { childEnv, execGitEnv };
 }
 
 function formatAlternateObjectDir(realObjDir: string): string {
@@ -231,9 +261,9 @@ async function simulateMergeTreeDiff(
   headSha: string,
   targetSha: string,
   execGit: GitExec,
-  effectiveEnv: NodeJS.ProcessEnv,
+  envs: { childEnv: NodeJS.ProcessEnv; execGitEnv: NodeJS.ProcessEnv },
 ): Promise<{ ok: true; diffStdout: string } | { ok: false; reason: string }> {
-  const gitOpts: GitExecOptions = { env: effectiveEnv };
+  const gitOpts: GitExecOptions = { env: envs.execGitEnv };
   const [objDirRes, versionRes] = await Promise.all([
     execGit(root, ["rev-parse", "--path-format=absolute", "--git-path", "objects"], gitOpts),
     execGit(root, ["--version"], gitOpts),
@@ -257,7 +287,7 @@ async function simulateMergeTreeDiff(
       [...SAFE_GIT_FLAGS, "-c", "merge.renormalize=false", "merge-tree", "--write-tree", "--no-messages", headSha, targetSha],
       {
         cwd: root,
-        env: mergeEnv(effectiveEnv, {
+        env: mergeEnv(envs.childEnv, {
           GIT_OBJECT_DIRECTORY: tmpObjDir,
           GIT_ALTERNATE_OBJECT_DIRECTORIES: altObjDir,
         }),
@@ -280,7 +310,7 @@ async function simulateMergeTreeDiff(
       ["diff-tree", "-r", "-z", "--no-renames", "--ignore-submodules=none", headSha, treeSha],
       {
         env: {
-          ...effectiveEnv,
+          ...envs.execGitEnv,
           GIT_OBJECT_DIRECTORY: tmpObjDir,
           GIT_ALTERNATE_OBJECT_DIRECTORIES: altObjDir,
         },
@@ -312,8 +342,8 @@ export async function checkMergeSafe(root: string, targetRef: string, opts: Merg
   }
 
   const execGit = opts.execGit ?? defaultGitExec;
-  const effectiveEnv = buildEffectiveGitEnv(opts.env);
-  const gitOpts: GitExecOptions = { env: effectiveEnv };
+  const envs = buildEffectiveGitEnvs(opts.env);
+  const gitOpts: GitExecOptions = { env: envs.execGitEnv };
 
   const [replaceRes, gitPathRes, mergeHeadPathRes, configEntries] = await Promise.all([
     execGit(root, ["for-each-ref", "--count=1", "refs/replace"], gitOpts),
@@ -349,7 +379,7 @@ export async function checkMergeSafe(root: string, targetRef: string, opts: Merg
 
   const repoIncludes = [
     ...new Set([
-      ...(await collectRepoGitIncludedPaths(configEntries, root, effectiveEnv.HOME || homedir())),
+      ...(await collectRepoGitIncludedPaths(configEntries, root, envs.childEnv.HOME || homedir())),
       ...(opts.gitIncludedConfigs ?? []),
     ]),
   ];
@@ -386,7 +416,7 @@ export async function checkMergeSafe(root: string, targetRef: string, opts: Merg
     };
   }
 
-  const sim = await simulateMergeTreeDiff(root, headSha, targetSha, execGit, effectiveEnv);
+  const sim = await simulateMergeTreeDiff(root, headSha, targetSha, execGit, envs);
   if (!sim.ok) {
     return failResult(sim.reason);
   }

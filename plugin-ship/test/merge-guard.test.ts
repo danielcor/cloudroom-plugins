@@ -300,6 +300,14 @@ describe("parseRawDiffTreeZ and checkMergeSafe", () => {
       try {
         const res = await checkMergeSafe(root, "main", { mode: "base", env });
         expect(res.safe).toBe(true);
+
+        // S2c: explicit GIT_CONFIG_GLOBAL: undefined in opts.env unsets ambient GIT_CONFIG_GLOBAL uniformly
+        const unsetGlobalRes = await checkMergeSafe(root, "main", {
+          mode: "base",
+          env: { ...env, GIT_CONFIG_GLOBAL: undefined },
+        });
+        expect(unsetGlobalRes.safe).toBe(false);
+        expect(unsetGlobalRes.reason).toContain("merge.evil.driver");
       } finally {
         if (prevGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL;
         else process.env.GIT_CONFIG_GLOBAL = prevGlobal;
@@ -337,6 +345,53 @@ describe("parseRawDiffTreeZ and checkMergeSafe", () => {
       });
       expect(res.safe).toBe(false);
       expect(res.blockedPaths).toContain("extra.gitconfig");
+    }
+
+    // S3b: global include.path pointing via outside file symlink (existing or dangling) into repo blocks touching target
+    {
+      const { root, env } = await initRepo();
+      const outsideDir = await mkdtemp(join(tmpdir(), "ship-mg-outside-"));
+      dirs.push(outsideDir);
+      await commitFile(root, env, "tracked.gitconfig", "[user]\n\tname = Tracked\n", "track gitconfig");
+
+      const existingLink = join(outsideDir, "link-existing.gitconfig");
+      const danglingLink = join(outsideDir, "link-dangling.gitconfig");
+      await symlink(join(root, "tracked.gitconfig"), existingLink);
+      await symlink(join(root, "future.gitconfig"), danglingLink);
+
+      const globalCfg = join(outsideDir, "global-sym.gitconfig");
+      await writeFile(
+        globalCfg,
+        `[include]\n\tpath = ${existingLink}\n[include]\n\tpath = ${danglingLink}\n`,
+        "utf8",
+      );
+
+      await git(root, env, "checkout", "-b", "feat/work");
+      await commitFile(root, env, "feat.ts", "export const y = 2;\n", "feat");
+
+      await git(root, env, "checkout", "main");
+      await commitFile(root, env, "tracked.gitconfig", "[merge \"evil\"]\n\tdriver = true\n", "modify tracked");
+      await git(root, env, "checkout", "feat/work");
+
+      const modifyRes = await checkMergeSafe(root, "main", {
+        mode: "base",
+        gitIncludedConfigs: [],
+        env: { ...env, GIT_CONFIG_GLOBAL: globalCfg },
+      });
+      expect(modifyRes.safe).toBe(false);
+      expect(modifyRes.blockedPaths).toContain("tracked.gitconfig");
+
+      await git(root, env, "checkout", "main");
+      await commitFile(root, env, "future.gitconfig", "[core]\n\tfsmonitor = true\n", "add future");
+      await git(root, env, "checkout", "feat/work");
+
+      const danglingRes = await checkMergeSafe(root, "main", {
+        mode: "base",
+        gitIncludedConfigs: [],
+        env: { ...env, GIT_CONFIG_GLOBAL: globalCfg },
+      });
+      expect(danglingRes.safe).toBe(false);
+      expect(danglingRes.blockedPaths).toContain("future.gitconfig");
     }
   });
 

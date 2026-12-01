@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
+import { defaultGitExec } from "../src/safety/git-exec.js";
 import { computeCheckoutPins, diffPins } from "../src/safety/pins.js";
 
 const execFileAsync = promisify(execFile);
@@ -188,6 +189,34 @@ describe("checkout tamper pins", () => {
       if (snap1.ok && snap2.ok) {
         expect(diffPins(snap1.pins, snap2.pins)?.driftedKey).toBe(`file:${symHook}`);
       }
+
+      // S5b: unreadable regular/symlink hook changing 0000 -> 0111 (mode changes + fails closed when exec)
+      if (process.getuid?.() !== 0) {
+        await chmod(hookFile, 0o000);
+        await chmod(targetHook, 0o000);
+        try {
+          const snap000 = await computeCheckoutPins(root, { ghConfigDir: join(root, ".gh-none"), env, home: root });
+          expect(snap000.ok).toBe(true);
+          if (snap000.ok) {
+            expect(snap000.pins[`file:${hookFile}`]).toMatch(/^exec=0:mode=0:error:/u);
+            expect(snap000.pins[`file:${symHook}`]).toMatch(/:exec=0:mode=0:error:/u);
+          }
+
+          await chmod(hookFile, 0o111);
+          const snapExecUnreadable = await computeCheckoutPins(root, { ghConfigDir: join(root, ".gh-none"), env, home: root });
+          expect(snapExecUnreadable.ok).toBe(false);
+          if (!snapExecUnreadable.ok) expect(snapExecUnreadable.error).toContain("hook_unreadable:");
+
+          await chmod(hookFile, 0o644);
+          await chmod(targetHook, 0o111);
+          const snapSymUnreadable = await computeCheckoutPins(root, { ghConfigDir: join(root, ".gh-none"), env, home: root });
+          expect(snapSymUnreadable.ok).toBe(false);
+          if (!snapSymUnreadable.ok) expect(snapSymUnreadable.error).toContain("hook_unreadable:");
+        } finally {
+          await chmod(hookFile, 0o644);
+          await chmod(targetHook, 0o644);
+        }
+      }
     }
 
     // S6: trailing space in core.hooksPath is preserved via git-path hooks
@@ -243,6 +272,30 @@ describe("checkout tamper pins", () => {
       if (emptySnap.ok) {
         expect(emptySnap.pins["bin:gh"]).toContain(join(root, "gh"));
       }
+
+      // S7b: PATH="" resolves to checkout root (single empty entry) and PATH=undefined falls back to default execvp PATH
+      const realGit = (await execFileAsync("which", ["git"])).stdout.trim();
+      await writeFile(join(root, "git"), `#!/bin/sh\nexec ${JSON.stringify(realGit)} "$@"\n`, { mode: 0o755 });
+      const emptyPathSnap = await computeCheckoutPins(root, {
+        ghConfigDir: join(root, ".gh-none"),
+        env: { ...env, PATH: "" },
+        home: root,
+      });
+      expect(emptyPathSnap.ok).toBe(true);
+      if (emptyPathSnap.ok) {
+        expect(emptyPathSnap.pins["bin:git"]).toContain(join(root, "git"));
+      }
+
+      const unsetPathSnap = await computeCheckoutPins(root, {
+        ghConfigDir: join(root, ".gh-none"),
+        env: { ...env, PATH: undefined },
+        home: root,
+        execGit: (cwd, args, o) => defaultGitExec(cwd, args, { ...o, env: { ...env, ...o?.env, PATH: env.PATH } }),
+      });
+      expect(unsetPathSnap.ok).toBe(true);
+      if (unsetPathSnap.ok) {
+        expect(unsetPathSnap.pins["bin:git"]).not.toBe("none");
+      }
     }
 
     // S8: oversize watched file (> 1 MB) fails closed instead of silently hashing as static oversize string
@@ -254,6 +307,30 @@ describe("checkout tamper pins", () => {
       expect(oversizeSnap.ok).toBe(false);
       if (!oversizeSnap.ok) {
         expect(oversizeSnap.error).toContain("pin_file_oversize:");
+      }
+    }
+
+    // S12: partial opts.env does not bypass defaultGitExec stripping of ambient GIT_DIR
+    {
+      const repoA = await initRepo();
+      const repoB = await initRepo();
+      const prevGitDir = process.env.GIT_DIR;
+      process.env.GIT_DIR = join(repoB.root, ".git");
+      try {
+        const snapA = await computeCheckoutPins(repoA.root, {
+          ghConfigDir: join(repoA.root, ".gh-none"),
+          env: { HOME: repoA.root },
+          home: repoA.root,
+        });
+        expect(snapA.ok).toBe(true);
+        if (snapA.ok) {
+          expect(snapA.pins[`file:${join(repoA.root, ".git", "config")}`]).toBeDefined();
+          expect(snapA.pins[`file:${join(repoA.root, ".git", "config")}`]).not.toBe("none");
+          expect(Object.keys(snapA.pins).some((k) => k.includes(repoB.root))).toBe(false);
+        }
+      } finally {
+        if (prevGitDir === undefined) delete process.env.GIT_DIR;
+        else process.env.GIT_DIR = prevGitDir;
       }
     }
   });

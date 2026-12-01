@@ -8,6 +8,7 @@ import { defaultGitExec, mergeEnv, type GitExec, type GitExecOptions } from "./g
 const MAX_PIN_FILE_BYTES = 1_000_000;
 const MAX_HOOK_FILES_PER_DIR = 500;
 const READ_CHUNK_BYTES = 65_536;
+const DEFAULT_EXECVP_PATH = process.platform === "darwin" ? "/usr/bin:/bin" : "/bin:/usr/bin";
 
 export type PinSnapshotResult =
   | { ok: true; pins: Record<string, string> }
@@ -87,6 +88,8 @@ async function hashFileContent(
       if (!targetStat || !targetStat.isFile()) {
         return { ok: true, value: `symlink:${rawLink}:${resolved}` };
       }
+      const targetExecBit = (targetStat.mode & 0o111) !== 0 ? 1 : 0;
+      const targetModeOct = (targetStat.mode & 0o777).toString(8);
       if (targetStat.size > MAX_PIN_FILE_BYTES) {
         return { ok: false, error: `pin_file_oversize:${filePath}:${targetStat.size}` };
       }
@@ -95,7 +98,13 @@ async function hashFileContent(
         if (bounded.error.startsWith("pin_file_oversize:")) {
           return { ok: false, error: bounded.error };
         }
-        return { ok: true, value: `symlink:${rawLink}:${resolved}` };
+        if (includeExecutable) {
+          if (targetExecBit === 1) {
+            return { ok: false, error: `hook_unreadable:${filePath}:${bounded.error}` };
+          }
+          return { ok: true, value: `symlink:${rawLink}:${resolved}:exec=0:mode=${targetModeOct}:${bounded.error}` };
+        }
+        return { ok: true, value: `symlink:${rawLink}:${resolved}:${bounded.error}` };
       }
       if (includeExecutable) {
         const execBit = (bounded.mode & 0o111) !== 0 ? 1 : 0;
@@ -107,6 +116,8 @@ async function hashFileContent(
     if (!lst.isFile()) {
       return { ok: true, value: `nonfile:${lst.isDirectory() ? "dir" : "other"}` };
     }
+    const statExecBit = (lst.mode & 0o111) !== 0 ? 1 : 0;
+    const statModeOct = (lst.mode & 0o777).toString(8);
     if (lst.size > MAX_PIN_FILE_BYTES) {
       return { ok: false, error: `pin_file_oversize:${filePath}:${lst.size}` };
     }
@@ -117,6 +128,12 @@ async function hashFileContent(
       }
       if (bounded.missing) return { ok: true, value: "none" };
       if (bounded.nonFile) return { ok: true, value: `nonfile:${bounded.nonFile}` };
+      if (includeExecutable) {
+        if (statExecBit === 1) {
+          return { ok: false, error: `hook_unreadable:${filePath}:${bounded.error}` };
+        }
+        return { ok: true, value: `exec=0:mode=${statModeOct}:${bounded.error}` };
+      }
       return { ok: true, value: bounded.error };
     }
     if (includeExecutable) {
@@ -162,8 +179,8 @@ async function statBinaryMeta(binPath: string): Promise<string> {
 }
 
 async function findExecutableOnPath(name: string, pathEnv: string | undefined, cwd: string): Promise<string | null> {
-  if (pathEnv === undefined || pathEnv === "") return null;
-  for (const seg of pathEnv.split(delimiter)) {
+  const effectivePath = pathEnv === undefined ? DEFAULT_EXECVP_PATH : pathEnv;
+  for (const seg of effectivePath.split(delimiter)) {
     const dir = seg === "" ? cwd : isAbsolute(seg) ? seg : resolve(cwd, seg);
     const candidate = join(dir, name);
     try {
@@ -269,7 +286,7 @@ export async function computeCheckoutPins(
   const effectiveEnv = mergeEnv(process.env, opts.env);
   const home = opts.home ?? effectiveEnv.HOME ?? homedir();
   const execGit = opts.execGit ?? defaultGitExec;
-  const gitOpts: GitExecOptions = opts.env ? { env: effectiveEnv } : {};
+  const gitOpts: GitExecOptions = opts.env ? { env: opts.env } : {};
   const ghConfigDir =
     opts.ghConfigDir ?? effectiveEnv.GH_CONFIG_DIR ?? join(effectiveEnv.XDG_CONFIG_HOME ?? join(home, ".config"), "gh");
 

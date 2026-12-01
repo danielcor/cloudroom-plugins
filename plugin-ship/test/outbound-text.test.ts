@@ -38,6 +38,10 @@ describe("outbound text validation", () => {
     expect(validateCommentText(`${marker}Contact <team@example.com>`).ok).toBe(false);
     expect(validateCommentText(`${marker}Call <tel:+15551234567>`).ok).toBe(false);
     expect(validateCommentText(`${marker}Run <javascript:alert(1)>`).ok).toBe(false);
+    expect(validateCommentText(`${marker}Mail <mailto:${"a".repeat(600)}@example.com>`).ok).toBe(false);
+    expect(validateCommentText(`${marker}Mail <${"a".repeat(600)}@example.com>`).ok).toBe(false);
+    expect(validateCommentText(`${marker}Mail <mailto:>`).ok).toBe(false);
+    expect(validateCommentText(`${marker}Mail <team@localhost>`).ok).toBe(false);
     expect(validateCommentText(`${marker}Use Map<string, number> in helpers.`)).toEqual({ ok: true });
     expect(
       validateCommentText("Clean unmarked text.", { requireMarker: false, requireReviewedSha: true }).ok,
