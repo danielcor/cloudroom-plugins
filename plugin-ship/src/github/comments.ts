@@ -79,7 +79,7 @@ function stripHtmlBlockquotesOnLine(
 
 const THEMATIC_BREAK_RE = /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/u;
 const ATX_HEADING_RE = /^ {0,3}#{1,6}(?:[ \t]|$)/u;
-const PARAGRAPH_INTERRUPTING_LIST_RE = /^ {0,3}(?:[-+*]|1[.)])[ \t]+\S/u;
+const PARAGRAPH_INTERRUPTING_LIST_RE = /^ {0,3}(?:[-+*]|0{0,8}1[.)])[ \t]+\S/u;
 const EMPTY_LIST_ITEM_RE = /^ {0,3}(?:[-+*]|[0-9]{1,9}[.)])[ \t]*$/u;
 const HTML_BLOCK_OPEN_RE =
   /^ {0,3}(?:<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|pre|script|search|section|style|summary|table|tbody|td|textarea|tfoot|th|thead|title|tr|track|ul)(?:[\s/>]|$)|<!--|<\?|<![A-Z]|<!\[CDATA\[)/iu;
@@ -155,7 +155,10 @@ export function stripBlockquotes(body: string): string {
           if (innerFence) {
             mdQuoteFence = innerFence;
             inMdQuoteParagraph = false;
-          } else if (/^(?: {4}|\t)/u.test(inner) || isNonListBlockBoundary(inner) || EMPTY_LIST_ITEM_RE.test(inner)) {
+          } else if (
+            isNonListBlockBoundary(inner) ||
+            (!inMdQuoteParagraph && (/^(?: {4}|\t)/u.test(inner) || EMPTY_LIST_ITEM_RE.test(inner)))
+          ) {
             inMdQuoteParagraph = false;
           } else {
             inMdQuoteParagraph = true;
@@ -583,7 +586,7 @@ export const PR_DISCUSSION_GRAPHQL_QUERY = `query($owner: String!, $name: String
               isMinimized
               authorAssociation
               pullRequestReview { id }
-              replyTo { id databaseId }
+              replyTo { id }
               author { __typename login }
             }
           }
@@ -655,7 +658,7 @@ export interface PrDiscussionGraphqlData {
               isMinimized?: boolean;
               authorAssociation?: string | null;
               pullRequestReview?: { id?: string | null } | null;
-              replyTo?: { id?: string | null; databaseId?: number | null } | null;
+              replyTo?: { id?: string | null } | null;
               author?: GraphqlAuthorNode | null;
             } | null> | null;
           } | null;

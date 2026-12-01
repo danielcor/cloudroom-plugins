@@ -273,7 +273,10 @@ describe("comment sanitization & truncation", () => {
     expect(stripBlockquotes("> Quoted paragraph\n1.\nStill quoted")).toBe("");
     expect(stripBlockquotes("> Quoted paragraph\n-\nStill quoted")).toBe("");
     expect(stripBlockquotes("> Quoted paragraph\n1. Real list item")).toBe("1. Real list item");
+    expect(stripBlockquotes("> Quoted paragraph\n01. Item")).toBe("01. Item");
     expect(stripBlockquotes("> Quoted paragraph\n- Real bullet")).toBe("- Real bullet");
+    expect(stripBlockquotes("> Quoted paragraph\n> 1.\nlazy continuation")).toBe("");
+    expect(stripBlockquotes("> Quoted paragraph\n>     indented continuation\nlazy continuation")).toBe("");
   });
 
   it("preserves single leading ship marker while fixed-point stripping nested comments and invisible chars", () => {
@@ -548,7 +551,7 @@ describe("filterTrustedPrComments & fetchPrDiscussion", () => {
                         createdAt: "2026-11-24T00:02:00Z",
                         path: "src/a.ts",
                         line: 10,
-                        replyTo: { id: "PRRC_root", databaseId: 1001 },
+                        replyTo: { id: "PRRC_root" },
                         author: { __typename: "User", login: "real_maintainer" },
                         authorAssociation: "COLLABORATOR",
                       },
@@ -559,7 +562,7 @@ describe("filterTrustedPrComments & fetchPrDiscussion", () => {
                         createdAt: "2026-11-24T00:03:00Z",
                         path: "src/a.ts",
                         line: 10,
-                        replyTo: { id: "PRRC_mid", databaseId: 1002 },
+                        replyTo: { id: "PRRC_mid" },
                         author: { __typename: "User", login: "author" },
                       },
                     ],
@@ -576,7 +579,7 @@ describe("filterTrustedPrComments & fetchPrDiscussion", () => {
                         createdAt: "2026-11-24T00:04:00Z",
                         path: "src/b.ts",
                         line: 5,
-                        replyTo: { id: "PRRC_null_root", databaseId: null },
+                        replyTo: { id: "PRRC_null_root" },
                         author: { __typename: "User", login: "author" },
                       },
                     ],
@@ -593,6 +596,7 @@ describe("filterTrustedPrComments & fetchPrDiscussion", () => {
       },
     });
 
+    expect(PR_DISCUSSION_GRAPHQL_QUERY).not.toContain("replyTo { id databaseId }");
     expect(lookedUp).toHaveLength(MAX_UNIQUE_COMMENTERS);
     expect(lookedUp[0]).toBe("real_maintainer");
     expect(discussion.excludedCount).toBe(MAX_UNIQUE_COMMENTERS + 5);
