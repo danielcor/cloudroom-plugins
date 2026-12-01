@@ -58,9 +58,8 @@ export function isSecretEnvBasename(normalizedBasename: string): boolean {
   return normalizedBasename.startsWith(".env") && !/\.(?:example|sample|template)$/u.test(normalizedBasename);
 }
 
-function matchesNeverEditVariant(relPath: string, convertBackslashes: boolean): boolean {
+function normalizeRawVariants(relPath: string, convertBackslashes: boolean): { norm: string; rawFolded: string } {
   const norm = normalizePathForCheck(relPath, convertBackslashes);
-  if (norm === "" || norm === "." || norm === ".." || norm.startsWith("../")) return true;
   // Check both normalized and pre-collapse string (with dots/slashes normalized) so
   // traversal into a protected folder cannot hide behind uncollapsed segments.
   const stripped = stripInvisible(relPath);
@@ -73,6 +72,12 @@ function matchesNeverEditVariant(relPath: string, convertBackslashes: boolean): 
   )
     .normalize("NFC")
     .replace(/^\/+/u, "");
+  return { norm, rawFolded };
+}
+
+function matchesNeverEditVariant(relPath: string, convertBackslashes: boolean): boolean {
+  const { norm, rawFolded } = normalizeRawVariants(relPath, convertBackslashes);
+  if (norm === "" || norm === "." || norm === ".." || norm.startsWith("../")) return true;
   const normBase = norm.split("/").at(-1) ?? "";
   const rawBase = rawFolded.split("/").at(-1) ?? "";
   return (
@@ -89,6 +94,38 @@ function matchesNeverEditVariant(relPath: string, convertBackslashes: boolean): 
  */
 export function isNeverEditPath(relPath: string): boolean {
   return matchesNeverEditVariant(relPath, true) || matchesNeverEditVariant(relPath, false);
+}
+
+const PROTECTED_MERGE_BASES = new Set([
+  ".claude/settings.json",
+  ".claude/settings.local.json",
+  ".mcp.json",
+  ".claude/scheduled_tasks.json",
+  ".claude/loop.md",
+]);
+
+const PROTECTED_REVIEW_SKILL_RE = /(?:^|\/)\.claude\/(?:skills|commands)\/(?:code-review|ship|steward|babysit)(?:[/.-]|$)/u;
+const PROTECTED_GIT_DIR_RE = /(?:^|\/)\.git(?:\/|$)/u;
+
+function matchesProtectedMergeVariant(relPath: string, convertBackslashes: boolean): boolean {
+  const { norm, rawFolded } = normalizeRawVariants(relPath, convertBackslashes);
+  if (norm === "" || norm === "." || norm === ".." || norm.startsWith("../")) return true;
+  for (const candidate of [norm, rawFolded]) {
+    if (PROTECTED_GIT_DIR_RE.test(candidate) || PROTECTED_REVIEW_SKILL_RE.test(candidate)) return true;
+    for (const suffix of PROTECTED_MERGE_BASES) {
+      if (candidate === suffix || candidate.endsWith(`/${suffix}`)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Subset of paths that MUST unconditionally refuse automated git merges because
+ * merging them changes Claude Code, Cloudroom, Git, or MCP runtime behavior.
+ */
+export function isProtectedMergePath(relPath: string): boolean {
+  if (relPath.includes("\0")) return true;
+  return matchesProtectedMergeVariant(relPath, true) || matchesProtectedMergeVariant(relPath, false);
 }
 
 // Common Unicode homoglyphs (Cyrillic, Greek, Fullwidth ASCII) mapped to ASCII equivalents

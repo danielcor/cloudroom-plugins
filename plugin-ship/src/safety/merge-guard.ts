@@ -1,0 +1,452 @@
+import { lstat, mkdtemp, rm } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { isAbsolute, join, relative, resolve } from "node:path";
+import {
+  SAFE_GIT_FLAGS,
+  defaultGitExec,
+  isSupportedGitVersion,
+  mergeEnv,
+  runProcess,
+  type GitExec,
+  type GitExecOptions,
+} from "./git-exec.js";
+import { isNeverEditPath, isProtectedMergePath, normalizePathForCheck } from "./never-edit.js";
+
+const SHA_RE = /^[0-9a-f]{40}$/u;
+const REF_UNSAFE_RE = /[\p{White_Space}\p{Cc}\0]/u;
+const DANGEROUS_GIT_CONFIG_RE =
+  /^(?:merge\.(?:.*\.driver|renormalize)|branch\..*\.mergeoptions|pull\.twohead|hook\..*\.command)$/u;
+const DANGEROUS_LOCAL_CONFIG_RE =
+  /^(?:include\.path|includeif\..*\.path|filter\..*\.(?:clean|smudge|process)|core\.fsmonitor)$/u;
+
+export interface MergeCheckOptions {
+  mode: "base" | "head";
+  expectedTipSha?: string;
+  gitIncludedConfigs?: readonly string[];
+  execGit?: GitExec;
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface MergeCheckResult {
+  safe: boolean;
+  alreadyMerged: boolean;
+  reason: string | null;
+  blockedPaths: string[];
+  noticePaths: string[];
+  touchedPaths: string[];
+}
+
+export interface DiffTreeEntry {
+  oldMode: string;
+  newMode: string;
+  path: string;
+}
+
+function failResult(reason: string, partial: Partial<MergeCheckResult> = {}): MergeCheckResult {
+  return {
+    safe: false,
+    alreadyMerged: false,
+    reason,
+    blockedPaths: partial.blockedPaths ?? [],
+    noticePaths: partial.noticePaths ?? [],
+    touchedPaths: partial.touchedPaths ?? [],
+  };
+}
+
+function expandTilde(pathStr: string, home: string): string {
+  if (pathStr === "~") return home;
+  if (pathStr.startsWith("~/")) return join(home, pathStr.slice(2));
+  return pathStr;
+}
+
+/** Parse NUL-delimited `git diff-tree -r -z --no-renames` records into mode + path entries. */
+export function parseRawDiffTreeZ(stdout: string): DiffTreeEntry[] {
+  const tokens = stdout.split("\0");
+  const out: DiffTreeEntry[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const header = tokens[i]!;
+    if (!header.startsWith(":")) continue;
+    const match = /^:(\d{6}) (\d{6}) [0-9a-f]+ [0-9a-f]+ [A-Z]\d*$/u.exec(header);
+    const path = tokens[i + 1];
+    if (!match || path === undefined || path === "") continue;
+    out.push({ oldMode: match[1]!, newMode: match[2]!, path });
+    i += 1;
+  }
+  return out;
+}
+
+interface ScopedConfigEntry {
+  scope: string;
+  origin: string;
+  key: string;
+  value: string;
+}
+
+async function readScopedGitConfig(
+  root: string,
+  execGit: GitExec,
+  gitOpts: GitExecOptions,
+): Promise<ScopedConfigEntry[] | null> {
+  const res = await execGit(root, ["config", "--show-scope", "--show-origin", "--null", "--list"], gitOpts);
+  if (res.errorCode !== undefined || res.code !== 0) return null;
+  const tokens = res.stdout.split("\0");
+  const out: ScopedConfigEntry[] = [];
+  for (let i = 0; i + 2 < tokens.length; i += 3) {
+    const scope = tokens[i]!;
+    const origin = tokens[i + 1]!;
+    const kv = tokens[i + 2]!;
+    const nl = kv.indexOf("\n");
+    const key = (nl === -1 ? kv : kv.slice(0, nl)).toLowerCase();
+    const value = nl === -1 ? "" : kv.slice(nl + 1);
+    out.push({ scope, origin, key, value });
+  }
+  return out;
+}
+
+function collectRepoGitIncludedPaths(entries: readonly ScopedConfigEntry[], root: string): string[] {
+  const rootAbs = resolve(root);
+  const home = homedir();
+  const rels = new Set<string>();
+  for (const { scope, origin, key, value } of entries) {
+    if ((scope === "local" || scope === "worktree") && (key === "include.path" || /^includeif\..*\.path$/u.test(key))) {
+      const trimmedVal = value.trim();
+      if (trimmedVal) {
+        const expanded = expandTilde(trimmedVal, home);
+        const baseDir = origin.startsWith("file:") ? resolve(rootAbs, origin.slice(5), "..") : rootAbs;
+        const abs = isAbsolute(expanded) ? resolve(expanded) : resolve(baseDir, expanded);
+        const rel = relative(rootAbs, abs).replace(/\\/gu, "/");
+        if (rel !== "" && rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel) && !/^\.git(?:\/|$)/iu.test(rel)) {
+          rels.add(rel);
+        }
+      }
+    }
+    if (origin.startsWith("file:")) {
+      const abs = resolve(rootAbs, origin.slice(5));
+      const rel = relative(rootAbs, abs).replace(/\\/gu, "/");
+      if (rel !== "" && rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel) && !/^\.git(?:\/|$)/iu.test(rel)) {
+        rels.add(rel);
+      }
+    }
+  }
+  return [...rels];
+}
+
+function findDangerousGitConfigReason(entries: readonly ScopedConfigEntry[]): string | null {
+  for (const { scope, key } of entries) {
+    // Cloudroom injects `hook.cloudroom-strip-ai-co-authors.command` at `command` scope when
+    // stripAiCoAuthorsEnabled is on; allow only that known host hook while blocking all others.
+    if (scope === "command" && key === "hook.cloudroom-strip-ai-co-authors.command") {
+      continue;
+    }
+    if (DANGEROUS_GIT_CONFIG_RE.test(key)) {
+      return `dangerous git config setting "${key}" is present; leaving merge to user`;
+    }
+    if ((scope === "local" || scope === "worktree") && (DANGEROUS_LOCAL_CONFIG_RE.test(key) || key.startsWith("includeif."))) {
+      return `local/worktree git config "${key}" could alter behavior during merge`;
+    }
+  }
+  return null;
+}
+
+async function checkGraftsClean(graftsPath: string): Promise<string | null> {
+  try {
+    const st = await lstat(graftsPath);
+    if (st.isSymbolicLink() || !st.isFile() || st.size > 0) {
+      return "repository holds .git/info/grafts (or non-regular/symlink target); leaving merge to user";
+    }
+    return null;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return null;
+    return `could not inspect .git/info/grafts (${code ?? "ERR"}); leaving merge to user`;
+  }
+}
+
+function buildIsolatedGitBaseEnv(callerEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const base: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v === undefined || k.startsWith("GIT_")) continue;
+    base[k] = v;
+  }
+  const merged = mergeEnv(base, callerEnv);
+  for (const k of Object.keys(merged)) {
+    if (k.startsWith("GIT_TRACE")) delete merged[k];
+  }
+  merged.GIT_TERMINAL_PROMPT = "0";
+  merged.GIT_TEST_COMMIT_GRAPH = "0";
+  merged.GIT_NO_LAZY_FETCH = "1";
+  merged.GIT_PAGER = "cat";
+  merged.GIT_TRACE2 = "0";
+  merged.GIT_TRACE2_EVENT = "0";
+  merged.GIT_TRACE2_PERF = "0";
+  return merged;
+}
+
+function cleanVersionProbeEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(baseEnv)) {
+    if (v === undefined || k.startsWith("GIT_")) continue;
+    out[k] = v;
+  }
+  out.GIT_CONFIG_NOSYSTEM = "1";
+  out.GIT_CONFIG_GLOBAL = "/dev/null";
+  out.GIT_CONFIG_SYSTEM = "/dev/null";
+  out.GIT_CONFIG_COUNT = "0";
+  out.GIT_ATTR_NOSYSTEM = "1";
+  out.GIT_TRACE2 = "0";
+  out.GIT_TRACE2_EVENT = "0";
+  out.GIT_TRACE2_PERF = "0";
+  out.GIT_PAGER = "cat";
+  out.GIT_TERMINAL_PROMPT = "0";
+  out.GIT_TEST_COMMIT_GRAPH = "0";
+  out.GIT_NO_LAZY_FETCH = "1";
+  return out;
+}
+
+function formatAlternateObjectDir(realObjDir: string): string {
+  if (/[:\\"]/u.test(realObjDir)) {
+    return `"${realObjDir.replace(/([\\"])/gu, "\\$1")}"`;
+  }
+  return realObjDir;
+}
+
+async function simulateMergeTreeDiff(
+  root: string,
+  headSha: string,
+  targetSha: string,
+  execGit: GitExec,
+  callerEnv?: NodeJS.ProcessEnv,
+): Promise<{ ok: true; diffStdout: string } | { ok: false; reason: string }> {
+  const gitOpts: GitExecOptions = callerEnv ? { env: callerEnv } : {};
+  const objDirRes = await execGit(root, ["rev-parse", "--path-format=absolute", "--git-path", "objects"], gitOpts);
+  const realObjDir = objDirRes.stdout.trim();
+  if (objDirRes.errorCode !== undefined || objDirRes.code !== 0 || realObjDir === "") {
+    return { ok: false, reason: "could not resolve repository objects directory; leaving merge to user" };
+  }
+
+  const baseEnv = buildIsolatedGitBaseEnv(callerEnv);
+  const versionRes = await runProcess("git", ["--version"], {
+    cwd: root,
+    env: cleanVersionProbeEnv(baseEnv),
+    timeoutMs: 20_000,
+  });
+  if (versionRes.errorCode !== undefined || versionRes.code !== 0 || !isSupportedGitVersion(versionRes.stdout)) {
+    return {
+      ok: false,
+      reason: `Git >= 2.45.1 is required for isolated merge-tree verification (found: ${versionRes.stdout.trim() || "unknown"})`,
+    };
+  }
+
+  const altObjDir = formatAlternateObjectDir(realObjDir);
+  const tmpObjDir = await mkdtemp(join(tmpdir(), "ship-mg-obj-"));
+  try {
+    const mergeTreeRes = await runProcess(
+      "git",
+      [...SAFE_GIT_FLAGS, "-c", "merge.renormalize=false", "merge-tree", "--write-tree", "--no-messages", headSha, targetSha],
+      {
+        cwd: root,
+        env: mergeEnv(baseEnv, {
+          GIT_OBJECT_DIRECTORY: tmpObjDir,
+          GIT_ALTERNATE_OBJECT_DIRECTORIES: altObjDir,
+        }),
+        timeoutMs: 20_000,
+      },
+    );
+    const treeSha = mergeTreeRes.stdout.split("\n")[0]?.trim() ?? "";
+    if (
+      mergeTreeRes.errorCode !== undefined ||
+      (mergeTreeRes.code !== 0 && mergeTreeRes.code !== 1) ||
+      !SHA_RE.test(treeSha)
+    ) {
+      return {
+        ok: false,
+        reason: `git merge-tree could not simulate merge (${mergeTreeRes.stderr.trim() || `exit ${mergeTreeRes.code}`})`,
+      };
+    }
+
+    const diffRes = await execGit(
+      root,
+      ["diff-tree", "-r", "-z", "--no-renames", "--ignore-submodules=none", headSha, treeSha],
+      {
+        env: {
+          ...callerEnv,
+          GIT_OBJECT_DIRECTORY: tmpObjDir,
+          GIT_ALTERNATE_OBJECT_DIRECTORIES: altObjDir,
+        },
+      },
+    );
+    if (diffRes.errorCode !== undefined || diffRes.code !== 0) {
+      return {
+        ok: false,
+        reason: `git diff-tree failed after merge-tree (${diffRes.stderr.trim() || `exit ${diffRes.code}`})`,
+      };
+    }
+    return { ok: true, diffStdout: diffRes.stdout };
+  } finally {
+    await rm(tmpObjDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Simulate a git merge inside an isolated scratch `GIT_OBJECT_DIRECTORY` using
+ * `git merge-tree --write-tree --no-messages` so `.git/objects` is never mutated, and
+ * enforce `never-edit` / protected-config / symlink / submodule / base-tip safety checks.
+ */
+export async function checkMergeSafe(root: string, targetRef: string, opts: MergeCheckOptions): Promise<MergeCheckResult> {
+  if (targetRef === "" || REF_UNSAFE_RE.test(targetRef)) {
+    return failResult("invalid targetRef");
+  }
+  if (opts.expectedTipSha !== undefined && !SHA_RE.test(opts.expectedTipSha)) {
+    return failResult(`expectedTipSha "${opts.expectedTipSha}" is not a valid 40-char commit SHA`);
+  }
+
+  const execGit = opts.execGit ?? defaultGitExec;
+  const gitOpts: GitExecOptions = opts.env ? { env: opts.env } : {};
+
+  const [replaceRes, gitPathRes, mergeHeadRes, configEntries] = await Promise.all([
+    execGit(root, ["for-each-ref", "--count=1", "refs/replace"], gitOpts),
+    execGit(root, ["rev-parse", "--path-format=absolute", "--git-path", "info/grafts"], gitOpts),
+    execGit(root, ["rev-parse", "--verify", "--quiet", "--end-of-options", "MERGE_HEAD^{commit}"], gitOpts),
+    readScopedGitConfig(root, execGit, gitOpts),
+  ]);
+
+  if (replaceRes.errorCode !== undefined || replaceRes.code !== 0 || replaceRes.stdout.trim() !== "") {
+    return failResult("repository holds git replace refs or replace check failed; leaving merge to user");
+  }
+  const graftsPath = gitPathRes.stdout.trim();
+  if (gitPathRes.errorCode !== undefined || gitPathRes.code !== 0 || graftsPath === "") {
+    return failResult("could not resolve .git/info/grafts path; leaving merge to user");
+  }
+  const graftsErr = await checkGraftsClean(graftsPath);
+  if (graftsErr) {
+    return failResult(graftsErr);
+  }
+  if (mergeHeadRes.errorCode !== undefined || (mergeHeadRes.code !== 0 && mergeHeadRes.code !== 1)) {
+    return failResult("could not verify MERGE_HEAD state; leaving merge to user");
+  }
+  if (mergeHeadRes.code === 0) {
+    return failResult("a merge is already open in this checkout (MERGE_HEAD exists)");
+  }
+  if (configEntries === null) {
+    return failResult("git config --show-origin could not be read");
+  }
+  const configErr = findDangerousGitConfigReason(configEntries);
+  if (configErr) return failResult(configErr);
+
+  const repoIncludes = opts.gitIncludedConfigs
+    ? [...opts.gitIncludedConfigs]
+    : collectRepoGitIncludedPaths(configEntries, root);
+
+  const [headRes, targetRes] = await Promise.all([
+    execGit(root, ["rev-parse", "--verify", "--quiet", "--end-of-options", "HEAD^{commit}"], gitOpts),
+    execGit(root, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${targetRef}^{commit}`], gitOpts),
+  ]);
+  const headSha = headRes.stdout.trim();
+  const targetSha = targetRes.stdout.trim();
+
+  if (headRes.errorCode !== undefined || headRes.code !== 0 || !SHA_RE.test(headSha)) {
+    return failResult("HEAD does not resolve to a commit");
+  }
+  if (targetRes.errorCode !== undefined || targetRes.code !== 0 || !SHA_RE.test(targetSha)) {
+    return failResult(`target ref "${targetRef}" does not resolve to a fetched commit`);
+  }
+  if (opts.expectedTipSha !== undefined && targetSha !== opts.expectedTipSha) {
+    return failResult(`fetched tip ${targetSha} does not match expected GitHub tip ${opts.expectedTipSha}`);
+  }
+
+  const ancRes = await execGit(root, ["merge-base", "--is-ancestor", "--end-of-options", targetSha, headSha], gitOpts);
+  if (ancRes.errorCode !== undefined || (ancRes.code !== 0 && ancRes.code !== 1)) {
+    return failResult(`git merge-base --is-ancestor failed (${ancRes.stderr.trim() || `exit ${ancRes.code}`})`);
+  }
+  if (ancRes.code === 0) {
+    return {
+      safe: true,
+      alreadyMerged: true,
+      reason: null,
+      blockedPaths: [],
+      noticePaths: [],
+      touchedPaths: [],
+    };
+  }
+
+  const sim = await simulateMergeTreeDiff(root, headSha, targetSha, execGit, opts.env);
+  if (!sim.ok) {
+    return failResult(sim.reason);
+  }
+
+  const entries = parseRawDiffTreeZ(sim.diffStdout);
+  const touchedPaths = entries.map((e) => e.path);
+  const includedNorms = new Set(repoIncludes.map((p) => normalizePathForCheck(p)));
+  const blockedPaths: string[] = [];
+  const noticePaths: string[] = [];
+
+  for (const entry of entries) {
+    const norm = normalizePathForCheck(entry.path);
+    const isSymlink = entry.oldMode === "120000" || entry.newMode === "120000";
+    const isSubmodule = entry.oldMode === "160000" || entry.newMode === "160000";
+    const isIncludedConfig = [...includedNorms].some(
+      (inc) => norm === inc || inc.startsWith(`${norm}/`) || norm.startsWith(`${inc}/`),
+    );
+    if (isProtectedMergePath(entry.path) || isIncludedConfig) {
+      blockedPaths.push(entry.path);
+      continue;
+    }
+    if (opts.mode === "head") {
+      if (isNeverEditPath(entry.path) || isSymlink || isSubmodule) {
+        blockedPaths.push(entry.path);
+      }
+      continue;
+    }
+    // Base merge: non-protected never-edit paths trigger an audit notice,
+    // while symlinks colliding with never-edit paths are blocked.
+    if (isSymlink && isNeverEditPath(entry.path)) {
+      blockedPaths.push(entry.path);
+    } else if (isNeverEditPath(entry.path)) {
+      noticePaths.push(entry.path);
+    }
+  }
+
+  if (blockedPaths.length > 0) {
+    return failResult(
+      `merge of ${targetRef} would modify protected path(s): ${blockedPaths.join(", ")}`,
+      { blockedPaths, noticePaths, touchedPaths },
+    );
+  }
+
+  return {
+    safe: true,
+    alreadyMerged: false,
+    reason: null,
+    blockedPaths: [],
+    noticePaths,
+    touchedPaths,
+  };
+}
+
+async function statOrMissingPlain(filePath: string, expectDir = false): Promise<boolean> {
+  try {
+    const st = await lstat(filePath);
+    if (st.isSymbolicLink()) return false;
+    return expectDir ? st.isDirectory() : st.isFile();
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ENOENT";
+  }
+}
+
+/** Check whether `.git/` contains symlinks or wrong file types on critical paths. */
+export async function checkGitDirPlain(gitDir: string, commonDir: string): Promise<string | null> {
+  const checks: Array<[string, boolean]> = [
+    [join(gitDir, "index"), false],
+    [join(gitDir, "HEAD"), false],
+    [join(gitDir, "COMMIT_EDITMSG"), false],
+    [join(gitDir, "logs"), true],
+    [join(gitDir, "logs", "HEAD"), false],
+    [join(commonDir, "packed-refs"), false],
+    [join(commonDir, "config"), false],
+  ];
+  for (const [targetPath, expectDir] of checks) {
+    const ok = await statOrMissingPlain(targetPath, expectDir);
+    if (!ok) return targetPath;
+  }
+  return null;
+}
