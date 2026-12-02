@@ -8,7 +8,11 @@ export interface PreflightIssue {
   paths?: string[];
 }
 
-export type PublishPlanExistingPr = Omit<PullRequestSummary, "title">;
+export interface PublishPlanExistingPr {
+  number: number;
+  url: string;
+  isDraft: boolean;
+}
 
 export interface PublishPlan {
   repoSlug: string;
@@ -76,15 +80,26 @@ function hasValidGitRefName(name: string): boolean {
   return parts.every((p) => p.length > 0 && !p.startsWith(".") && !p.endsWith(".lock"));
 }
 
-function hasHttpCredentials(rawUrl: string): boolean {
+function hasDisallowedRemoteCredentials(rawUrl: string): boolean {
   const trimmed = rawUrl.trim();
-  if (!/^https?:\/\//iu.test(trimmed)) return false;
-  try {
-    const parsed = new URL(trimmed);
-    return parsed.username !== "" || parsed.password !== "";
-  } catch {
-    return true;
+  if (/^https?:\/\//iu.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.username !== "" || parsed.password !== "";
+    } catch {
+      return true;
+    }
   }
+  if (/^ssh:\/\//iu.test(trimmed)) {
+    if (/^ssh:\/\/[^/?#@]*:[^/?#@]*@/iu.test(trimmed)) return true;
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.password !== "";
+    } catch {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** Validate a Git branch name using Git-compatible ref rules without silent trimming. */
@@ -181,10 +196,10 @@ export function runPreflight(input: PreflightInput): PreflightResult {
         code: "remote_url_mismatch",
         message: `Push destination for remote "${input.remoteName}" (${parsedPushRemote.slug}) does not match the inspected remote URL for ${parsedInputRemote.slug}.`,
       });
-    } else if (hasHttpCredentials(verifiedPushUrl)) {
+    } else if (hasDisallowedRemoteCredentials(verifiedPushUrl)) {
       blockers.push({
         code: "non_github_remote",
-        message: `Push destination for remote "${input.remoteName}" (${parsedPushRemote.slug}) must not contain embedded HTTP(S) credentials.`,
+        message: `Push destination for remote "${input.remoteName}" (${parsedPushRemote.slug}) must not contain embedded credentials.`,
       });
     } else if (!repoMeta) {
       blockers.push({
@@ -456,24 +471,14 @@ export function runPreflight(input: PreflightInput): PreflightResult {
   }
 
   const dirRawSet = new Set(input.directoryPaths.map((d) => d.replace(/\/+$/u, "")));
-  const dirNormSet = new Set(
-    input.directoryPaths.map((d) => normalizePathForCheck(d).replace(/\/+$/u, "")).filter(Boolean),
-  );
-  const allKnownPaths = [...inspection.changedFiles, ...inspection.submodules];
-  const allKnownNormPaths = allKnownPaths.map((p) => normalizePathForCheck(p));
   const directoryPathsHit: string[] = [];
 
   for (const file of filesToStage) {
     const fileRawNoSlash = file.replace(/\/+$/u, "");
-    const fileNorm = normalizePathForCheck(file).replace(/\/+$/u, "");
-    const isExplicitDir =
-      dirRawSet.has(file) || dirRawSet.has(fileRawNoSlash) || (fileNorm !== "" && dirNormSet.has(fileNorm));
-    const hasDescendant =
-      (fileRawNoSlash !== "" && allKnownPaths.some((other) => other.startsWith(`${fileRawNoSlash}/`))) ||
-      (fileNorm !== "" && allKnownNormPaths.some((otherNorm) => otherNorm.startsWith(`${fileNorm}/`)));
+    const isExplicitDir = dirRawSet.has(file) || dirRawSet.has(fileRawNoSlash);
     const fp = Object.hasOwn(input.fileFingerprints, file) ? input.fileFingerprints[file] : undefined;
     const hasDirFingerprint = typeof fp === "string" && /^(?:dir|directory)(?:$|:)/iu.test(fp);
-    if (isExplicitDir || hasDescendant || hasDirFingerprint) {
+    if (isExplicitDir || hasDirFingerprint) {
       directoryPathsHit.push(file);
     }
   }
@@ -519,11 +524,14 @@ export function runPreflight(input: PreflightInput): PreflightResult {
     return { ok: false, blockers, warnings, resolvedBaseBranch, plan: null };
   }
 
-  let safeExistingPr: PublishPlanExistingPr | null = null;
-  if (effectiveExistingPr !== null) {
-    const { title: _omittedTitle, ...rest } = effectiveExistingPr;
-    safeExistingPr = rest;
-  }
+  const safeExistingPr: PublishPlanExistingPr | null =
+    effectiveExistingPr !== null
+      ? {
+          number: effectiveExistingPr.number,
+          url: effectiveExistingPr.url,
+          isDraft: effectiveExistingPr.isDraft,
+        }
+      : null;
 
   return {
     ok: true,

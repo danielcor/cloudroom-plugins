@@ -492,6 +492,42 @@ describe("preflight validation & guardrails", () => {
     expect(JSON.stringify(nonGhCreds)).not.toContain("glpat_secret789");
     expect(JSON.stringify(nonGhCreds)).not.toContain("https://");
 
+    // S10: SSH login name is allowed, while SSH URLs with embedded passwords are rejected without leaking raw URL/password
+    for (const allowedSsh of [
+      "ssh://git@github.com/acme/demo.git",
+      "ssh://git@github.com:22/acme/demo.git",
+    ]) {
+      const sshOk = runPreflight(
+        basePreflightInput({
+          inspection: baseInspection({
+            remotes: [{ name: "origin", url: allowedSsh, kind: "push" }],
+          }),
+          remoteUrl: allowedSsh,
+        }),
+      );
+      expect(sshOk.ok).toBe(true);
+      expect(sshOk.plan?.remoteUrl).toBe(allowedSsh);
+    }
+
+    for (const [sshWithPass, leakedSecret] of [
+      ["ssh://git:ssh_secret_123@github.com/acme/demo.git", "ssh_secret_123"],
+      ["ssh://:ssh_secret_456@github.com/acme/demo.git", "ssh_secret_456"],
+      ["ssh://git:@github.com/acme/demo.git", "ssh://"],
+    ] as const) {
+      const sshBad = runPreflight(
+        basePreflightInput({
+          inspection: baseInspection({
+            remotes: [{ name: "origin", url: sshWithPass, kind: "push" }],
+          }),
+          remoteUrl: sshWithPass,
+        }),
+      );
+      expect(sshBad.ok).toBe(false);
+      expect(sshBad.blockers.map((b) => b.code)).toContain("non_github_remote");
+      expect(JSON.stringify(sshBad)).not.toContain(leakedSecret);
+      expect(JSON.stringify(sshBad)).not.toContain("ssh://");
+    }
+
     // Only a fetch remote entry exists (no push entry)
     const noPush = runPreflight(
       basePreflightInput({
@@ -643,7 +679,11 @@ describe("preflight validation & guardrails", () => {
       }),
     );
     expect(withRawLabels.ok).toBe(true);
-    expect(withRawLabels.plan?.existingPr?.labels).toEqual(["claude-pr-steward-active", "needs-review"]);
+    expect(withRawLabels.plan?.existingPr).toEqual({
+      number: 12,
+      url: "https://github.com/acme/demo/pull/12",
+      isDraft: false,
+    });
 
     const switchAwayClean = runPreflight(
       basePreflightInput({
@@ -688,30 +728,19 @@ describe("preflight validation & guardrails", () => {
       "./src/app.ts",
     ]);
 
-    // S2: Tracked file replaced by a directory (descendants, directoryPaths, or dir fingerprint) is blocked
-    const replacedByDirDescendants = runPreflight(
+    // S2 & S9: Identify directories strictly from inspected filesystem type without descendant heuristics
+    const replacedByDirWithType = runPreflight(
       basePreflightInput({
         inspection: baseInspection({
           changedFiles: ["foo", "foo/.github/workflows/pwn.yml"],
         }),
         includeFiles: ["foo"],
+        directoryPaths: ["foo"],
         fileFingerprints: fingerprintsFor(["foo", "foo/.github/workflows/pwn.yml"]),
       }),
     );
-    expect(replacedByDirDescendants.ok).toBe(false);
-    expect(replacedByDirDescendants.blockers.map((b) => b.code)).toContain("directory_path_selected");
-
-    const caseFoldedDirDescendant = runPreflight(
-      basePreflightInput({
-        inspection: baseInspection({
-          changedFiles: ["Foo", "foo/.github/workflows/pwn.yml"],
-        }),
-        includeFiles: ["Foo"],
-        fileFingerprints: fingerprintsFor(["Foo", "foo/.github/workflows/pwn.yml"]),
-      }),
-    );
-    expect(caseFoldedDirDescendant.ok).toBe(false);
-    expect(caseFoldedDirDescendant.blockers.map((b) => b.code)).toContain("directory_path_selected");
+    expect(replacedByDirWithType.ok).toBe(false);
+    expect(replacedByDirWithType.blockers.map((b) => b.code)).toContain("directory_path_selected");
 
     const replacedByEmptyDir = runPreflight(
       basePreflightInput({
@@ -738,17 +767,33 @@ describe("preflight validation & guardrails", () => {
     expect(dirFingerprint.ok).toBe(false);
     expect(dirFingerprint.blockers.map((b) => b.code)).toContain("directory_path_selected");
 
-    // Sibling filename prefix does not falsely trigger directory_path_selected
-    const siblingPrefix = runPreflight(
+    // Case-sensitive coexistence: file `Foo` alongside directory `foo/child.txt` is allowed
+    const caseSensitiveCoexist = runPreflight(
       basePreflightInput({
         inspection: baseInspection({
-          changedFiles: ["src/a.ts", "src/a.ts.bak"],
+          changedFiles: ["Foo", "foo/child.txt"],
         }),
-        includeFiles: ["src/a.ts"],
-        fileFingerprints: fingerprintsFor(["src/a.ts", "src/a.ts.bak"]),
+        includeFiles: ["Foo"],
+        directoryPaths: ["foo"],
+        fileFingerprints: fingerprintsFor(["Foo", "foo/child.txt"]),
       }),
     );
-    expect(siblingPrefix.ok).toBe(true);
+    expect(caseSensitiveCoexist.ok).toBe(true);
+    expect(caseSensitiveCoexist.plan?.filesToStage).toEqual(["Foo"]);
+
+    // Directory-to-file replacement: new regular file `foo` alongside deleted descendants is allowed
+    const dirToFileReplace = runPreflight(
+      basePreflightInput({
+        inspection: baseInspection({
+          changedFiles: ["foo", "foo/old.txt"],
+        }),
+        includeFiles: ["foo", "foo/old.txt"],
+        directoryPaths: [],
+        fileFingerprints: { foo: "sha256:newfile", "foo/old.txt": "deleted" },
+      }),
+    );
+    expect(dirToFileReplace.ok).toBe(true);
+    expect(dirToFileReplace.plan?.filesToStage).toEqual(["foo", "foo/old.txt"]);
 
     // S4: Missing, empty, or prototype-inherited fileFingerprints block preflight; only staged entries enter expectedFileFingerprints
     const missingFp = runPreflight(
@@ -1099,12 +1144,15 @@ describe("runShipPublish orchestration & security invariants", () => {
     );
     expect(preLeakDryRes.status).toBe("rejected");
 
-    // S6: Rejected existing PR title never leaks raw title into preflight.plan.existingPr or result payload
+    // S6: Rejected existing PR title never leaks raw title or labels into preflight.plan.existingPr or result payload
     const leakedPrTitle = "Existing PR leaking local_secret_title_999";
     const existingTitleLeak = makeDeps(store, {
       inspectPublishContext: async () =>
         baseContext({
-          existingPr: baseExistingPr({ title: leakedPrTitle }),
+          existingPr: baseExistingPr({
+            title: leakedPrTitle,
+            labels: ["local_secret_title_999"],
+          }),
         }),
       scanOutboundForLocalSecrets: async ({ text }) =>
         text.includes("local_secret_title_999")
@@ -1118,7 +1166,11 @@ describe("runShipPublish orchestration & security invariants", () => {
     expect(existingLeakRes.status).toBe("rejected");
     expect(existingTitleLeak.requests).toHaveLength(0);
     expect(existingTitleLeak.publishCalls).toHaveLength(0);
-    expect(existingLeakRes.preflight.plan?.existingPr).not.toHaveProperty("title");
+    expect(existingLeakRes.preflight.plan?.existingPr).toEqual({
+      number: 12,
+      url: "https://github.com/acme/demo/pull/12",
+      isDraft: false,
+    });
     expect(JSON.stringify(existingLeakRes)).not.toContain("local_secret_title_999");
 
     // Pre-card scan passes, user edits a local secret into confirmation card -> post-edit scan blocks publishChanges
