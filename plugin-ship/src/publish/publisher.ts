@@ -106,6 +106,8 @@ export interface InspectPublishContextOutput {
   candidateCommitPaths: string[];
   /** Git tree OID from `git write-tree` on the exact candidate index whose diff was scanned, or `null` when no commit delta exists. */
   candidateTreeOid: string | null;
+  /** Git tree OID (`git write-tree`) of the live index at inspection time (before candidate staging). */
+  indexTreeOid: string;
   /** True when any raw `-z` Git path output from status, index, or candidate diff contained invalid UTF-8 bytes. */
   hasInvalidUtf8Paths: boolean;
 }
@@ -117,11 +119,12 @@ export interface PublishChangesInput {
   repoSlug: string;
   expectedCurrentBranch: string;
   /**
-   * Checked-out target branch ref name. Host MUST couple local branch creation/update, symbolic `HEAD`
-   * checks, source-ref locking (for `createBranch`), and exclusive index locking (`index.lock`) around
-   * an atomic `git update-ref` transaction (`--stdin -z` deref mode when `createBranch === false`;
-   * `--no-deref --stdin -z` with `symref-update` when `createBranch === true`, failing closed if Git
-   * lacks `symref-update`), then push unambiguously using `<targetOid>^{commit}:refs/heads/<targetBranch>`.
+   * Checked-out target branch ref name. Host MUST NEVER stage onto live `<gitDir>/index` before acquiring
+   * `<gitDir>/index.lock`: verify the frozen live index equals `expectedIndexTreeOid`, stage `filesToStage` inside a
+   * disposable index copy written into `<gitDir>/index.lock`, execute the atomic `git update-ref` transaction
+   * (with direct-ref verification and, on `createBranch && files`, exclusive `<commonDir>/refs/heads/<expectedCurrentBranch>.lock`),
+   * atomically rename `<gitDir>/index.lock` onto `<gitDir>/index` only after `commit: ok` (keeping live `<gitDir>/index`
+   * untouched on any abort), and push unambiguously using `<targetOid>^{commit}:refs/heads/<targetBranch>`.
    * When skipping push (`pushed: false`) on an existing PR with no commit delta, host MUST live-verify remote
    * `refs/heads/<targetBranch>` inside mutation and return the observed OID in `PublishChangesOutput.remoteHeadSha`
    * (pushing or failing with `git_push_failed` if drifted).
@@ -139,33 +142,42 @@ export interface PublishChangesInput {
   /**
    * Exact Git tree OID (`git write-tree`) bound from inspect -> preflight -> commit -> push, or `null`
    * when `expectedCommitPaths` is empty. When non-null, host MUST:
-   * 1. commit directly from `<expectedTreeOid>` with parent `<expectedHeadSha>` (`git commit-tree <expectedTreeOid> -p <expectedHeadSha>`)
-   *    or verify `<commit>^{tree} === expectedTreeOid` and parent `<expectedHeadSha>` (aborting with `tree_oid_mismatch` otherwise),
-   * 2. execute an atomic `git update-ref` transaction (`start\0` ... `prepare\0` ... `commit\0`/`abort\0`) with exclusive lock protection:
-   *    - when `createBranch === false` (`targetBranch === expectedCurrentBranch`):
-   *      a. start `git update-ref --stdin -z` (`start\0update HEAD\0<verifiedCommitOid>\0<expectedHeadSha>\0prepare\0`); at `prepare: ok`,
-   *         Git holds `HEAD.lock` and branch lock (or the global reftable lock) and has CAS-verified `<expectedHeadSha>`,
-   *      b. acquire `<gitDir>/index.lock` exclusively via `O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW` (fail closed without touching
-   *         existing locks on `EEXIST`; unlink only our own lock in `finally` after transaction completion),
-   *      c. while all locks are held, verify `git symbolic-ref -q HEAD === refs/heads/<targetBranch>` (else `abort\0` + `branch_mismatch`)
-   *         and copy `<gitDir>/index` (if present) to a disposable temp file to verify `GIT_INDEX_FILE=<tmpCopy> git write-tree === expectedTreeOid`
-   *         (else `abort\0` + `tree_oid_mismatch`, never `git read-tree`),
-   *      d. send `commit\0`, wait for `commit: ok\n` and exit 0, then release `<gitDir>/index.lock` in `finally`,
-   *    - when `createBranch === true` (`targetBranch !== expectedCurrentBranch`):
-   *      a. detect ref format via `git rev-parse --show-ref-format`; fail closed unless `"files"` or `"reftable"`,
-   *      b. start `git update-ref --no-deref --stdin -z` (fail closed if Git lacks `symref-update`; never fall back to non-atomic `git symbolic-ref`)
-   *         with `start\0create refs/heads/<targetBranch>\0<verifiedCommitOid>\0symref-update HEAD\0refs/heads/<targetBranch>\0ref\0refs/heads/<expectedCurrentBranch>\0prepare\0`;
-   *         at `prepare: ok`, Git holds `HEAD.lock` + `refs/heads/<targetBranch>.lock` (on `files`) or the global reftable lock (on `reftable`),
-   *      c. acquire `<gitDir>/index.lock` exclusively (`O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW`; fail closed on `EEXIST`), and when ref format
-   *         is `"files"` also acquire `<commonDir>/refs/heads/<expectedCurrentBranch>.lock` exclusively (`O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW`,
-   *         creating parent directories if packed; fail closed on `EEXIST`),
-   *      d. while all locks are held, verify `git rev-parse --verify refs/heads/<expectedCurrentBranch>^{commit} === expectedHeadSha`
-   *         (else `abort\0` + `head_mismatch`) and verify `GIT_INDEX_FILE=<tmpCopy> git write-tree === expectedTreeOid` (else `abort\0` + `tree_oid_mismatch`,
-   *         never `git read-tree`),
-   *      e. send `commit\0`, wait for `commit: ok\n` and exit 0, then release acquired locks in reverse order in `finally`, and
-   * 3. push unambiguously using `<verifiedCommitOid>^{commit}:refs/heads/<targetBranch>`.
+   * 1. never stage onto live `<gitDir>/index` before locking; acquire `<gitDir>/index.lock` exclusively via
+   *    `O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW` (fail closed on `EEXIST`), copy `<gitDir>/index` (if present)
+   *    to a disposable `<tmpIndex>`, and verify `GIT_INDEX_FILE=<tmpIndex> git write-tree === expectedIndexTreeOid`
+   *    (aborting with `tree_oid_mismatch` and unlinking only our own lock without modifying live `<gitDir>/index` on drift),
+   * 2. when `filesToStage.length > 0`, stage `filesToStage` ONLY inside `<tmpIndex>`, verify
+   *    `GIT_INDEX_FILE=<tmpIndex> git diff --cached --no-renames --ignore-submodules=none --name-only -z <expectedHeadSha>`
+   *    decoded strictly as UTF-8 matches `expectedCommitPaths` (else `commit_delta_mismatch`) and
+   *    `GIT_INDEX_FILE=<tmpIndex> git write-tree === expectedTreeOid` (else `tree_oid_mismatch`), then write
+   *    `<tmpIndex>` into our held `<gitDir>/index.lock` fd (`fsync` + `close`, leaving live `<gitDir>/index` untouched until commit),
+   * 3. commit directly from `<expectedTreeOid>` with parent `<expectedHeadSha>` (`git commit-tree <expectedTreeOid> -p <expectedHeadSha>`)
+   *    and verify `<verifiedCommitOid>^{tree} === expectedTreeOid` and parent `<expectedHeadSha>`,
+   * 4. execute the atomic `git update-ref` transaction (`start\0` ... `prepare\0` ... `commit\0`/`abort\0`) while `<gitDir>/index.lock` is held:
+   *    - when `createBranch === false` (`targetBranch === expectedCurrentBranch`): run `git update-ref --stdin -z`
+   *      (`start\0update HEAD\0<verifiedCommitOid>\0<expectedHeadSha>\0prepare\0`); at `prepare: ok`, verify
+   *      `git symbolic-ref -q HEAD === refs/heads/<targetBranch>` AND verify `refs/heads/<targetBranch>` is a direct
+   *      (non-symbolic) ref (`git symbolic-ref -q refs/heads/<targetBranch>` exits `1`, aborting with `branch_mismatch` otherwise), then `commit\0`,
+   *    - when `createBranch === true` (`targetBranch !== expectedCurrentBranch`): verify `git rev-parse --show-ref-format`
+   *      is `"files"` or `"reftable"` (fail closed otherwise) and run `git update-ref --no-deref --stdin -z`
+   *      (fail closed if Git lacks `symref-update`; never fall back to `git symbolic-ref`) with
+   *      `start\0create refs/heads/<targetBranch>\0<verifiedCommitOid>\0symref-update HEAD\0refs/heads/<targetBranch>\0ref\0refs/heads/<expectedCurrentBranch>\0prepare\0`;
+   *      at `prepare: ok`, on `"files"` acquire `<commonDir>/refs/heads/<expectedCurrentBranch>.lock` exclusively
+   *      (`O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW`, creating parent dirs if packed; fail closed on `EEXIST`), then under the source lock
+   *      (or global reftable lock) verify `refs/heads/<expectedCurrentBranch>` is a direct ref (`git symbolic-ref -q refs/heads/<expectedCurrentBranch>` exits `1`,
+   *      else `abort\0` + `branch_mismatch`) AND `git rev-parse --verify refs/heads/<expectedCurrentBranch>^{commit} === expectedHeadSha`
+   *      (else `abort\0` + `head_mismatch`), then `commit\0`,
+   * 5. only after `commit: ok` and exit 0, if `filesToStage.length > 0` atomically `rename` `<gitDir>/index.lock` onto `<gitDir>/index`
+   *    (otherwise unlink `<gitDir>/index.lock`) and release remaining locks in reverse order in `finally` (never leave mutated live index on abort), and
+   * 6. push unambiguously using `<verifiedCommitOid>^{commit}:refs/heads/<targetBranch>`.
    */
   expectedTreeOid: string | null;
+  /**
+   * Exact Git tree OID (`git write-tree`) of the pre-stage live index captured at inspection time;
+   * host MUST verify the frozen live index still equals `expectedIndexTreeOid` under `<gitDir>/index.lock`
+   * before staging in a disposable index or swapping `<gitDir>/index`.
+   */
+  expectedIndexTreeOid: string;
   expectedFileFingerprints: Record<string, string>;
   /** Checkout tamper-detection pins captured prior to confirmation/mutation; host must re-verify inside mutation before using checkout state. */
   expectedPins: Record<string, string>;
@@ -176,11 +188,12 @@ export interface PublishChangesInput {
   createPr: boolean;
   /**
    * Expected current HEAD OID (parent of any created commit, and exact commit OID pushed when not committing;
-   * when `expectedCommitPaths` is empty, execute the same atomic `git update-ref` transaction and exclusive
-   * `index.lock` / source-ref lock protocol using `verify HEAD\0<expectedHeadSha>\0` under `--stdin -z` when `!createBranch`,
-   * or `create refs/heads/<targetBranch>\0<expectedHeadSha>\0` + `symref-update HEAD` under `--no-deref --stdin -z`
-   * when `createBranch`, verify symbolic `HEAD` / source branch OID and frozen-index `git write-tree === <expectedHeadSha>^{tree}`
-   * while locks are held before `commit\0`, never run `git read-tree`, and push `<expectedHeadSha>^{commit}:refs/heads/<targetBranch>`).
+   * when `expectedCommitPaths` is empty, execute the same locked disposable-index verification against `expectedIndexTreeOid`
+   * (and if `filesToStage.length > 0`, stage into `<tmpIndex>` and verify resulting tree equals `<expectedHeadSha>^{tree}`),
+   * run the atomic `git update-ref` transaction with `verify HEAD\0<expectedHeadSha>\0` under `--stdin -z` when `!createBranch`
+   * or `create refs/heads/<targetBranch>\0<expectedHeadSha>\0` + `symref-update HEAD` under `--no-deref --stdin -z` when `createBranch`,
+   * verify direct target/source ref and `<expectedHeadSha>` under locks, atomically swap `<gitDir>/index.lock` onto `<gitDir>/index`
+   * only after `commit: ok` when `filesToStage.length > 0`, and push `<expectedHeadSha>^{commit}:refs/heads/<targetBranch>`).
    */
   expectedHeadSha: string;
 }
@@ -831,6 +844,7 @@ export async function runShipPublish(
       stagedFiles: context.stagedFiles,
       candidateCommitPaths: context.candidateCommitPaths,
       candidateTreeOid: context.candidateTreeOid,
+      indexTreeOid: context.indexTreeOid,
       hasInvalidUtf8Paths: context.hasInvalidUtf8Paths,
       requestedBranch: opts.requestedBranch,
       baseBranch: opts.baseBranch,
@@ -1235,6 +1249,7 @@ export async function runShipPublish(
       filesToStage: [...plan.filesToStage],
       expectedCommitPaths: [...plan.expectedCommitPaths],
       expectedTreeOid: plan.expectedTreeOid,
+      expectedIndexTreeOid: plan.expectedIndexTreeOid,
       expectedFileFingerprints: cloneStringRecord(plan.expectedFileFingerprints),
       expectedPins: cloneStringRecord(expectedPins),
       commitMessage,

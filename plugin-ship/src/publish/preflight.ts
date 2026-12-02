@@ -64,6 +64,8 @@ export interface PublishPlan {
   expectedCommitPaths: string[];
   /** Exact Git tree OID (`git write-tree`) of the approved candidate commit tree, or `null` when no commit will be created. */
   expectedTreeOid: string | null;
+  /** Exact Git tree OID (`git write-tree`) of the pre-stage live index captured at inspection time. */
+  expectedIndexTreeOid: string;
   expectedFileFingerprints: Record<string, string>;
   isPrivate: boolean;
   existingPr: PublishPlanExistingPr | null;
@@ -100,6 +102,8 @@ export interface PreflightInput {
   candidateCommitPaths: readonly string[];
   /** Git tree OID (`git write-tree`) of the inspected candidate index whose diff was scanned, or `null` when no commit delta exists. */
   candidateTreeOid: string | null;
+  /** Git tree OID (`git write-tree`) of the live index at inspection time (before candidate staging). */
+  indexTreeOid: string;
   /** True when any raw `-z` Git path buffer from status, index, or candidate diff contained invalid UTF-8 bytes. */
   hasInvalidUtf8Paths: boolean;
   requestedBranch?: string;
@@ -718,19 +722,25 @@ export function runPreflight(input: PreflightInput): PreflightResult {
       GIT_OID_RE.test(input.candidateTreeOid) &&
       (!hasValidHeadSha || input.candidateTreeOid.length === inspection.headSha!.length));
 
+  const indexTreeOidShapeValid =
+    typeof input.indexTreeOid === "string" &&
+    GIT_OID_RE.test(input.indexTreeOid) &&
+    (!hasValidHeadSha || input.indexTreeOid.length === inspection.headSha!.length);
+
   const indexStateValid =
     isValidRawPathArray(input.directoryPaths) &&
     isValidRawPathArray(input.trackedIndexPaths) &&
     isValidRawPathArray(input.stagedFiles) &&
     isValidRawPathArray(input.candidateCommitPaths) &&
     candidateTreeOidShapeValid &&
+    indexTreeOidShapeValid &&
     typeof input.hasInvalidUtf8Paths === "boolean";
 
   if (!indexStateValid) {
     blockers.push({
       code: "index_state_unavailable",
       message:
-        "Valid Git index state (directoryPaths, trackedIndexPaths, stagedFiles, candidateCommitPaths, candidateTreeOid, and UTF-8 validity) is required for publish preflight.",
+        "Valid Git index state (directoryPaths, trackedIndexPaths, stagedFiles, candidateCommitPaths, candidateTreeOid, indexTreeOid, and UTF-8 validity) is required for publish preflight.",
     });
   } else if (input.hasInvalidUtf8Paths) {
     blockers.push({
@@ -898,6 +908,7 @@ export function runPreflight(input: PreflightInput): PreflightResult {
     !inspection.headSha ||
     !inspection.branch ||
     !targetBranch ||
+    !indexTreeOidShapeValid ||
     (expectedCommitPaths.length > 0 && expectedTreeOid === null)
   ) {
     return { ok: false, blockers, warnings, resolvedBaseBranch, plan: null };
@@ -928,6 +939,7 @@ export function runPreflight(input: PreflightInput): PreflightResult {
       filesToStage,
       expectedCommitPaths,
       expectedTreeOid,
+      expectedIndexTreeOid: input.indexTreeOid,
       expectedFileFingerprints,
       isPrivate: repoMeta.isPrivate,
       existingPr: safeExistingPr,
