@@ -11,6 +11,42 @@ import { synthesizeCommitMessage, synthesizePrTexts } from "./pr-texts.js";
 
 export const CONFIRM_DWELL_MS = 3500;
 
+export const PUBLISH_ERROR_CODES = [
+  "pin_drift",
+  "head_mismatch",
+  "branch_mismatch",
+  "remote_mismatch",
+  "fingerprint_mismatch",
+  "commit_delta_mismatch",
+  "git_stage_failed",
+  "git_commit_failed",
+  "git_push_failed",
+  "pr_create_failed",
+  "transport_disconnected",
+  "timeout",
+  "mutation_failed",
+  "unknown_outcome",
+] as const;
+
+export type PublishErrorCode = (typeof PUBLISH_ERROR_CODES)[number];
+
+const PUBLISH_ERROR_MESSAGES: Readonly<Record<PublishErrorCode, string>> = {
+  pin_drift: "Checkout safety pins drifted before mutation.",
+  head_mismatch: "Repository HEAD changed before mutation.",
+  branch_mismatch: "Checked-out branch changed before mutation.",
+  remote_mismatch: "Push remote destination changed before mutation.",
+  fingerprint_mismatch: "Selected file contents changed before mutation.",
+  commit_delta_mismatch: "Staged commit delta did not match the approved paths.",
+  git_stage_failed: "Failed to stage approved files.",
+  git_commit_failed: "Failed to create publish commit.",
+  git_push_failed: "Git push failed.",
+  pr_create_failed: "Failed to create or update pull request.",
+  transport_disconnected: "Publish transport disconnected; outcome is unknown.",
+  timeout: "Publish operation timed out; outcome is unknown.",
+  mutation_failed: "Publish mutation failed.",
+  unknown_outcome: "Publish mutation was interrupted; outcome is unknown.",
+};
+
 const defaultMonotonicMs = (): number => performance.now();
 
 const TITLE_CTRL_RE = /[\r\n\x00-\x1F\x7F\u2028\u2029]/u;
@@ -32,10 +68,14 @@ export interface InspectPublishContextOutput {
   localSecretMatchSource: string | null;
   fileFingerprints: Record<string, string>;
   directoryPaths: string[];
-  /** Exact tracked paths from `git ls-files -z`. */
+  /** Strict UTF-8 paths from `git ls-files -z`. */
   trackedIndexPaths: string[];
-  /** Exact pre-staged paths from `git diff --cached --name-only -z`. */
+  /** Strict UTF-8 pre-staged paths from `git diff --cached --no-renames --ignore-submodules=none --name-only -z`. */
   stagedFiles: string[];
+  /** Strict UTF-8 commit-delta paths computed in a disposable candidate index after staging approved paths. */
+  candidateCommitPaths: string[];
+  /** True when any raw `-z` Git path output from status, index, or candidate diff contained invalid UTF-8 bytes. */
+  hasInvalidUtf8Paths: boolean;
 }
 
 export interface PublishChangesInput {
@@ -48,7 +88,11 @@ export interface PublishChangesInput {
   createBranch: boolean;
   baseBranch: string;
   filesToStage: string[];
-  /** Exact set of paths permitted in the created commit delta; host must abort on any extra or missing path. */
+  /**
+   * Exact set of paths permitted in the created commit delta, verified with
+   * `--no-renames --ignore-submodules=none --name-only -z` decoded strictly as UTF-8
+   * (distinct from `filesToStage` when staging restores or resolves pre-staged diffs).
+   */
   expectedCommitPaths: string[];
   expectedFileFingerprints: Record<string, string>;
   /** Checkout tamper-detection pins captured prior to confirmation/mutation; host must re-verify inside mutation before using checkout state. */
@@ -70,6 +114,7 @@ export interface PublishChangesOutput {
   prNumber: number | null;
   prUrl: string | null;
   prCreated: boolean;
+  errorCode?: PublishErrorCode | null;
   error: string | null;
 }
 
@@ -164,7 +209,7 @@ export type ShipPublishResult =
     }
   | { status: "cancelled"; preflight: PreflightResult; reason: string }
   | { status: "rejected"; preflight: PreflightResult; reason: string }
-  | { status: "unknown"; preflight: PreflightResult; reason: string }
+  | { status: "unknown"; preflight: PreflightResult; errorCode: PublishErrorCode; reason: string }
   | { status: "failed"; preflight: PreflightResult; publish: PublishChangesOutput }
   | { status: "published"; preflight: PreflightResult; publish: PublishChangesOutput };
 
@@ -174,6 +219,7 @@ export interface ShipPublishDeps {
     remote?: string;
     baseBranch?: string;
     requestedBranch?: string;
+    includeFiles?: readonly string[];
   }) => Promise<InspectPublishContextOutput>;
   publishChanges: (input: PublishChangesInput) => Promise<PublishChangesOutput>;
   requestInput: (req: PluginInteractionRequest) => Promise<PluginInteractionResult>;
@@ -266,22 +312,29 @@ function isValidPinsMap(pins: unknown): pins is Record<string, string> {
   return true;
 }
 
-function sanitizeMutationError(err: unknown): string {
-  const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
-  let scrubbed = stripInvisible(raw)
-    .replace(/[\r\n\x00-\x1F\x7F\u2028\u2029]+/gu, " ")
-    .replace(/\s+/gu, " ")
-    .trim()
-    .replace(/:\/\/[^/\s@]+@/gu, "://[redacted]@")
-    .replace(/\b[A-Za-z0-9._-]+:[^/\s@]+@/gu, "[redacted]@");
-  if (!scrubbed) return "transport interrupted";
-  if (findSecrets(scrubbed).length > 0) {
-    return "error details redacted due to potential secret content";
+function resolveAllowedErrorCode(candidate: unknown, fallback: PublishErrorCode): PublishErrorCode {
+  if (typeof candidate === "string" && Object.hasOwn(PUBLISH_ERROR_MESSAGES, candidate)) {
+    return candidate as PublishErrorCode;
   }
-  if (scrubbed.length > 300) {
-    scrubbed = `${scrubbed.slice(0, 297)}...`;
+  return fallback;
+}
+
+function classifyThrownMutationError(err: unknown): PublishErrorCode {
+  if (typeof err === "object" && err !== null) {
+    const code = (err as { code?: unknown }).code;
+    if (typeof code === "string") {
+      if (Object.hasOwn(PUBLISH_ERROR_MESSAGES, code)) {
+        return code as PublishErrorCode;
+      }
+      if (code === "ETIMEDOUT" || code === "ABORT_ERR") {
+        return "timeout";
+      }
+      if (code === "ECONNRESET" || code === "EPIPE" || code === "ERR_IPC_CHANNEL_CLOSED") {
+        return "transport_disconnected";
+      }
+    }
   }
-  return scrubbed;
+  return "unknown_outcome";
 }
 
 /**
@@ -289,7 +342,7 @@ function sanitizeMutationError(err: unknown): string {
  * guardrails, synthesizes commit/PR text, enforces mandatory local-secret scans before
  * preview/card exposure and after edits, enforces interactive confirmation + monotonic
  * dwell timing, verifies checkout pins & file fingerprints, forwards pins/commit paths to
- * mutation, and records structured audit entries including unknown transport outcomes.
+ * mutation, and records allowlisted audit outcomes without echoing raw mutation errors.
  */
 export async function runShipPublish(
   opts: RunShipPublishOptions,
@@ -314,6 +367,7 @@ export async function runShipPublish(
           ? { baseBranch: opts.baseBranch }
           : {}),
       ...(opts.requestedBranch ? { requestedBranch: opts.requestedBranch } : {}),
+      ...(opts.includeFiles !== undefined ? { includeFiles: [...opts.includeFiles] } : {}),
     });
 
   const runPreflightWithContext = (context: InspectPublishContextOutput): PreflightResult =>
@@ -331,6 +385,8 @@ export async function runShipPublish(
       directoryPaths: context.directoryPaths,
       trackedIndexPaths: context.trackedIndexPaths,
       stagedFiles: context.stagedFiles,
+      candidateCommitPaths: context.candidateCommitPaths,
+      hasInvalidUtf8Paths: context.hasInvalidUtf8Paths,
       requestedBranch: opts.requestedBranch,
       baseBranch: opts.baseBranch,
       includeFiles: opts.includeFiles,
@@ -396,10 +452,10 @@ export async function runShipPublish(
   }
 
   let commitMessage = "";
-  if (plan.filesToStage.length > 0) {
+  if (plan.expectedCommitPaths.length > 0) {
     const commitSynth = synthesizeCommitMessage({
       branch: plan.targetBranch,
-      changedFiles: plan.filesToStage,
+      changedFiles: plan.expectedCommitPaths,
       hint: opts.commitMessageHint,
     });
     if (!commitSynth.ok) {
@@ -463,7 +519,7 @@ export async function runShipPublish(
   }
 
   const scanOutboundLocalSecrets = async (): Promise<{ ok: true } | { ok: false; reason: string }> => {
-    const textToScan = [plan.filesToStage.length > 0 ? commitMessage : "", prTitle, prBody]
+    const textToScan = [plan.expectedCommitPaths.length > 0 ? commitMessage : "", prTitle, prBody]
       .filter(Boolean)
       .join("\n");
     const localScan = await deps.scanOutboundForLocalSecrets({ root: opts.root, text: textToScan });
@@ -632,7 +688,7 @@ export async function runShipPublish(
 
     if (typeof sub.prTitle === "string") prTitle = sub.prTitle.trim();
     if (typeof sub.prBody === "string") prBody = sub.prBody.trim();
-    if (typeof sub.commitMessage === "string" && plan.filesToStage.length > 0) {
+    if (typeof sub.commitMessage === "string" && plan.expectedCommitPaths.length > 0) {
       commitMessage = sub.commitMessage.trim();
     }
     if (typeof sub.draft === "boolean") draft = sub.draft;
@@ -641,7 +697,7 @@ export async function runShipPublish(
       return { status: "rejected", preflight, reason: rejectedReason };
     }
 
-    if (plan.filesToStage.length > 0) {
+    if (plan.expectedCommitPaths.length > 0) {
       const cmCheck = validateCommitMessage(commitMessage);
       if (!cmCheck.ok) {
         const reason = `Invalid commit message: ${cmCheck.reason}`;
@@ -719,8 +775,8 @@ export async function runShipPublish(
       expectedHeadSha: plan.expectedHeadSha,
     });
   } catch (err) {
-    const sanitizedError = sanitizeMutationError(err);
-    const reason = `Publish outcome unknown after mutation interruption: ${sanitizedError}`;
+    const errorCode = classifyThrownMutationError(err);
+    const reason = PUBLISH_ERROR_MESSAGES[errorCode];
     deps.store.appendAudit({
       ts: nowMs(),
       actor,
@@ -730,20 +786,36 @@ export async function runShipPublish(
         repo: plan.repoSlug,
         branch: plan.targetBranch,
         expectedHeadSha: plan.expectedHeadSha,
-        error: sanitizedError,
+        errorCode,
+        error: reason,
       },
     });
-    return { status: "unknown", preflight, reason };
+    return { status: "unknown", preflight, errorCode, reason };
   }
 
-  const publish: PublishChangesOutput =
-    rawPublish.ok && !rawPublish.prCreated && plan.existingPr
-      ? {
-          ...rawPublish,
-          prNumber: rawPublish.prNumber ?? plan.existingPr.number,
-          prUrl: rawPublish.prUrl ?? plan.existingPr.url,
-        }
-      : rawPublish;
+  const publishErrorCode: PublishErrorCode | null = rawPublish.ok
+    ? null
+    : resolveAllowedErrorCode(rawPublish.errorCode, "mutation_failed");
+  const safePublishError: string | null = publishErrorCode
+    ? PUBLISH_ERROR_MESSAGES[publishErrorCode]
+    : null;
+
+  const publish: PublishChangesOutput = {
+    ok: Boolean(rawPublish.ok),
+    branch: plan.targetBranch,
+    headSha: typeof rawPublish.headSha === "string" ? rawPublish.headSha : null,
+    committed: Boolean(rawPublish.committed),
+    pushed: Boolean(rawPublish.pushed),
+    prNumber: rawPublish.ok
+      ? (rawPublish.prNumber ?? (!rawPublish.prCreated && plan.existingPr ? plan.existingPr.number : null))
+      : null,
+    prUrl: rawPublish.ok
+      ? (rawPublish.prUrl ?? (!rawPublish.prCreated && plan.existingPr ? plan.existingPr.url : null))
+      : null,
+    prCreated: Boolean(rawPublish.prCreated),
+    errorCode: publishErrorCode,
+    error: safePublishError,
+  };
 
   deps.store.appendAudit({
     ts: nowMs(),
@@ -756,7 +828,7 @@ export async function runShipPublish(
       headSha: publish.headSha,
       prNumber: publish.prNumber,
       prCreated: publish.prCreated,
-      ...(publish.error ? { error: publish.error } : {}),
+      ...(publishErrorCode ? { errorCode: publishErrorCode, error: safePublishError } : {}),
     },
   });
 

@@ -8,6 +8,38 @@ export interface PreflightIssue {
   paths?: string[];
 }
 
+export interface DecodedNulPathsResult {
+  ok: boolean;
+  paths: string[];
+  invalidCount: number;
+}
+
+const FATAL_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+
+/**
+ * Decode a NUL-delimited Git path buffer strictly as UTF-8. Non-UTF-8 byte
+ * sequences are counted rather than lossily replaced with U+FFFD so distinct
+ * paths can never collide after decoding.
+ */
+export function decodeStrictUtf8NulPaths(raw: Uint8Array): DecodedNulPathsResult {
+  const paths: string[] = [];
+  let invalidCount = 0;
+  let start = 0;
+  for (let i = 0; i <= raw.length; i++) {
+    if (i !== raw.length && raw[i] !== 0) continue;
+    if (i > start) {
+      const slice = raw.subarray(start, i);
+      try {
+        paths.push(FATAL_UTF8_DECODER.decode(slice));
+      } catch {
+        invalidCount += 1;
+      }
+    }
+    start = i + 1;
+  }
+  return { ok: invalidCount === 0, paths, invalidCount };
+}
+
 export interface PublishPlanExistingPr {
   number: number;
   url: string;
@@ -23,8 +55,12 @@ export interface PublishPlan {
   targetBranch: string;
   createBranch: boolean;
   baseBranch: string;
+  /** Approved working-tree/index staging selection. */
   filesToStage: string[];
-  /** Exact relative path set permitted in the created commit delta. */
+  /**
+   * Exact commit-delta path set derived from the candidate index; must be verified with
+   * `--no-renames --ignore-submodules=none --name-only -z` decoded strictly as UTF-8.
+   */
   expectedCommitPaths: string[];
   expectedFileFingerprints: Record<string, string>;
   isPrivate: boolean;
@@ -54,10 +90,14 @@ export interface PreflightInput {
   localSecretMatchSource: string | null;
   fileFingerprints: Readonly<Record<string, string>>;
   directoryPaths: readonly string[];
-  /** Exact paths from `git ls-files -z` (including assume-unchanged and skip-worktree entries). */
+  /** Strict UTF-8 paths from `git ls-files -z` (including assume-unchanged and skip-worktree entries). */
   trackedIndexPaths: readonly string[];
-  /** Exact pre-staged paths from `git diff --cached --name-only -z`. */
+  /** Strict UTF-8 paths from `git diff --cached --no-renames --ignore-submodules=none --name-only -z`. */
   stagedFiles: readonly string[];
+  /** Strict UTF-8 commit-delta paths computed in a disposable candidate index via `git diff --cached --no-renames --ignore-submodules=none --name-only -z`. */
+  candidateCommitPaths: readonly string[];
+  /** True when any raw `-z` Git path buffer from status, index, or candidate diff contained invalid UTF-8 bytes. */
+  hasInvalidUtf8Paths: boolean;
   requestedBranch?: string;
   baseBranch?: string;
   includeFiles?: readonly string[];
@@ -213,6 +253,17 @@ function isSafeRelativeFilePath(p: string): boolean {
   if (rawSegs.some((seg) => seg === "..")) return false;
   const norm = normalizePathForCheck(p);
   return norm !== "" && norm !== "." && norm !== ".." && !norm.startsWith("../");
+}
+
+function isValidRawPathArray(value: unknown): value is readonly string[] {
+  if (!Array.isArray(value)) return false;
+  for (let i = 0; i < value.length; i++) {
+    const entry = value[i];
+    if (typeof entry !== "string" || entry.length === 0 || entry.includes("\0")) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function disambiguateBranchName(baseSuggested: string, defaultBranch: string, effectiveBase: string): string {
@@ -463,13 +514,6 @@ export function runPreflight(input: PreflightInput): PreflightResult {
     });
   }
 
-  if (filesToStage.length === 0 && input.aheadCount === 0 && !effectiveExistingPr) {
-    blockers.push({
-      code: "nothing_to_ship",
-      message: "Working tree is clean and branch has no unpushed commits ahead of the base branch.",
-    });
-  }
-
   const invalidPaths = filesToStage.filter((f) => !isSafeRelativeFilePath(f));
   if (invalidPaths.length > 0) {
     blockers.push({
@@ -552,7 +596,30 @@ export function runPreflight(input: PreflightInput): PreflightResult {
     });
   }
 
-  const dirRawSet = new Set(input.directoryPaths.map((d) => d.replace(/\/+$/u, "")));
+  const indexStateValid =
+    isValidRawPathArray(input.directoryPaths) &&
+    isValidRawPathArray(input.trackedIndexPaths) &&
+    isValidRawPathArray(input.stagedFiles) &&
+    isValidRawPathArray(input.candidateCommitPaths) &&
+    typeof input.hasInvalidUtf8Paths === "boolean";
+
+  if (!indexStateValid) {
+    blockers.push({
+      code: "index_state_unavailable",
+      message:
+        "Valid Git index state (directoryPaths, trackedIndexPaths, stagedFiles, candidateCommitPaths, and UTF-8 validity) is required for publish preflight.",
+    });
+  } else if (input.hasInvalidUtf8Paths) {
+    blockers.push({
+      code: "invalid_utf8_path",
+      message:
+        "Repository contains non-UTF-8 path(s) in Git status or index; refusing to compare or stage lossy paths.",
+    });
+  }
+
+  const dirRawSet = new Set(
+    indexStateValid ? input.directoryPaths.map((d) => d.replace(/\/+$/u, "")) : [],
+  );
   const directoryPathsHit: string[] = [];
 
   for (const file of filesToStage) {
@@ -572,15 +639,12 @@ export function runPreflight(input: PreflightInput): PreflightResult {
     });
   }
 
+  let expectedCommitPaths: string[] = [];
+
   // Bidirectional index conflict & pre-staged contamination guards:
   // Staging a file must never implicitly remove unselected tracked descendants (D/F)
   // or unselected tracked ancestors (F/D), nor commit unrelated pre-staged entries.
-  if (!Array.isArray(input.trackedIndexPaths) || !Array.isArray(input.stagedFiles)) {
-    blockers.push({
-      code: "index_state_unavailable",
-      message: "Git index state (trackedIndexPaths and stagedFiles) is required for publish preflight.",
-    });
-  } else {
+  if (indexStateValid) {
     const dirHitSet = new Set(directoryPathsHit);
     const nonDirSelectedFiles = new Set(filesToStage.filter((file) => !dirHitSet.has(file)));
     if (nonDirSelectedFiles.size > 0) {
@@ -647,6 +711,23 @@ export function runPreflight(input: PreflightInput): PreflightResult {
         });
       }
     }
+
+    expectedCommitPaths = [...new Set(input.candidateCommitPaths)];
+    const unexpectedCommitDeltaPaths = expectedCommitPaths.filter((p) => !rawFileSet.has(p));
+    if (unexpectedCommitDeltaPaths.length > 0) {
+      blockers.push({
+        code: "unexpected_commit_delta_paths",
+        message: `Candidate commit delta contains path(s) outside the approved selection: ${unexpectedCommitDeltaPaths.join(", ")}`,
+        paths: unexpectedCommitDeltaPaths,
+      });
+    }
+
+    if (expectedCommitPaths.length === 0 && input.aheadCount === 0 && !effectiveExistingPr) {
+      blockers.push({
+        code: "nothing_to_ship",
+        message: "Working tree is clean and branch has no unpushed commits ahead of the base branch.",
+      });
+    }
   }
 
   const secretDetails: string[] = [];
@@ -663,11 +744,17 @@ export function runPreflight(input: PreflightInput): PreflightResult {
     });
   }
 
-  if (repoMeta && !repoMeta.isPrivate && filesToStage.length > 0 && input.nonInteractive && !input.allowPublicCommit) {
+  if (
+    repoMeta &&
+    !repoMeta.isPrivate &&
+    expectedCommitPaths.length > 0 &&
+    input.nonInteractive &&
+    !input.allowPublicCommit
+  ) {
     blockers.push({
       code: "public_repo_auto_commit_refused",
-      message: `Refusing non-interactive auto-commit of ${filesToStage.length} file(s) on public repository ${repoMeta.slug}. Pass --allow-public-commit or confirm interactively.`,
-      paths: filesToStage,
+      message: `Refusing non-interactive auto-commit of ${expectedCommitPaths.length} file(s) on public repository ${repoMeta.slug}. Pass --allow-public-commit or confirm interactively.`,
+      paths: expectedCommitPaths,
     });
   }
 
@@ -706,7 +793,7 @@ export function runPreflight(input: PreflightInput): PreflightResult {
       createBranch,
       baseBranch: effectiveBase,
       filesToStage,
-      expectedCommitPaths: [...filesToStage],
+      expectedCommitPaths,
       expectedFileFingerprints,
       isPrivate: repoMeta.isPrivate,
       existingPr: safeExistingPr,

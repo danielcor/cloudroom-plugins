@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import Database from "better-sqlite3";
@@ -9,6 +9,7 @@ import type { CheckoutInspection } from "../src/contract.js";
 import { MIGRATIONS, ShipStore } from "../src/db.js";
 import type { PullRequestSummary, RepoMeta } from "../src/github/client.js";
 import {
+  decodeStrictUtf8NulPaths,
   isValidGitBranchName,
   isValidGitRemoteName,
   runPreflight,
@@ -18,6 +19,7 @@ import {
 import { CLOUDROOM_PR_FOOTER, synthesizeCommitMessage, synthesizePrTexts } from "../src/publish/pr-texts.js";
 import {
   CONFIRM_DWELL_MS,
+  PUBLISH_ERROR_CODES,
   runShipPublish,
   type InspectPublishContextOutput,
   type PublishChangesInput,
@@ -27,8 +29,10 @@ import {
 
 const openDbs: Database.Database[] = [];
 const tempDirs: string[] = [];
+let isolatedGitHome: string | null = null;
 
 afterEach(() => {
+  isolatedGitHome = null;
   for (const db of openDbs.splice(0)) {
     db.close();
   }
@@ -37,20 +41,65 @@ afterEach(() => {
   }
 });
 
-function createTempGitRepo(): string {
-  const dir = mkdtempSync(join(tmpdir(), "ship-pub-test-"));
-  tempDirs.push(dir);
-  const gitEnv = {
-    ...process.env,
+function getIsolatedGitHome(): string {
+  if (!isolatedGitHome) {
+    isolatedGitHome = mkdtempSync(join(tmpdir(), "ship-git-home-"));
+    tempDirs.push(isolatedGitHome);
+  }
+  return isolatedGitHome;
+}
+
+function runFixtureGit(
+  args: readonly string[],
+  opts: { cwd?: string; extraEnv?: Record<string, string> } = {},
+): Buffer {
+  const cleanEnv: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v === undefined || /^GIT_/iu.test(k)) continue;
+    cleanEnv[k] = v;
+  }
+  const homeDir = getIsolatedGitHome();
+  const env: NodeJS.ProcessEnv = {
+    ...cleanEnv,
+    HOME: homeDir,
+    XDG_CONFIG_HOME: homeDir,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_PAGER: "cat",
+    GIT_NO_LAZY_FETCH: "1",
     GIT_AUTHOR_NAME: "Ship Test",
     GIT_AUTHOR_EMAIL: "ship-test@example.com",
     GIT_COMMITTER_NAME: "Ship Test",
     GIT_COMMITTER_EMAIL: "ship-test@example.com",
+    ...opts.extraEnv,
   };
-  execFileSync("git", ["init", "--initial-branch=main", dir], { env: gitEnv });
-  execFileSync("git", ["-C", dir, "config", "user.name", "Ship Test"], { env: gitEnv });
-  execFileSync("git", ["-C", dir, "config", "user.email", "ship-test@example.com"], { env: gitEnv });
-  execFileSync("git", ["-C", dir, "commit", "--allow-empty", "-m", "init"], { env: gitEnv });
+  return execFileSync(
+    "git",
+    [
+      "-c",
+      "core.hooksPath=/dev/null",
+      "-c",
+      "commit.gpgsign=false",
+      "-c",
+      "tag.gpgsign=false",
+      "-c",
+      "core.fsmonitor=false",
+      "-c",
+      "core.autocrlf=false",
+      ...args,
+    ],
+    { cwd: opts.cwd, env },
+  );
+}
+
+function createTempGitRepo(): string {
+  const dir = mkdtempSync(join(tmpdir(), "ship-pub-test-"));
+  tempDirs.push(dir);
+  runFixtureGit(["init", "--initial-branch=main", dir]);
+  runFixtureGit(["-C", dir, "config", "user.name", "Ship Test"]);
+  runFixtureGit(["-C", dir, "config", "user.email", "ship-test@example.com"]);
+  runFixtureGit(["-C", dir, "commit", "--allow-empty", "-m", "init"]);
   return dir;
 }
 
@@ -60,48 +109,93 @@ function writeRepoFile(repoDir: string, relPath: string, content: string): void 
   writeFileSync(full, content, "utf8");
 }
 
-function inspectRealGitIndexAndStatus(dir: string): {
+function splitBufferOnNul(buf: Uint8Array): Buffer[] {
+  const chunks: Buffer[] = [];
+  let start = 0;
+  for (let i = 0; i <= buf.length; i++) {
+    if (i !== buf.length && buf[i] !== 0) continue;
+    if (i > start) {
+      chunks.push(Buffer.from(buf.subarray(start, i)));
+    }
+    start = i + 1;
+  }
+  return chunks;
+}
+
+function sliceAfterSpaces(buf: Buffer, spaceCount: number): Buffer {
+  let seen = 0;
+  for (let i = 0; i < buf.length; i++) {
+    if (buf[i] === 0x20) {
+      seen += 1;
+      if (seen === spaceCount) {
+        return buf.subarray(i + 1);
+      }
+    }
+  }
+  return Buffer.alloc(0);
+}
+
+function inspectRealGitIndexAndStatus(
+  dir: string,
+  includeFiles?: readonly string[],
+): {
   changedFiles: string[];
   trackedIndexPaths: string[];
   stagedFiles: string[];
+  candidateCommitPaths: string[];
   directoryPaths: string[];
   fileFingerprints: Record<string, string>;
+  hasInvalidUtf8Paths: boolean;
 } {
-  const statusOut = execFileSync("git", ["-C", dir, "status", "--porcelain=v2", "-z", "-uall"], {
-    encoding: "utf8",
-  });
-  const tokens = statusOut.split("\0");
+  let invalidUtf8Count = 0;
+  const decodeOne = (pathBuf: Uint8Array): string | null => {
+    const res = decodeStrictUtf8NulPaths(pathBuf);
+    invalidUtf8Count += res.invalidCount;
+    return res.paths[0] ?? null;
+  };
+
+  const statusBuf = runFixtureGit(["-C", dir, "status", "--porcelain=v2", "-z", "-uall"]);
+  const statusChunks = splitBufferOnNul(statusBuf);
   const changed = new Set<string>();
-  for (let i = 0; i < tokens.length; i++) {
-    const tok = tokens[i]!;
-    if (!tok || tok.startsWith("# ")) continue;
-    if (tok.startsWith("? ")) {
-      const p = tok.slice(2);
+  for (let i = 0; i < statusChunks.length; i++) {
+    const tok = statusChunks[i]!;
+    if (tok.length === 0) continue;
+    if (tok[0] === 0x23 && tok[1] === 0x20) continue; // "# " header
+    if (tok[0] === 0x3f && tok[1] === 0x20) {
+      const p = decodeOne(tok.subarray(2));
       if (p) changed.add(p);
-    } else if (tok.startsWith("1 ")) {
-      const p = tok.split(" ").slice(8).join(" ");
+    } else if (tok[0] === 0x31 && tok[1] === 0x20) {
+      const p = decodeOne(sliceAfterSpaces(tok, 8));
       if (p) changed.add(p);
-    } else if (tok.startsWith("2 ")) {
-      const p = tok.split(" ").slice(9).join(" ");
+    } else if (tok[0] === 0x32 && tok[1] === 0x20) {
+      const p = decodeOne(sliceAfterSpaces(tok, 9));
       if (p) changed.add(p);
-      i += 1; // skip NUL-terminated origPath
-    } else if (tok.startsWith("u ")) {
-      const p = tok.split(" ").slice(10).join(" ");
+      i += 1; // origPath token
+      if (i < statusChunks.length) decodeOne(statusChunks[i]!);
+    } else if (tok[0] === 0x75 && tok[1] === 0x20) {
+      const p = decodeOne(sliceAfterSpaces(tok, 10));
       if (p) changed.add(p);
     }
   }
 
-  const trackedIndexPaths = execFileSync("git", ["-C", dir, "ls-files", "-z"], {
-    encoding: "utf8",
-  })
-    .split("\0")
-    .filter(Boolean);
+  const lsDecoded = decodeStrictUtf8NulPaths(runFixtureGit(["-C", dir, "ls-files", "-z"]));
+  invalidUtf8Count += lsDecoded.invalidCount;
+  const trackedIndexPaths = lsDecoded.paths;
 
-  const stagedFiles = execFileSync("git", ["-C", dir, "diff", "--cached", "--name-only", "-z"], {
-    encoding: "utf8",
-  })
-    .split("\0")
-    .filter(Boolean);
+  const stagedDecoded = decodeStrictUtf8NulPaths(
+    runFixtureGit([
+      "-C",
+      dir,
+      "diff",
+      "--cached",
+      "--no-renames",
+      "--ignore-submodules=none",
+      "--name-only",
+      "-z",
+    ]),
+  );
+  invalidUtf8Count += stagedDecoded.invalidCount;
+  const stagedFiles = stagedDecoded.paths;
 
   const changedFiles = [...changed];
   const directoryPaths: string[] = [];
@@ -127,12 +221,50 @@ function inspectRealGitIndexAndStatus(dir: string): {
     });
   }
 
+  const changedSet = new Set(changedFiles);
+  const dirSet = new Set(directoryPaths);
+  const toStageInCandidate =
+    includeFiles !== undefined
+      ? [...new Set(includeFiles.filter((p) => changedSet.has(p) && !dirSet.has(p)))]
+      : changedFiles.filter((p) => !dirSet.has(p));
+
+  const candDir = mkdtempSync(join(tmpdir(), "ship-cand-idx-"));
+  tempDirs.push(candDir);
+  const candIndex = join(candDir, "index");
+  const repoIndex = join(dir, ".git", "index");
+  if (existsSync(repoIndex)) {
+    copyFileSync(repoIndex, candIndex);
+  }
+  if (toStageInCandidate.length > 0 && invalidUtf8Count === 0) {
+    runFixtureGit(["--literal-pathspecs", "-C", dir, "add", "--", ...toStageInCandidate], {
+      extraEnv: { GIT_INDEX_FILE: candIndex },
+    });
+  }
+  const candDiffDecoded = decodeStrictUtf8NulPaths(
+    runFixtureGit(
+      [
+        "-C",
+        dir,
+        "diff",
+        "--cached",
+        "--no-renames",
+        "--ignore-submodules=none",
+        "--name-only",
+        "-z",
+      ],
+      { extraEnv: { GIT_INDEX_FILE: candIndex } },
+    ),
+  );
+  invalidUtf8Count += candDiffDecoded.invalidCount;
+
   return {
     changedFiles,
     trackedIndexPaths,
     stagedFiles,
+    candidateCommitPaths: candDiffDecoded.paths,
     directoryPaths,
     fileFingerprints,
+    hasInvalidUtf8Paths: invalidUtf8Count > 0,
   };
 }
 
@@ -224,6 +356,10 @@ function fingerprintsFor(files: readonly string[]): Record<string, string> {
 
 function basePreflightInput(overrides: Partial<PreflightInput> = {}): PreflightInput {
   const inspection = overrides.inspection ?? baseInspection();
+  const changedSet = new Set(inspection.changedFiles);
+  const defaultSelected = overrides.includeFiles
+    ? [...new Set(overrides.includeFiles.filter((p) => changedSet.has(p)))]
+    : [...inspection.changedFiles];
   return {
     inspection,
     remoteName: "origin",
@@ -238,6 +374,8 @@ function basePreflightInput(overrides: Partial<PreflightInput> = {}): PreflightI
     directoryPaths: overrides.directoryPaths ?? [],
     trackedIndexPaths: overrides.trackedIndexPaths ?? [],
     stagedFiles: overrides.stagedFiles ?? [],
+    candidateCommitPaths: overrides.candidateCommitPaths ?? defaultSelected,
+    hasInvalidUtf8Paths: overrides.hasInvalidUtf8Paths ?? false,
     ...overrides,
   };
 }
@@ -261,6 +399,8 @@ function baseContext(overrides: Partial<InspectPublishContextOutput> = {}): Insp
     directoryPaths: overrides.directoryPaths ?? [],
     trackedIndexPaths: overrides.trackedIndexPaths ?? [],
     stagedFiles: overrides.stagedFiles ?? [],
+    candidateCommitPaths: overrides.candidateCommitPaths ?? [...inspection.changedFiles],
+    hasInvalidUtf8Paths: overrides.hasInvalidUtf8Paths ?? false,
     ...overrides,
   };
 }
@@ -275,6 +415,7 @@ function defaultPublishOutput(overrides: Partial<PublishChangesOutput> = {}): Pu
     prNumber: 99,
     prUrl: "https://github.com/acme/demo/pull/99",
     prCreated: true,
+    errorCode: null,
     error: null,
     ...overrides,
   };
@@ -636,10 +777,9 @@ describe("preflight validation & guardrails", () => {
 
     // F3: Explicit default HTTPS :443 / SSH :22 ports match host-sanitized URLs while genuine transport/user/repo mismatches fail
     const realPortRepo = createTempGitRepo();
-    execFileSync("git", ["-C", realPortRepo, "remote", "add", "origin", "https://github.com:443/acme/demo.git"]);
-    const rawFromGit = execFileSync("git", ["-C", realPortRepo, "remote", "get-url", "--push", "--all", "origin"], {
-      encoding: "utf8",
-    })
+    runFixtureGit(["-C", realPortRepo, "remote", "add", "origin", "https://github.com:443/acme/demo.git"]);
+    const rawFromGit = runFixtureGit(["-C", realPortRepo, "remote", "get-url", "--push", "--all", "origin"])
+      .toString("utf8")
       .trim()
       .split("\n")
       .filter(Boolean);
@@ -1093,13 +1233,13 @@ describe("preflight validation & guardrails", () => {
     for (const indexFlag of ["--assume-unchanged", "--skip-worktree"] as const) {
       const repoDir = createTempGitRepo();
       writeRepoFile(repoDir, "foo/old.txt", "tracked descendant\n");
-      execFileSync("git", ["-C", repoDir, "add", "foo/old.txt"]);
-      execFileSync("git", ["-C", repoDir, "commit", "-m", "track foo/old.txt"]);
-      execFileSync("git", ["-C", repoDir, "update-index", indexFlag, "foo/old.txt"]);
+      runFixtureGit(["-C", repoDir, "add", "foo/old.txt"]);
+      runFixtureGit(["-C", repoDir, "commit", "-m", "track foo/old.txt"]);
+      runFixtureGit(["-C", repoDir, "update-index", indexFlag, "foo/old.txt"]);
       rmSync(join(repoDir, "foo"), { recursive: true, force: true });
       writeRepoFile(repoDir, "foo", "regular file replacing dir\n");
 
-      const realState = inspectRealGitIndexAndStatus(repoDir);
+      const realState = inspectRealGitIndexAndStatus(repoDir, ["foo"]);
       expect(realState.changedFiles).toEqual(["foo"]);
       expect(realState.trackedIndexPaths).toContain("foo/old.txt");
 
@@ -1110,6 +1250,8 @@ describe("preflight validation & guardrails", () => {
           directoryPaths: realState.directoryPaths,
           trackedIndexPaths: realState.trackedIndexPaths,
           stagedFiles: realState.stagedFiles,
+          candidateCommitPaths: realState.candidateCommitPaths,
+          hasInvalidUtf8Paths: realState.hasInvalidUtf8Paths,
           fileFingerprints: realState.fileFingerprints,
         }),
       );
@@ -1124,15 +1266,15 @@ describe("preflight validation & guardrails", () => {
     for (const hideAttr of [false, true]) {
       const repoDir = createTempGitRepo();
       writeRepoFile(repoDir, ".gitattributes", "*.txt text\n");
-      execFileSync("git", ["-C", repoDir, "add", ".gitattributes"]);
-      execFileSync("git", ["-C", repoDir, "commit", "-m", "track .gitattributes"]);
+      runFixtureGit(["-C", repoDir, "add", ".gitattributes"]);
+      runFixtureGit(["-C", repoDir, "commit", "-m", "track .gitattributes"]);
       if (hideAttr) {
-        execFileSync("git", ["-C", repoDir, "update-index", "--assume-unchanged", ".gitattributes"]);
+        runFixtureGit(["-C", repoDir, "update-index", "--assume-unchanged", ".gitattributes"]);
       }
       rmSync(join(repoDir, ".gitattributes"), { force: true });
       writeRepoFile(repoDir, ".gitattributes/new.txt", "nested file\n");
 
-      const realState = inspectRealGitIndexAndStatus(repoDir);
+      const realState = inspectRealGitIndexAndStatus(repoDir, [".gitattributes/new.txt"]);
       expect(realState.changedFiles).toContain(".gitattributes/new.txt");
       expect(realState.trackedIndexPaths).toContain(".gitattributes");
 
@@ -1143,6 +1285,8 @@ describe("preflight validation & guardrails", () => {
           directoryPaths: realState.directoryPaths,
           trackedIndexPaths: realState.trackedIndexPaths,
           stagedFiles: realState.stagedFiles,
+          candidateCommitPaths: realState.candidateCommitPaths,
+          hasInvalidUtf8Paths: realState.hasInvalidUtf8Paths,
           fileFingerprints: realState.fileFingerprints,
         }),
       );
@@ -1158,9 +1302,9 @@ describe("preflight validation & guardrails", () => {
       const repoDir = createTempGitRepo();
       writeRepoFile(repoDir, "a.ts", "export const a = 1;\n");
       writeRepoFile(repoDir, "b.ts", "export const b = 2;\n");
-      execFileSync("git", ["-C", repoDir, "add", "a.ts"]);
+      runFixtureGit(["-C", repoDir, "add", "a.ts"]);
 
-      const realState = inspectRealGitIndexAndStatus(repoDir);
+      const realState = inspectRealGitIndexAndStatus(repoDir, ["b.ts"]);
       expect(realState.changedFiles).toEqual(expect.arrayContaining(["a.ts", "b.ts"]));
       expect(realState.stagedFiles).toEqual(["a.ts"]);
 
@@ -1171,6 +1315,8 @@ describe("preflight validation & guardrails", () => {
           directoryPaths: realState.directoryPaths,
           trackedIndexPaths: realState.trackedIndexPaths,
           stagedFiles: realState.stagedFiles,
+          candidateCommitPaths: realState.candidateCommitPaths,
+          hasInvalidUtf8Paths: realState.hasInvalidUtf8Paths,
           fileFingerprints: realState.fileFingerprints,
         }),
       );
@@ -1180,21 +1326,257 @@ describe("preflight validation & guardrails", () => {
         "a.ts",
       ]);
 
+      const bothState = inspectRealGitIndexAndStatus(repoDir, ["a.ts", "b.ts"]);
       const bothSelected = runPreflight(
         basePreflightInput({
-          inspection: baseInspection({ changedFiles: realState.changedFiles }),
+          inspection: baseInspection({ changedFiles: bothState.changedFiles }),
           includeFiles: ["a.ts", "b.ts"],
-          directoryPaths: realState.directoryPaths,
-          trackedIndexPaths: realState.trackedIndexPaths,
-          stagedFiles: realState.stagedFiles,
-          fileFingerprints: realState.fileFingerprints,
+          directoryPaths: bothState.directoryPaths,
+          trackedIndexPaths: bothState.trackedIndexPaths,
+          stagedFiles: bothState.stagedFiles,
+          candidateCommitPaths: bothState.candidateCommitPaths,
+          hasInvalidUtf8Paths: bothState.hasInvalidUtf8Paths,
+          fileFingerprints: bothState.fileFingerprints,
         }),
       );
       expect(bothSelected.ok).toBe(true);
       expect(bothSelected.plan?.expectedCommitPaths).toEqual(["a.ts", "b.ts"]);
     }
 
-    // F1: Untracked dir foo + case-sensitive Foo vs foo/child.txt still allowed; missing index arrays fail closed
+    // F1 (real Git R6): Staged rename `.gitattributes` -> `new.txt` exposes deletion via `--no-renames`
+    {
+      const repoDir = createTempGitRepo();
+      writeRepoFile(repoDir, ".gitattributes", "*.txt text\n");
+      runFixtureGit(["-C", repoDir, "add", ".gitattributes"]);
+      runFixtureGit(["-C", repoDir, "commit", "-m", "track .gitattributes"]);
+      runFixtureGit(["-C", repoDir, "mv", ".gitattributes", "new.txt"]);
+
+      const realState = inspectRealGitIndexAndStatus(repoDir, ["new.txt"]);
+      expect(realState.stagedFiles).toEqual(expect.arrayContaining([".gitattributes", "new.txt"]));
+
+      const renamePartialBlocked = runPreflight(
+        basePreflightInput({
+          inspection: baseInspection({ changedFiles: realState.changedFiles }),
+          includeFiles: ["new.txt"],
+          directoryPaths: realState.directoryPaths,
+          trackedIndexPaths: realState.trackedIndexPaths,
+          stagedFiles: realState.stagedFiles,
+          candidateCommitPaths: realState.candidateCommitPaths,
+          hasInvalidUtf8Paths: realState.hasInvalidUtf8Paths,
+          fileFingerprints: realState.fileFingerprints,
+        }),
+      );
+      expect(renamePartialBlocked.ok).toBe(false);
+      expect(renamePartialBlocked.blockers.map((b) => b.code)).toEqual(
+        expect.arrayContaining(["unselected_staged_files", "unexpected_commit_delta_paths"]),
+      );
+
+      const renameAllProtectedBlocked = runPreflight(
+        basePreflightInput({
+          inspection: baseInspection({ changedFiles: [".gitattributes", "new.txt"] }),
+          includeFiles: [".gitattributes", "new.txt"],
+          directoryPaths: realState.directoryPaths,
+          trackedIndexPaths: realState.trackedIndexPaths,
+          stagedFiles: realState.stagedFiles,
+          candidateCommitPaths: [".gitattributes", "new.txt"],
+          hasInvalidUtf8Paths: realState.hasInvalidUtf8Paths,
+          fileFingerprints: { ".gitattributes": "deleted", "new.txt": "sha256:new" },
+        }),
+      );
+      expect(renameAllProtectedBlocked.ok).toBe(false);
+      expect(renameAllProtectedBlocked.blockers.map((b) => b.code)).toContain("never_edit_path");
+    }
+
+    // F1 (real Git R6): Staged submodule deletion hidden by diff.ignoreSubmodules=all is caught via --ignore-submodules=none
+    {
+      const parentDir = createTempGitRepo();
+      const subDir = createTempGitRepo();
+      writeRepoFile(subDir, "README.md", "sub\n");
+      runFixtureGit(["-C", subDir, "add", "README.md"]);
+      runFixtureGit(["-C", subDir, "commit", "-m", "sub init"]);
+      const subSha = runFixtureGit(["-C", subDir, "rev-parse", "HEAD"]).toString("utf8").trim();
+
+      runFixtureGit([
+        "-C",
+        parentDir,
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        `160000,${subSha},vendor/sub`,
+      ]);
+      runFixtureGit(["-C", parentDir, "commit", "-m", "add submodule gitlink"]);
+      runFixtureGit(["-C", parentDir, "config", "diff.ignoreSubmodules", "all"]);
+      runFixtureGit(["-C", parentDir, "rm", "--cached", "-q", "vendor/sub"]);
+      writeRepoFile(parentDir, "src/app.ts", "export const ok = true;\n");
+
+      const realState = inspectRealGitIndexAndStatus(parentDir, ["src/app.ts"]);
+      expect(realState.stagedFiles).toContain("vendor/sub");
+      expect(realState.candidateCommitPaths).toContain("vendor/sub");
+
+      const subHiddenBlocked = runPreflight(
+        basePreflightInput({
+          inspection: baseInspection({ changedFiles: realState.changedFiles }),
+          includeFiles: ["src/app.ts"],
+          directoryPaths: realState.directoryPaths,
+          trackedIndexPaths: realState.trackedIndexPaths,
+          stagedFiles: realState.stagedFiles,
+          candidateCommitPaths: realState.candidateCommitPaths,
+          hasInvalidUtf8Paths: realState.hasInvalidUtf8Paths,
+          fileFingerprints: realState.fileFingerprints,
+        }),
+      );
+      expect(subHiddenBlocked.ok).toBe(false);
+      expect(subHiddenBlocked.blockers.map((b) => b.code)).toContain("unselected_staged_files");
+    }
+
+    // F1 (real Git R6): Non-UTF-8 byte paths fail closed without lossy U+FFFD collision
+    {
+      const badBufA = Buffer.from([0x66, 0x80]);
+      const badBufB = Buffer.from([0x66, 0xff]);
+      const directDecoded = decodeStrictUtf8NulPaths(
+        Buffer.concat([badBufA, Buffer.from([0]), badBufB, Buffer.from([0])]),
+      );
+      expect(directDecoded).toEqual({ ok: false, paths: [], invalidCount: 2 });
+
+      const repoDir = createTempGitRepo();
+      writeFileSync(Buffer.concat([Buffer.from(`${repoDir}/`), badBufA]), "bad a\n");
+      writeFileSync(Buffer.concat([Buffer.from(`${repoDir}/`), badBufB]), "bad b\n");
+
+      const realState = inspectRealGitIndexAndStatus(repoDir);
+      expect(realState.hasInvalidUtf8Paths).toBe(true);
+
+      const utf8Blocked = runPreflight(
+        basePreflightInput({
+          inspection: baseInspection({ changedFiles: ["src/index.ts"] }),
+          directoryPaths: realState.directoryPaths,
+          trackedIndexPaths: realState.trackedIndexPaths,
+          stagedFiles: realState.stagedFiles,
+          candidateCommitPaths: ["src/index.ts"],
+          hasInvalidUtf8Paths: realState.hasInvalidUtf8Paths,
+        }),
+      );
+      expect(utf8Blocked.ok).toBe(false);
+      expect(utf8Blocked.blockers.map((b) => b.code)).toContain("invalid_utf8_path");
+    }
+
+    // F3 (real Git R6): Git fixture helper isolates against inherited GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE/GIT_COMMON_DIR
+    {
+      const canaryRepo = createTempGitRepo();
+      writeRepoFile(canaryRepo, "canary.txt", "before\n");
+      runFixtureGit(["-C", canaryRepo, "add", "canary.txt"]);
+      runFixtureGit(["-C", canaryRepo, "commit", "-m", "canary init"]);
+      const canaryHeadBefore = runFixtureGit(["-C", canaryRepo, "rev-parse", "HEAD"]).toString("utf8").trim();
+      const canaryConfigBefore = readFileSync(join(canaryRepo, ".git", "config"), "utf8");
+
+      const savedEnv = {
+        GIT_DIR: process.env.GIT_DIR,
+        GIT_WORK_TREE: process.env.GIT_WORK_TREE,
+        GIT_INDEX_FILE: process.env.GIT_INDEX_FILE,
+        GIT_COMMON_DIR: process.env.GIT_COMMON_DIR,
+      };
+      let isolatedRepo = "";
+      try {
+        process.env.GIT_DIR = join(canaryRepo, ".git");
+        process.env.GIT_WORK_TREE = canaryRepo;
+        process.env.GIT_INDEX_FILE = join(canaryRepo, ".git", "index");
+        process.env.GIT_COMMON_DIR = join(canaryRepo, ".git");
+
+        isolatedRepo = createTempGitRepo();
+        writeRepoFile(isolatedRepo, "isolated.txt", "safe\n");
+        runFixtureGit(["-C", isolatedRepo, "add", "isolated.txt"]);
+        runFixtureGit(["-C", isolatedRepo, "commit", "-m", "isolated commit"]);
+        const isolatedState = inspectRealGitIndexAndStatus(isolatedRepo);
+        expect(isolatedState.trackedIndexPaths).toEqual(["isolated.txt"]);
+      } finally {
+        for (const [k, v] of Object.entries(savedEnv)) {
+          if (v === undefined) delete process.env[k];
+          else process.env[k] = v;
+        }
+      }
+
+      expect(existsSync(join(isolatedRepo, ".git"))).toBe(true);
+      const canaryHeadAfter = runFixtureGit(["-C", canaryRepo, "rev-parse", "HEAD"]).toString("utf8").trim();
+      const canaryConfigAfter = readFileSync(join(canaryRepo, ".git", "config"), "utf8");
+      expect(canaryHeadAfter).toBe(canaryHeadBefore);
+      expect(canaryConfigAfter).toBe(canaryConfigBefore);
+    }
+
+    // F4 (real Git R6): Candidate-index expectedCommitPaths tracks actual commit delta separately from filesToStage
+    {
+      const repoDir = createTempGitRepo();
+      writeRepoFile(repoDir, "a.ts", "export const a = 0;\n");
+      writeRepoFile(repoDir, "b.ts", "export const b = 0;\n");
+      runFixtureGit(["-C", repoDir, "add", "a.ts", "b.ts"]);
+      runFixtureGit(["-C", repoDir, "commit", "-m", "seed a and b"]);
+
+      // Stage an edit to a.ts, restore a.ts worktree copy to HEAD, and edit b.ts in worktree
+      writeRepoFile(repoDir, "a.ts", "export const a = 1;\n");
+      runFixtureGit(["-C", repoDir, "add", "a.ts"]);
+      writeRepoFile(repoDir, "a.ts", "export const a = 0;\n");
+      writeRepoFile(repoDir, "b.ts", "export const b = 2;\n");
+
+      const realState = inspectRealGitIndexAndStatus(repoDir, ["a.ts", "b.ts"]);
+      expect(realState.changedFiles).toEqual(expect.arrayContaining(["a.ts", "b.ts"]));
+      expect(realState.stagedFiles).toEqual(["a.ts"]);
+      expect(realState.candidateCommitPaths).toEqual(["b.ts"]);
+
+      const splitRes = runPreflight(
+        basePreflightInput({
+          inspection: baseInspection({ changedFiles: realState.changedFiles }),
+          includeFiles: ["a.ts", "b.ts"],
+          aheadCount: 0,
+          directoryPaths: realState.directoryPaths,
+          trackedIndexPaths: realState.trackedIndexPaths,
+          stagedFiles: realState.stagedFiles,
+          candidateCommitPaths: realState.candidateCommitPaths,
+          hasInvalidUtf8Paths: realState.hasInvalidUtf8Paths,
+          fileFingerprints: realState.fileFingerprints,
+        }),
+      );
+      expect(splitRes.ok).toBe(true);
+      expect(splitRes.plan?.filesToStage).toEqual(["a.ts", "b.ts"]);
+      expect(splitRes.plan?.expectedCommitPaths).toEqual(["b.ts"]);
+
+      // Executing the approved staging on the real repo yields the exact expected commit delta
+      runFixtureGit(["--literal-pathspecs", "-C", repoDir, "add", "--", ...splitRes.plan!.filesToStage]);
+      const actualDelta = decodeStrictUtf8NulPaths(
+        runFixtureGit([
+          "-C",
+          repoDir,
+          "diff",
+          "--cached",
+          "--no-renames",
+          "--ignore-submodules=none",
+          "--name-only",
+          "-z",
+        ]),
+      );
+      expect(actualDelta).toEqual({ ok: true, paths: ["b.ts"], invalidCount: 0 });
+    }
+
+    const emptyCandidateNothingToShip = runPreflight(
+      basePreflightInput({
+        inspection: baseInspection({ changedFiles: ["a.ts"] }),
+        includeFiles: ["a.ts"],
+        aheadCount: 0,
+        stagedFiles: ["a.ts"],
+        candidateCommitPaths: [],
+      }),
+    );
+    expect(emptyCandidateNothingToShip.ok).toBe(false);
+    expect(emptyCandidateNothingToShip.blockers.map((b) => b.code)).toContain("nothing_to_ship");
+
+    const unexpectedDeltaBlocked = runPreflight(
+      basePreflightInput({
+        inspection: baseInspection({ changedFiles: ["src/index.ts"] }),
+        includeFiles: ["src/index.ts"],
+        candidateCommitPaths: [".github/workflows/ci.yml"],
+      }),
+    );
+    expect(unexpectedDeltaBlocked.ok).toBe(false);
+    expect(unexpectedDeltaBlocked.blockers.map((b) => b.code)).toContain("unexpected_commit_delta_paths");
+
+    // F1 & F5: Untracked dir, case-sensitive coexistence, and strict element validation on malformed arrays
     const untrackedDirFile = runPreflight(
       basePreflightInput({
         inspection: baseInspection({ changedFiles: ["foo/child.txt"] }),
@@ -1217,14 +1599,21 @@ describe("preflight validation & guardrails", () => {
     );
     expect(caseSensitiveBothTracked.ok).toBe(true);
 
-    const missingIndexState = runPreflight(
-      basePreflightInput({
-        trackedIndexPaths: null as unknown as string[],
-        stagedFiles: undefined as unknown as string[],
-      }),
-    );
-    expect(missingIndexState.ok).toBe(false);
-    expect(missingIndexState.blockers.map((b) => b.code)).toContain("index_state_unavailable");
+    const sparsePaths = new Array<string>(2);
+    for (const badState of [
+      { trackedIndexPaths: null as unknown as string[] },
+      { stagedFiles: undefined as unknown as string[] },
+      { trackedIndexPaths: [null] as unknown as string[] },
+      { stagedFiles: [123] as unknown as string[] },
+      { candidateCommitPaths: [""] as unknown as string[] },
+      { directoryPaths: [null] as unknown as string[] },
+      { trackedIndexPaths: sparsePaths },
+      { hasInvalidUtf8Paths: "false" as unknown as boolean },
+    ]) {
+      const malformedRes = runPreflight(basePreflightInput(badState));
+      expect(malformedRes.ok).toBe(false);
+      expect(malformedRes.blockers.map((b) => b.code)).toContain("index_state_unavailable");
+    }
 
     // S4: Missing, empty, or prototype-inherited fileFingerprints block preflight; only staged entries enter expectedFileFingerprints
     const missingFp = runPreflight(
@@ -1524,7 +1913,7 @@ describe("runShipPublish orchestration & security invariants", () => {
       ts: 3000,
     });
 
-    // 7) Underlying publishChanges failure records publish.failed
+    // 7) Underlying publishChanges failure records allowlisted publish.failed without echoing raw error text
     const cliFail = makeDeps(store, {
       publishChanges: async (input) =>
         defaultPublishOutput({
@@ -1535,7 +1924,8 @@ describe("runShipPublish orchestration & security invariants", () => {
           prNumber: null,
           prUrl: null,
           prCreated: false,
-          error: "remote rejected push",
+          errorCode: "git_push_failed",
+          error: "remote rejected push\nPASSWORD=super-secret-value",
         }),
     });
     const failedRes = await runShipPublish(
@@ -1543,11 +1933,20 @@ describe("runShipPublish orchestration & security invariants", () => {
       cliFail.deps,
     );
     expect(failedRes.status).toBe("failed");
-    expect(store.listAudit({ limit: 1 })[0]).toMatchObject({
+    if (failedRes.status === "failed") {
+      expect(failedRes.publish.errorCode).toBe("git_push_failed");
+      expect(failedRes.publish.error).toBe("Git push failed.");
+    }
+    expect(JSON.stringify(failedRes)).not.toContain("super-secret-value");
+    expect(JSON.stringify(failedRes)).not.toContain("PASSWORD=");
+    const failAudit = store.listAudit({ limit: 1 })[0]!;
+    expect(failAudit).toMatchObject({
       action: "publish.failed",
       outcome: "error",
       ts: 4000,
     });
+    expect(failAudit.detailJson).not.toContain("super-secret-value");
+    expect(failAudit.detailJson).not.toContain("PASSWORD=");
   });
 
   it("scans outbound text for local secrets BEFORE dry-run/confirmation card and AGAIN after confirmation edits (S6)", async () => {
@@ -1973,13 +2372,15 @@ describe("runShipPublish orchestration & security invariants", () => {
     expect(portForwardSetup.publishCalls[0]?.expectedRemoteUrl).toBe(rawPortUrl);
   });
 
-  it("records publish.unknown_outcome with sanitized errors on rejected publishChanges and enforces monotonic dwell (F4, F5)", async () => {
+  it("records allowlisted errors without leaking credentials on failed/rejected publishChanges and enforces monotonic dwell (F2, F4, F5)", async () => {
     const store = createTestStore();
 
-    // F4: Rejected mutation records publish.unknown_outcome instead of losing terminal audit
+    // F2/F4: Rejected mutation uses fixed allowlisted message even when error carries multiline PASSWORD= or '@' password URL
     const disconnectedSetup = makeDeps(store, {
       publishChanges: async () => {
-        throw new Error("host RPC transport disconnected after push");
+        throw new Error(
+          "push failed\nPASSWORD=example-secret-value\nhttps://alice:p@ss@github.com/acme/demo.git",
+        );
       },
     });
     const unknownRes = await runShipPublish(
@@ -1988,47 +2389,129 @@ describe("runShipPublish orchestration & security invariants", () => {
     );
     expect(unknownRes).toMatchObject({
       status: "unknown",
-      reason: "Publish outcome unknown after mutation interruption: host RPC transport disconnected after push",
+      errorCode: "unknown_outcome",
+      reason: "Publish mutation was interrupted; outcome is unknown.",
     });
-    expect(store.listAudit({ limit: 1 })[0]).toMatchObject({
+    const serializedUnknown = JSON.stringify(unknownRes);
+    expect(serializedUnknown).not.toContain("PASSWORD");
+    expect(serializedUnknown).not.toContain("example-secret-value");
+    expect(serializedUnknown).not.toContain("p@ss");
+    expect(serializedUnknown).not.toContain("ss@");
+    const unknownAudit = store.listAudit({ limit: 1 })[0]!;
+    expect(unknownAudit).toMatchObject({
       action: "publish.unknown_outcome",
       outcome: "unknown",
       ts: 10_000,
     });
+    expect(unknownAudit.detailJson).not.toContain("PASSWORD");
+    expect(unknownAudit.detailJson).not.toContain("example-secret-value");
+    expect(unknownAudit.detailJson).not.toContain("p@ss");
+    expect(unknownAudit.detailJson).not.toContain("ss@");
 
-    // F4: Credentialed URLs and secret tokens in thrown error are redacted from both result and audit detail
-    const credErrSetup = makeDeps(store, {
+    // F2/F4: Known transport error codes map to allowlisted codes while discarding raw error.message
+    const resetSetup = makeDeps(store, {
       publishChanges: async () => {
-        throw new Error("fatal: push to https://alice:pass_secret_99@github.com/acme/demo.git interrupted");
+        const err = new Error("PASSWORD=secret") as Error & { code: string };
+        err.code = "ECONNRESET";
+        throw err;
       },
     });
-    const credErrRes = await runShipPublish(
+    const resetRes = await runShipPublish(
       { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => 20_000 },
-      credErrSetup.deps,
+      resetSetup.deps,
     );
-    expect(credErrRes.status).toBe("unknown");
-    expect(JSON.stringify(credErrRes)).not.toContain("pass_secret_99");
-    expect(JSON.stringify(credErrRes)).toContain("https://[redacted]@github.com/acme/demo.git");
-    const credAudit = store.listAudit({ limit: 1 })[0]!;
-    expect(credAudit.action).toBe("publish.unknown_outcome");
-    expect(credAudit.detailJson).not.toContain("pass_secret_99");
+    expect(resetRes).toMatchObject({
+      status: "unknown",
+      errorCode: "transport_disconnected",
+      reason: "Publish transport disconnected; outcome is unknown.",
+    });
+    expect(JSON.stringify(resetRes)).not.toContain("PASSWORD=secret");
+    expect(store.listAudit({ limit: 1 })[0]!.detailJson).not.toContain("PASSWORD=secret");
 
-    const awsKey = ["AKIA", "IOSFODNN7EXAMPLE"].join("");
-    const secretErrSetup = makeDeps(store, {
+    const timeoutSetup = makeDeps(store, {
       publishChanges: async () => {
-        throw new Error(`transport failed with ${awsKey}`);
+        const err = new Error("secret_token_timeout") as Error & { code: string };
+        err.code = "ETIMEDOUT";
+        throw err;
       },
     });
-    const secretErrRes = await runShipPublish(
-      { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => 30_000 },
-      secretErrSetup.deps,
+    const timeoutRes = await runShipPublish(
+      { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => 25_000 },
+      timeoutSetup.deps,
     );
-    expect(secretErrRes).toMatchObject({
+    expect(timeoutRes).toMatchObject({
       status: "unknown",
-      reason: "Publish outcome unknown after mutation interruption: error details redacted due to potential secret content",
+      errorCode: "timeout",
+      reason: "Publish operation timed out; outcome is unknown.",
     });
-    const secretAudit = store.listAudit({ limit: 1 })[0]!;
-    expect(secretAudit.detailJson).not.toContain(awsKey);
+    expect(JSON.stringify(timeoutRes)).not.toContain("secret_token_timeout");
+
+    // F2/F4: Returned publishChanges failure with unapproved errorCode, multiline PASSWORD=, '@' password, and extra props is stripped
+    const badReturnedSetup = makeDeps(store, {
+      publishChanges: async () =>
+        ({
+          ok: false,
+          branch: "evil/branch",
+          headSha: null,
+          committed: false,
+          pushed: false,
+          prNumber: null,
+          prUrl: null,
+          prCreated: false,
+          errorCode: "not_allowed" as never,
+          error: "PASSWORD=raw-leak\nhttps://u:p@ss@github.com/a/b",
+          rawStderr: "EXTRA=leak",
+        }) as unknown as PublishChangesOutput,
+    });
+    const badReturnedRes = await runShipPublish(
+      { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => 30_000 },
+      badReturnedSetup.deps,
+    );
+    expect(badReturnedRes.status).toBe("failed");
+    if (badReturnedRes.status === "failed") {
+      expect(badReturnedRes.publish.errorCode).toBe("mutation_failed");
+      expect(badReturnedRes.publish.error).toBe("Publish mutation failed.");
+      expect(badReturnedRes.publish.branch).toBe("feat/demo");
+      expect("rawStderr" in badReturnedRes.publish).toBe(false);
+    }
+    const serializedBadRet = JSON.stringify(badReturnedRes);
+    expect(serializedBadRet).not.toContain("PASSWORD=raw-leak");
+    expect(serializedBadRet).not.toContain("EXTRA=leak");
+    expect(serializedBadRet).not.toContain("p@ss");
+    const badRetAudit = store.listAudit({ limit: 1 })[0]!;
+    expect(badRetAudit.detailJson).not.toContain("PASSWORD=raw-leak");
+    expect(badRetAudit.detailJson).not.toContain("EXTRA=leak");
+    expect(PUBLISH_ERROR_CODES).toContain("mutation_failed");
+
+    // F4 (orchestration): includeFiles forwarded to inspectPublishContext and expectedCommitPaths passed separately from filesToStage
+    const seenIncludeFiles: Array<readonly string[] | undefined> = [];
+    const splitOrchSetup = makeDeps(store, {
+      inspectPublishContext: async ({ includeFiles }) => {
+        seenIncludeFiles.push(includeFiles);
+        return baseContext({
+          inspection: baseInspection({ changedFiles: ["a.ts", "b.ts"] }),
+          stagedFiles: ["a.ts"],
+          candidateCommitPaths: ["b.ts"],
+          fileFingerprints: fingerprintsFor(["a.ts", "b.ts"]),
+        });
+      },
+    });
+    const splitOrchRes = await runShipPublish(
+      {
+        hostId: "host_1",
+        root: "/tmp/repo",
+        includeFiles: ["a.ts", "b.ts"],
+        confirm: true,
+        nowMs: () => 35_000,
+      },
+      splitOrchSetup.deps,
+    );
+    expect(splitOrchRes.status).toBe("published");
+    expect(seenIncludeFiles).toEqual([["a.ts", "b.ts"]]);
+    expect(splitOrchSetup.publishCalls[0]).toMatchObject({
+      filesToStage: ["a.ts", "b.ts"],
+      expectedCommitPaths: ["b.ts"],
+    });
 
     // F5: Forward wall-clock jump does not satisfy dwell when monotonic clock barely advances
     let wallClock = 40_000;
