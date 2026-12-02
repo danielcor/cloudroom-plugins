@@ -14,7 +14,7 @@ export interface DecodedNulPathsResult {
   invalidCount: number;
 }
 
-const FATAL_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+const FATAL_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /**
  * Decode a NUL-delimited Git path buffer strictly as UTF-8. Non-UTF-8 byte
@@ -62,6 +62,8 @@ export interface PublishPlan {
    * `--no-renames --ignore-submodules=none --name-only -z` decoded strictly as UTF-8.
    */
   expectedCommitPaths: string[];
+  /** Exact Git tree OID (`git write-tree`) of the approved candidate commit tree, or `null` when no commit will be created. */
+  expectedTreeOid: string | null;
   expectedFileFingerprints: Record<string, string>;
   isPrivate: boolean;
   existingPr: PublishPlanExistingPr | null;
@@ -96,6 +98,8 @@ export interface PreflightInput {
   stagedFiles: readonly string[];
   /** Strict UTF-8 commit-delta paths computed in a disposable candidate index via `git diff --cached --no-renames --ignore-submodules=none --name-only -z`. */
   candidateCommitPaths: readonly string[];
+  /** Git tree OID (`git write-tree`) of the inspected candidate index whose diff was scanned, or `null` when no commit delta exists. */
+  candidateTreeOid: string | null;
   /** True when any raw `-z` Git path buffer from status, index, or candidate diff contained invalid UTF-8 bytes. */
   hasInvalidUtf8Paths: boolean;
   requestedBranch?: string;
@@ -596,18 +600,25 @@ export function runPreflight(input: PreflightInput): PreflightResult {
     });
   }
 
+  const candidateTreeOidShapeValid =
+    input.candidateTreeOid === null ||
+    (typeof input.candidateTreeOid === "string" &&
+      GIT_OID_RE.test(input.candidateTreeOid) &&
+      (!hasValidHeadSha || input.candidateTreeOid.length === inspection.headSha!.length));
+
   const indexStateValid =
     isValidRawPathArray(input.directoryPaths) &&
     isValidRawPathArray(input.trackedIndexPaths) &&
     isValidRawPathArray(input.stagedFiles) &&
     isValidRawPathArray(input.candidateCommitPaths) &&
+    candidateTreeOidShapeValid &&
     typeof input.hasInvalidUtf8Paths === "boolean";
 
   if (!indexStateValid) {
     blockers.push({
       code: "index_state_unavailable",
       message:
-        "Valid Git index state (directoryPaths, trackedIndexPaths, stagedFiles, candidateCommitPaths, and UTF-8 validity) is required for publish preflight.",
+        "Valid Git index state (directoryPaths, trackedIndexPaths, stagedFiles, candidateCommitPaths, candidateTreeOid, and UTF-8 validity) is required for publish preflight.",
     });
   } else if (input.hasInvalidUtf8Paths) {
     blockers.push({
@@ -640,6 +651,7 @@ export function runPreflight(input: PreflightInput): PreflightResult {
   }
 
   let expectedCommitPaths: string[] = [];
+  let expectedTreeOid: string | null = null;
 
   // Bidirectional index conflict & pre-staged contamination guards:
   // Staging a file must never implicitly remove unselected tracked descendants (D/F)
@@ -722,6 +734,14 @@ export function runPreflight(input: PreflightInput): PreflightResult {
       });
     }
 
+    if (expectedCommitPaths.length > 0 && input.candidateTreeOid === null) {
+      blockers.push({
+        code: "missing_candidate_tree_oid",
+        message: "Candidate Git tree OID (git write-tree) is required when committing staged paths.",
+      });
+    }
+    expectedTreeOid = expectedCommitPaths.length > 0 ? input.candidateTreeOid : null;
+
     if (expectedCommitPaths.length === 0 && input.aheadCount === 0 && !effectiveExistingPr) {
       blockers.push({
         code: "nothing_to_ship",
@@ -765,7 +785,8 @@ export function runPreflight(input: PreflightInput): PreflightResult {
     !repoMeta ||
     !inspection.headSha ||
     !inspection.branch ||
-    !targetBranch
+    !targetBranch ||
+    (expectedCommitPaths.length > 0 && expectedTreeOid === null)
   ) {
     return { ok: false, blockers, warnings, resolvedBaseBranch, plan: null };
   }
@@ -794,6 +815,7 @@ export function runPreflight(input: PreflightInput): PreflightResult {
       baseBranch: effectiveBase,
       filesToStage,
       expectedCommitPaths,
+      expectedTreeOid,
       expectedFileFingerprints,
       isPrivate: repoMeta.isPrivate,
       existingPr: safeExistingPr,

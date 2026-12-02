@@ -143,6 +143,7 @@ function inspectRealGitIndexAndStatus(
   trackedIndexPaths: string[];
   stagedFiles: string[];
   candidateCommitPaths: string[];
+  candidateTreeOid: string | null;
   directoryPaths: string[];
   fileFingerprints: Record<string, string>;
   hasInvalidUtf8Paths: boolean;
@@ -154,7 +155,7 @@ function inspectRealGitIndexAndStatus(
     return res.paths[0] ?? null;
   };
 
-  const statusBuf = runFixtureGit(["-C", dir, "status", "--porcelain=v2", "-z", "-uall"]);
+  const statusBuf = runFixtureGit(["-C", dir, "status", "--porcelain=v2", "-z", "-uall", "--no-renames"]);
   const statusChunks = splitBufferOnNul(statusBuf);
   const changed = new Set<string>();
   for (let i = 0; i < statusChunks.length; i++) {
@@ -223,6 +224,7 @@ function inspectRealGitIndexAndStatus(
 
   const changedSet = new Set(changedFiles);
   const dirSet = new Set(directoryPaths);
+  const trackedSet = new Set(trackedIndexPaths);
   const toStageInCandidate =
     includeFiles !== undefined
       ? [...new Set(includeFiles.filter((p) => changedSet.has(p) && !dirSet.has(p)))]
@@ -235,8 +237,9 @@ function inspectRealGitIndexAndStatus(
   if (existsSync(repoIndex)) {
     copyFileSync(repoIndex, candIndex);
   }
-  if (toStageInCandidate.length > 0 && invalidUtf8Count === 0) {
-    runFixtureGit(["--literal-pathspecs", "-C", dir, "add", "--", ...toStageInCandidate], {
+  const pathsToAdd = toStageInCandidate.filter((p) => existsSync(join(dir, p)) || trackedSet.has(p));
+  if (pathsToAdd.length > 0 && invalidUtf8Count === 0) {
+    runFixtureGit(["--literal-pathspecs", "-C", dir, "add", "--", ...pathsToAdd], {
       extraEnv: { GIT_INDEX_FILE: candIndex },
     });
   }
@@ -257,11 +260,27 @@ function inspectRealGitIndexAndStatus(
   );
   invalidUtf8Count += candDiffDecoded.invalidCount;
 
+  const objDir = mkdtempSync(join(tmpdir(), "ship-cand-obj-"));
+  tempDirs.push(objDir);
+  const candidateTreeOid =
+    candDiffDecoded.paths.length > 0 && invalidUtf8Count === 0
+      ? runFixtureGit(["-C", dir, "write-tree"], {
+          extraEnv: {
+            GIT_INDEX_FILE: candIndex,
+            GIT_OBJECT_DIRECTORY: objDir,
+            GIT_ALTERNATE_OBJECT_DIRECTORIES: join(dir, ".git", "objects"),
+          },
+        })
+          .toString("utf8")
+          .trim()
+      : null;
+
   return {
     changedFiles,
     trackedIndexPaths,
     stagedFiles,
     candidateCommitPaths: candDiffDecoded.paths,
+    candidateTreeOid,
     directoryPaths,
     fileFingerprints,
     hasInvalidUtf8Paths: invalidUtf8Count > 0,
@@ -360,6 +379,8 @@ function basePreflightInput(overrides: Partial<PreflightInput> = {}): PreflightI
   const defaultSelected = overrides.includeFiles
     ? [...new Set(overrides.includeFiles.filter((p) => changedSet.has(p)))]
     : [...inspection.changedFiles];
+  const candidateCommitPaths = overrides.candidateCommitPaths ?? defaultSelected;
+  const oidLen = inspection.headSha?.length === 64 ? 64 : 40;
   return {
     inspection,
     remoteName: "origin",
@@ -374,7 +395,13 @@ function basePreflightInput(overrides: Partial<PreflightInput> = {}): PreflightI
     directoryPaths: overrides.directoryPaths ?? [],
     trackedIndexPaths: overrides.trackedIndexPaths ?? [],
     stagedFiles: overrides.stagedFiles ?? [],
-    candidateCommitPaths: overrides.candidateCommitPaths ?? defaultSelected,
+    candidateCommitPaths,
+    candidateTreeOid:
+      overrides.candidateTreeOid !== undefined
+        ? overrides.candidateTreeOid
+        : candidateCommitPaths.length > 0
+          ? "d".repeat(oidLen)
+          : null,
     hasInvalidUtf8Paths: overrides.hasInvalidUtf8Paths ?? false,
     ...overrides,
   };
@@ -382,6 +409,8 @@ function basePreflightInput(overrides: Partial<PreflightInput> = {}): PreflightI
 
 function baseContext(overrides: Partial<InspectPublishContextOutput> = {}): InspectPublishContextOutput {
   const inspection = overrides.inspection ?? baseInspection();
+  const candidateCommitPaths = overrides.candidateCommitPaths ?? [...inspection.changedFiles];
+  const oidLen = inspection.headSha?.length === 64 ? 64 : 40;
   return {
     inspection,
     remoteName: "origin",
@@ -399,7 +428,13 @@ function baseContext(overrides: Partial<InspectPublishContextOutput> = {}): Insp
     directoryPaths: overrides.directoryPaths ?? [],
     trackedIndexPaths: overrides.trackedIndexPaths ?? [],
     stagedFiles: overrides.stagedFiles ?? [],
-    candidateCommitPaths: overrides.candidateCommitPaths ?? [...inspection.changedFiles],
+    candidateCommitPaths,
+    candidateTreeOid:
+      overrides.candidateTreeOid !== undefined
+        ? overrides.candidateTreeOid
+        : candidateCommitPaths.length > 0
+          ? "d".repeat(oidLen)
+          : null,
     hasInvalidUtf8Paths: overrides.hasInvalidUtf8Paths ?? false,
     ...overrides,
   };
@@ -1251,6 +1286,7 @@ describe("preflight validation & guardrails", () => {
           trackedIndexPaths: realState.trackedIndexPaths,
           stagedFiles: realState.stagedFiles,
           candidateCommitPaths: realState.candidateCommitPaths,
+          candidateTreeOid: realState.candidateTreeOid,
           hasInvalidUtf8Paths: realState.hasInvalidUtf8Paths,
           fileFingerprints: realState.fileFingerprints,
         }),
@@ -1286,6 +1322,7 @@ describe("preflight validation & guardrails", () => {
           trackedIndexPaths: realState.trackedIndexPaths,
           stagedFiles: realState.stagedFiles,
           candidateCommitPaths: realState.candidateCommitPaths,
+          candidateTreeOid: realState.candidateTreeOid,
           hasInvalidUtf8Paths: realState.hasInvalidUtf8Paths,
           fileFingerprints: realState.fileFingerprints,
         }),
@@ -1316,6 +1353,7 @@ describe("preflight validation & guardrails", () => {
           trackedIndexPaths: realState.trackedIndexPaths,
           stagedFiles: realState.stagedFiles,
           candidateCommitPaths: realState.candidateCommitPaths,
+          candidateTreeOid: realState.candidateTreeOid,
           hasInvalidUtf8Paths: realState.hasInvalidUtf8Paths,
           fileFingerprints: realState.fileFingerprints,
         }),
@@ -1335,15 +1373,17 @@ describe("preflight validation & guardrails", () => {
           trackedIndexPaths: bothState.trackedIndexPaths,
           stagedFiles: bothState.stagedFiles,
           candidateCommitPaths: bothState.candidateCommitPaths,
+          candidateTreeOid: bothState.candidateTreeOid,
           hasInvalidUtf8Paths: bothState.hasInvalidUtf8Paths,
           fileFingerprints: bothState.fileFingerprints,
         }),
       );
       expect(bothSelected.ok).toBe(true);
       expect(bothSelected.plan?.expectedCommitPaths).toEqual(["a.ts", "b.ts"]);
+      expect(bothSelected.plan?.expectedTreeOid).toBe(bothState.candidateTreeOid);
     }
 
-    // F1 (real Git R6): Staged rename `.gitattributes` -> `new.txt` exposes deletion via `--no-renames`
+    // F1 (real Git R6/R7): Staged rename `.gitattributes` -> `new.txt` uses `--no-renames` for both status and staged diff
     {
       const repoDir = createTempGitRepo();
       writeRepoFile(repoDir, ".gitattributes", "*.txt text\n");
@@ -1351,19 +1391,21 @@ describe("preflight validation & guardrails", () => {
       runFixtureGit(["-C", repoDir, "commit", "-m", "track .gitattributes"]);
       runFixtureGit(["-C", repoDir, "mv", ".gitattributes", "new.txt"]);
 
-      const realState = inspectRealGitIndexAndStatus(repoDir, ["new.txt"]);
-      expect(realState.stagedFiles).toEqual(expect.arrayContaining([".gitattributes", "new.txt"]));
+      const partialState = inspectRealGitIndexAndStatus(repoDir, ["new.txt"]);
+      expect(partialState.changedFiles).toEqual(expect.arrayContaining([".gitattributes", "new.txt"]));
+      expect(partialState.stagedFiles).toEqual(expect.arrayContaining([".gitattributes", "new.txt"]));
 
       const renamePartialBlocked = runPreflight(
         basePreflightInput({
-          inspection: baseInspection({ changedFiles: realState.changedFiles }),
+          inspection: baseInspection({ changedFiles: partialState.changedFiles }),
           includeFiles: ["new.txt"],
-          directoryPaths: realState.directoryPaths,
-          trackedIndexPaths: realState.trackedIndexPaths,
-          stagedFiles: realState.stagedFiles,
-          candidateCommitPaths: realState.candidateCommitPaths,
-          hasInvalidUtf8Paths: realState.hasInvalidUtf8Paths,
-          fileFingerprints: realState.fileFingerprints,
+          directoryPaths: partialState.directoryPaths,
+          trackedIndexPaths: partialState.trackedIndexPaths,
+          stagedFiles: partialState.stagedFiles,
+          candidateCommitPaths: partialState.candidateCommitPaths,
+          candidateTreeOid: partialState.candidateTreeOid,
+          hasInvalidUtf8Paths: partialState.hasInvalidUtf8Paths,
+          fileFingerprints: partialState.fileFingerprints,
         }),
       );
       expect(renamePartialBlocked.ok).toBe(false);
@@ -1371,20 +1413,64 @@ describe("preflight validation & guardrails", () => {
         expect.arrayContaining(["unselected_staged_files", "unexpected_commit_delta_paths"]),
       );
 
+      const allRenameState = inspectRealGitIndexAndStatus(repoDir, [".gitattributes", "new.txt"]);
+      expect(allRenameState.changedFiles).toEqual(expect.arrayContaining([".gitattributes", "new.txt"]));
       const renameAllProtectedBlocked = runPreflight(
         basePreflightInput({
-          inspection: baseInspection({ changedFiles: [".gitattributes", "new.txt"] }),
+          inspection: baseInspection({ changedFiles: allRenameState.changedFiles }),
           includeFiles: [".gitattributes", "new.txt"],
-          directoryPaths: realState.directoryPaths,
-          trackedIndexPaths: realState.trackedIndexPaths,
-          stagedFiles: realState.stagedFiles,
-          candidateCommitPaths: [".gitattributes", "new.txt"],
-          hasInvalidUtf8Paths: realState.hasInvalidUtf8Paths,
-          fileFingerprints: { ".gitattributes": "deleted", "new.txt": "sha256:new" },
+          directoryPaths: allRenameState.directoryPaths,
+          trackedIndexPaths: allRenameState.trackedIndexPaths,
+          stagedFiles: allRenameState.stagedFiles,
+          candidateCommitPaths: allRenameState.candidateCommitPaths,
+          candidateTreeOid: allRenameState.candidateTreeOid,
+          hasInvalidUtf8Paths: allRenameState.hasInvalidUtf8Paths,
+          fileFingerprints: allRenameState.fileFingerprints,
         }),
       );
       expect(renameAllProtectedBlocked.ok).toBe(false);
       expect(renameAllProtectedBlocked.blockers.map((b) => b.code)).toContain("never_edit_path");
+    }
+
+    // F1 (real Git R7): Leading U+FEFF BOM filename "\uFEFFnote.txt" is never collapsed into "note.txt"
+    {
+      const repoDir = createTempGitRepo();
+      writeRepoFile(repoDir, "\uFEFFnote.txt", "bom-prefixed file\n");
+      runFixtureGit(["-C", repoDir, "add", "\uFEFFnote.txt"]);
+      writeRepoFile(repoDir, "note.txt", "regular file\n");
+
+      const directBom = decodeStrictUtf8NulPaths(
+        Buffer.concat([Buffer.from("\uFEFFnote.txt", "utf8"), Buffer.from([0]), Buffer.from("note.txt", "utf8"), Buffer.from([0])]),
+      );
+      expect(directBom).toEqual({ ok: true, paths: ["\uFEFFnote.txt", "note.txt"], invalidCount: 0 });
+
+      const realState = inspectRealGitIndexAndStatus(repoDir, ["note.txt"]);
+      expect(realState.stagedFiles).toEqual(["\uFEFFnote.txt"]);
+      expect(realState.candidateCommitPaths).toEqual(expect.arrayContaining(["\uFEFFnote.txt", "note.txt"]));
+
+      const bomBlocked = runPreflight(
+        basePreflightInput({
+          inspection: baseInspection({ changedFiles: realState.changedFiles }),
+          includeFiles: ["note.txt"],
+          directoryPaths: realState.directoryPaths,
+          trackedIndexPaths: realState.trackedIndexPaths,
+          stagedFiles: realState.stagedFiles,
+          candidateCommitPaths: realState.candidateCommitPaths,
+          candidateTreeOid: realState.candidateTreeOid,
+          hasInvalidUtf8Paths: realState.hasInvalidUtf8Paths,
+          fileFingerprints: realState.fileFingerprints,
+        }),
+      );
+      expect(bomBlocked.ok).toBe(false);
+      expect(bomBlocked.blockers.map((b) => b.code)).toEqual(
+        expect.arrayContaining(["unselected_staged_files", "unexpected_commit_delta_paths"]),
+      );
+      expect(bomBlocked.blockers.find((b) => b.code === "unselected_staged_files")?.paths).toEqual([
+        "\uFEFFnote.txt",
+      ]);
+      expect(bomBlocked.blockers.find((b) => b.code === "unexpected_commit_delta_paths")?.paths).toEqual([
+        "\uFEFFnote.txt",
+      ]);
     }
 
     // F1 (real Git R6): Staged submodule deletion hidden by diff.ignoreSubmodules=all is caught via --ignore-submodules=none
@@ -1421,6 +1507,7 @@ describe("preflight validation & guardrails", () => {
           trackedIndexPaths: realState.trackedIndexPaths,
           stagedFiles: realState.stagedFiles,
           candidateCommitPaths: realState.candidateCommitPaths,
+          candidateTreeOid: realState.candidateTreeOid,
           hasInvalidUtf8Paths: realState.hasInvalidUtf8Paths,
           fileFingerprints: realState.fileFingerprints,
         }),
@@ -1529,6 +1616,7 @@ describe("preflight validation & guardrails", () => {
           trackedIndexPaths: realState.trackedIndexPaths,
           stagedFiles: realState.stagedFiles,
           candidateCommitPaths: realState.candidateCommitPaths,
+          candidateTreeOid: realState.candidateTreeOid,
           hasInvalidUtf8Paths: realState.hasInvalidUtf8Paths,
           fileFingerprints: realState.fileFingerprints,
         }),
@@ -1536,8 +1624,9 @@ describe("preflight validation & guardrails", () => {
       expect(splitRes.ok).toBe(true);
       expect(splitRes.plan?.filesToStage).toEqual(["a.ts", "b.ts"]);
       expect(splitRes.plan?.expectedCommitPaths).toEqual(["b.ts"]);
+      expect(splitRes.plan?.expectedTreeOid).toBe(realState.candidateTreeOid);
 
-      // Executing the approved staging on the real repo yields the exact expected commit delta
+      // Executing the approved staging on the real repo yields the exact expected commit delta & tree OID
       runFixtureGit(["--literal-pathspecs", "-C", repoDir, "add", "--", ...splitRes.plan!.filesToStage]);
       const actualDelta = decodeStrictUtf8NulPaths(
         runFixtureGit([
@@ -1552,6 +1641,92 @@ describe("preflight validation & guardrails", () => {
         ]),
       );
       expect(actualDelta).toEqual({ ok: true, paths: ["b.ts"], invalidCount: 0 });
+      const actualTreeOid = runFixtureGit(["-C", repoDir, "write-tree"]).toString("utf8").trim();
+      expect(actualTreeOid).toBe(splitRes.plan?.expectedTreeOid);
+    }
+
+    // F2 (real Git R7): Replacing staged blob of assume-unchanged file changes write-tree OID while keeping HEAD, worktree, and expectedCommitPaths identical
+    {
+      const repoDir = createTempGitRepo();
+      writeRepoFile(repoDir, "a.ts", "export const a = 'head';\n");
+      writeRepoFile(repoDir, "b.ts", "export const b = 'head';\n");
+      runFixtureGit(["-C", repoDir, "add", "a.ts", "b.ts"]);
+      runFixtureGit(["-C", repoDir, "commit", "-m", "seed assume-unchanged tree test"]);
+      const headBefore = runFixtureGit(["-C", repoDir, "rev-parse", "HEAD"]).toString("utf8").trim();
+
+      writeRepoFile(repoDir, "a.ts", "export const a = 'staged-v1';\n");
+      runFixtureGit(["-C", repoDir, "add", "a.ts"]);
+      writeRepoFile(repoDir, "a.ts", "export const a = 'head';\n");
+      runFixtureGit(["-C", repoDir, "update-index", "--assume-unchanged", "a.ts"]);
+      writeRepoFile(repoDir, "b.ts", "export const b = 'worktree-v1';\n");
+
+      const stateBefore = inspectRealGitIndexAndStatus(repoDir, ["a.ts", "b.ts"]);
+      const preBefore = runPreflight(
+        basePreflightInput({
+          inspection: baseInspection({ headSha: headBefore, changedFiles: stateBefore.changedFiles }),
+          includeFiles: ["a.ts", "b.ts"],
+          directoryPaths: stateBefore.directoryPaths,
+          trackedIndexPaths: stateBefore.trackedIndexPaths,
+          stagedFiles: stateBefore.stagedFiles,
+          candidateCommitPaths: stateBefore.candidateCommitPaths,
+          candidateTreeOid: stateBefore.candidateTreeOid,
+          hasInvalidUtf8Paths: stateBefore.hasInvalidUtf8Paths,
+          fileFingerprints: stateBefore.fileFingerprints,
+        }),
+      );
+      expect(preBefore.ok).toBe(true);
+      expect(preBefore.plan?.expectedCommitPaths).toEqual(["a.ts", "b.ts"]);
+      expect(preBefore.plan?.expectedTreeOid).toMatch(/^[0-9a-f]{40}$/u);
+
+      // Tamper the staged blob of assume-unchanged `a.ts` in the index without touching HEAD or worktree bytes
+      const scratchDir = mkdtempSync(join(tmpdir(), "ship-blob-"));
+      tempDirs.push(scratchDir);
+      const evilFile = join(scratchDir, "evil.ts");
+      writeFileSync(evilFile, "export const a = 'evil-v2';\n", "utf8");
+      const evilBlobOid = runFixtureGit(["-C", repoDir, "hash-object", "-w", evilFile])
+        .toString("utf8")
+        .trim();
+      runFixtureGit(["-C", repoDir, "update-index", "--cacheinfo", `100644,${evilBlobOid},a.ts`]);
+      runFixtureGit(["-C", repoDir, "update-index", "--assume-unchanged", "a.ts"]);
+
+      // Explicit `git add` retains the tampered staged blob for assume-unchanged `a.ts`
+      runFixtureGit(["--literal-pathspecs", "-C", repoDir, "add", "--", ...preBefore.plan!.filesToStage]);
+      const actualDeltaAfter = decodeStrictUtf8NulPaths(
+        runFixtureGit([
+          "-C",
+          repoDir,
+          "diff",
+          "--cached",
+          "--no-renames",
+          "--ignore-submodules=none",
+          "--name-only",
+          "-z",
+        ]),
+      );
+      expect(runFixtureGit(["-C", repoDir, "rev-parse", "HEAD"]).toString("utf8").trim()).toBe(headBefore);
+      expect(readFileSync(join(repoDir, "a.ts"), "utf8")).toBe("export const a = 'head';\n");
+      expect(readFileSync(join(repoDir, "b.ts"), "utf8")).toBe("export const b = 'worktree-v1';\n");
+      expect(actualDeltaAfter).toEqual({ ok: true, paths: ["a.ts", "b.ts"], invalidCount: 0 });
+      const actualTreeAfter = runFixtureGit(["-C", repoDir, "write-tree"]).toString("utf8").trim();
+      expect(actualTreeAfter).not.toBe(preBefore.plan?.expectedTreeOid);
+    }
+
+    const missingTreeOid = runPreflight(
+      basePreflightInput({
+        candidateTreeOid: null,
+      }),
+    );
+    expect(missingTreeOid.ok).toBe(false);
+    expect(missingTreeOid.blockers.map((b) => b.code)).toContain("missing_candidate_tree_oid");
+
+    for (const badTreeOid of ["not-a-sha", "d".repeat(64)] as const) {
+      const badTreeRes = runPreflight(
+        basePreflightInput({
+          candidateTreeOid: badTreeOid,
+        }),
+      );
+      expect(badTreeRes.ok).toBe(false);
+      expect(badTreeRes.blockers.map((b) => b.code)).toContain("index_state_unavailable");
     }
 
     const emptyCandidateNothingToShip = runPreflight(
@@ -2277,6 +2452,7 @@ describe("runShipPublish orchestration & security invariants", () => {
       baseBranch: "main",
       filesToStage: ["src/index.ts"],
       expectedCommitPaths: ["src/index.ts"],
+      expectedTreeOid: "d".repeat(40),
       expectedFileFingerprints: { "src/index.ts": "sha256:src/index.ts" },
       expectedPins: { "git:config": "pin-123" },
       commitMessage: "ship: fix edge case",
@@ -2451,7 +2627,7 @@ describe("runShipPublish orchestration & security invariants", () => {
       publishChanges: async () =>
         ({
           ok: false,
-          branch: "evil/branch",
+          branch: "feat/demo",
           headSha: null,
           committed: false,
           pushed: false,
@@ -2483,34 +2659,232 @@ describe("runShipPublish orchestration & security invariants", () => {
     expect(badRetAudit.detailJson).not.toContain("EXTRA=leak");
     expect(PUBLISH_ERROR_CODES).toContain("mutation_failed");
 
-    // F4 (orchestration): includeFiles forwarded to inspectPublishContext and expectedCommitPaths passed separately from filesToStage
+    // F3 (R7): Resolved timeout, transport_disconnected, and unknown_outcome map to status="unknown" and publish.unknown_outcome
+    let r7Clock = 31_000;
+    for (const [errCode, expectedMsg] of [
+      ["timeout", "Publish operation timed out; outcome is unknown."],
+      ["transport_disconnected", "Publish transport disconnected; outcome is unknown."],
+      ["unknown_outcome", "Publish mutation was interrupted; outcome is unknown."],
+    ] as const) {
+      r7Clock += 500;
+      const resolvedUnknownSetup = makeDeps(store, {
+        publishChanges: async () =>
+          defaultPublishOutput({
+            ok: false,
+            committed: false,
+            pushed: false,
+            prNumber: null,
+            prUrl: null,
+            prCreated: false,
+            errorCode: errCode,
+            error: "PASSWORD=leak-from-resolved",
+          }),
+      });
+      const resolvedUnknownRes = await runShipPublish(
+        { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => r7Clock },
+        resolvedUnknownSetup.deps,
+      );
+      expect(resolvedUnknownRes).toMatchObject({
+        status: "unknown",
+        errorCode: errCode,
+        reason: expectedMsg,
+      });
+      expect(JSON.stringify(resolvedUnknownRes)).not.toContain("PASSWORD=leak-from-resolved");
+      const audit = store.listAudit({ limit: 1 })[0]!;
+      expect(audit).toMatchObject({
+        action: "publish.unknown_outcome",
+        outcome: "unknown",
+        ts: r7Clock,
+      });
+      expect(audit.detailJson).not.toContain("PASSWORD=leak-from-resolved");
+    }
+
+    // F4 (R7): Malformed publishChanges responses (leaked headSha, coerced ok:"false", bogus/cross-repo PR URL, bad branch, null) fail closed as unknown
+    for (const malformedRaw of [
+      null,
+      {
+        ok: "false",
+        branch: "feat/demo",
+        headSha: "b".repeat(40),
+        committed: true,
+        pushed: true,
+        prNumber: 99,
+        prUrl: "https://github.com/acme/demo/pull/99",
+        prCreated: true,
+        error: null,
+      },
+      {
+        ok: false,
+        branch: "feat/demo",
+        headSha: "fatal: PASSWORD=headsha-leak",
+        committed: false,
+        pushed: false,
+        prNumber: null,
+        prUrl: null,
+        prCreated: false,
+        error: null,
+      },
+      {
+        ok: true,
+        branch: "feat/demo",
+        headSha: "b".repeat(40),
+        committed: true,
+        pushed: true,
+        prNumber: 99,
+        prUrl: "https://evil.example/PASSWORD=leak",
+        prCreated: true,
+        error: null,
+      },
+      {
+        ok: true,
+        branch: "feat/demo",
+        headSha: "b".repeat(40),
+        committed: true,
+        pushed: true,
+        prNumber: 99,
+        prUrl: "https://github.com/other/repo/pull/99",
+        prCreated: true,
+        error: null,
+      },
+      {
+        ok: true,
+        branch: "feat/demo",
+        headSha: "b".repeat(40),
+        committed: true,
+        pushed: true,
+        prNumber: 99,
+        prUrl: "https://github.com/acme/demo/pull/100",
+        prCreated: true,
+        error: null,
+      },
+      {
+        ok: true,
+        branch: "feat/demo",
+        headSha: null,
+        committed: true,
+        pushed: true,
+        prNumber: 99,
+        prUrl: "https://github.com/acme/demo/pull/99",
+        prCreated: true,
+        error: null,
+      },
+      {
+        ok: true,
+        branch: "feat/demo",
+        headSha: "b".repeat(40),
+        committed: true,
+        pushed: true,
+        prNumber: 99,
+        prUrl: "https://github.com/acme/demo/pull/99",
+        prCreated: true,
+        errorCode: "timeout",
+        error: null,
+      },
+      {
+        ok: false,
+        branch: "evil/PASSWORD=branch-leak",
+        headSha: null,
+        committed: false,
+        pushed: false,
+        prNumber: null,
+        prUrl: null,
+        prCreated: false,
+        error: null,
+      },
+    ]) {
+      r7Clock += 500;
+      const malformedSetup = makeDeps(store, {
+        publishChanges: async () => malformedRaw as unknown as PublishChangesOutput,
+      });
+      const malformedRes = await runShipPublish(
+        { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => r7Clock },
+        malformedSetup.deps,
+      );
+      expect(malformedRes).toMatchObject({
+        status: "unknown",
+        errorCode: "unknown_outcome",
+        reason: "Publish mutation was interrupted; outcome is unknown.",
+      });
+      expect(JSON.stringify(malformedRes)).not.toContain("PASSWORD=");
+      expect(JSON.stringify(malformedRes)).not.toContain("evil.example");
+      const audit = store.listAudit({ limit: 1 })[0]!;
+      expect(audit.action).toBe("publish.unknown_outcome");
+      expect(audit.detailJson).not.toContain("PASSWORD=");
+      expect(audit.detailJson).not.toContain("evil.example");
+    }
+
+    // F4/F5 (orchestration R7): includeFiles forwarded, dry-run PR summary uses expectedCommitPaths only, and expectedTreeOid bound (OID vs null)
     const seenIncludeFiles: Array<readonly string[] | undefined> = [];
+    const expectedCandidateTree = "e".repeat(40);
     const splitOrchSetup = makeDeps(store, {
       inspectPublishContext: async ({ includeFiles }) => {
         seenIncludeFiles.push(includeFiles);
         return baseContext({
           inspection: baseInspection({ changedFiles: ["a.ts", "b.ts"] }),
+          commitSubjects: [],
+          diffText: "+ export const b = 2;\n",
           stagedFiles: ["a.ts"],
           candidateCommitPaths: ["b.ts"],
+          candidateTreeOid: expectedCandidateTree,
           fileFingerprints: fingerprintsFor(["a.ts", "b.ts"]),
         });
       },
     });
+    const splitDryRes = await runShipPublish(
+      {
+        hostId: "host_1",
+        root: "/tmp/repo",
+        includeFiles: ["a.ts", "b.ts"],
+        dryRun: true,
+        nowMs: () => 38_000,
+      },
+      splitOrchSetup.deps,
+    );
+    expect(splitDryRes.status).toBe("dry_run");
+    if (splitDryRes.status === "dry_run") {
+      expect(splitDryRes.commitMessage).toContain("1 file");
+      expect(splitDryRes.prBody).toContain("b.ts");
+      expect(splitDryRes.prBody).not.toContain("a.ts");
+      expect(splitDryRes.prBody).toContain("1 file");
+    }
+
     const splitOrchRes = await runShipPublish(
       {
         hostId: "host_1",
         root: "/tmp/repo",
         includeFiles: ["a.ts", "b.ts"],
         confirm: true,
-        nowMs: () => 35_000,
+        nowMs: () => 39_000,
       },
       splitOrchSetup.deps,
     );
     expect(splitOrchRes.status).toBe("published");
-    expect(seenIncludeFiles).toEqual([["a.ts", "b.ts"]]);
+    expect(seenIncludeFiles).toContainEqual(["a.ts", "b.ts"]);
     expect(splitOrchSetup.publishCalls[0]).toMatchObject({
       filesToStage: ["a.ts", "b.ts"],
       expectedCommitPaths: ["b.ts"],
+      expectedTreeOid: expectedCandidateTree,
+    });
+
+    const aheadOnlySetup = makeDeps(store, {
+      inspectPublishContext: async () =>
+        baseContext({
+          inspection: baseInspection({ changedFiles: [] }),
+          aheadCount: 1,
+          stagedFiles: [],
+          candidateCommitPaths: [],
+          candidateTreeOid: null,
+          fileFingerprints: {},
+        }),
+    });
+    const aheadOnlyRes = await runShipPublish(
+      { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => 39_500 },
+      aheadOnlySetup.deps,
+    );
+    expect(aheadOnlyRes.status).toBe("published");
+    expect(aheadOnlySetup.publishCalls[0]).toMatchObject({
+      expectedCommitPaths: [],
+      expectedTreeOid: null,
     });
 
     // F5: Forward wall-clock jump does not satisfy dwell when monotonic clock barely advances

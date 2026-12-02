@@ -6,7 +6,7 @@ import type { PullRequestSummary, RepoMeta } from "../github/client.js";
 import { stripInvisible } from "../safety/never-edit.js";
 import { MAX_OUTBOUND_CHARS, validateCommitMessage } from "../safety/outbound-text.js";
 import { findSecrets } from "../safety/secrets.js";
-import { runPreflight, type PreflightIssue, type PreflightResult } from "./preflight.js";
+import { runPreflight, type PreflightIssue, type PreflightResult, type PublishPlan } from "./preflight.js";
 import { synthesizeCommitMessage, synthesizePrTexts } from "./pr-texts.js";
 
 export const CONFIRM_DWELL_MS = 3500;
@@ -17,6 +17,7 @@ export const PUBLISH_ERROR_CODES = [
   "branch_mismatch",
   "remote_mismatch",
   "fingerprint_mismatch",
+  "tree_oid_mismatch",
   "commit_delta_mismatch",
   "git_stage_failed",
   "git_commit_failed",
@@ -36,6 +37,7 @@ const PUBLISH_ERROR_MESSAGES: Readonly<Record<PublishErrorCode, string>> = {
   branch_mismatch: "Checked-out branch changed before mutation.",
   remote_mismatch: "Push remote destination changed before mutation.",
   fingerprint_mismatch: "Selected file contents changed before mutation.",
+  tree_oid_mismatch: "Staged commit tree did not match the inspected candidate tree.",
   commit_delta_mismatch: "Staged commit delta did not match the approved paths.",
   git_stage_failed: "Failed to stage approved files.",
   git_commit_failed: "Failed to create publish commit.",
@@ -46,6 +48,13 @@ const PUBLISH_ERROR_MESSAGES: Readonly<Record<PublishErrorCode, string>> = {
   mutation_failed: "Publish mutation failed.",
   unknown_outcome: "Publish mutation was interrupted; outcome is unknown.",
 };
+
+const UNKNOWN_OUTCOME_ERROR_CODES = new Set<PublishErrorCode>([
+  "timeout",
+  "transport_disconnected",
+  "unknown_outcome",
+]);
+const GIT_OID_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 
 const defaultMonotonicMs = (): number => performance.now();
 
@@ -74,6 +83,8 @@ export interface InspectPublishContextOutput {
   stagedFiles: string[];
   /** Strict UTF-8 commit-delta paths computed in a disposable candidate index after staging approved paths. */
   candidateCommitPaths: string[];
+  /** Git tree OID from `git write-tree` on the exact candidate index whose diff was scanned, or `null` when no commit delta exists. */
+  candidateTreeOid: string | null;
   /** True when any raw `-z` Git path output from status, index, or candidate diff contained invalid UTF-8 bytes. */
   hasInvalidUtf8Paths: boolean;
 }
@@ -94,6 +105,11 @@ export interface PublishChangesInput {
    * (distinct from `filesToStage` when staging restores or resolves pre-staged diffs).
    */
   expectedCommitPaths: string[];
+  /**
+   * Exact Git tree OID (`git write-tree`) required before committing, or `null` when
+   * `expectedCommitPaths` is empty; host must abort with `tree_oid_mismatch` if staging yields another tree.
+   */
+  expectedTreeOid: string | null;
   expectedFileFingerprints: Record<string, string>;
   /** Checkout tamper-detection pins captured prior to confirmation/mutation; host must re-verify inside mutation before using checkout state. */
   expectedPins: Record<string, string>;
@@ -145,6 +161,7 @@ export interface PublishConfirmPayload {
   createBranch: boolean;
   baseBranch: string;
   filesToStage: string[];
+  expectedCommitPaths: string[];
   aheadCount: number;
   existingPrNumber: number | null;
   existingPrUrl: string | null;
@@ -337,6 +354,154 @@ function classifyThrownMutationError(err: unknown): PublishErrorCode {
   return "unknown_outcome";
 }
 
+function isValidRepoPrUrl(url: string, repoSlug: string, expectedPrNumber: number | null): boolean {
+  if (!url || url !== url.trim() || TITLE_CTRL_RE.test(url) || stripInvisible(url) !== url) {
+    return false;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.hostname.toLowerCase() !== "github.com" ||
+    parsed.port !== "" ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    parsed.search !== "" ||
+    parsed.hash !== ""
+  ) {
+    return false;
+  }
+  const m = /^\/([^/]+)\/([^/]+)\/pull\/([1-9][0-9]*)$/u.exec(parsed.pathname);
+  if (!m) return false;
+  if (`${m[1]}/${m[2]}`.toLowerCase() !== repoSlug.toLowerCase()) return false;
+  const parsedPrNum = Number(m[3]);
+  if (!Number.isSafeInteger(parsedPrNum) || parsedPrNum <= 0) return false;
+  if (expectedPrNumber !== null && parsedPrNum !== expectedPrNumber) return false;
+  return true;
+}
+
+type ValidatedPublishProjection =
+  | { kind: "malformed" }
+  | { kind: "unknown"; errorCode: PublishErrorCode }
+  | { kind: "terminal"; publish: PublishChangesOutput; errorCode: PublishErrorCode | null };
+
+function validateAndProjectPublishOutput(raw: unknown, plan: PublishPlan): ValidatedPublishProjection {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return { kind: "malformed" };
+  }
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.ok !== "boolean" ||
+    typeof obj.committed !== "boolean" ||
+    typeof obj.pushed !== "boolean" ||
+    typeof obj.prCreated !== "boolean"
+  ) {
+    return { kind: "malformed" };
+  }
+  if (typeof obj.branch !== "string") {
+    return { kind: "malformed" };
+  }
+  const branchValid = obj.ok
+    ? obj.branch === plan.targetBranch
+    : obj.branch === plan.targetBranch || obj.branch === plan.expectedCurrentBranch;
+  if (!branchValid) {
+    return { kind: "malformed" };
+  }
+
+  let headSha: string | null = null;
+  if (obj.headSha === null) {
+    if (obj.ok) return { kind: "malformed" };
+  } else if (
+    typeof obj.headSha === "string" &&
+    GIT_OID_RE.test(obj.headSha) &&
+    obj.headSha.length === plan.expectedHeadSha.length
+  ) {
+    headSha = obj.headSha;
+  } else {
+    return { kind: "malformed" };
+  }
+
+  let rawPrNumber: number | null = null;
+  if (obj.prNumber !== null) {
+    if (typeof obj.prNumber === "number" && Number.isSafeInteger(obj.prNumber) && obj.prNumber > 0) {
+      rawPrNumber = obj.prNumber;
+    } else {
+      return { kind: "malformed" };
+    }
+  }
+
+  let rawPrUrl: string | null = null;
+  if (obj.prUrl !== null) {
+    if (typeof obj.prUrl === "string" && isValidRepoPrUrl(obj.prUrl, plan.repoSlug, rawPrNumber)) {
+      rawPrUrl = obj.prUrl;
+    } else {
+      return { kind: "malformed" };
+    }
+  }
+
+  if (obj.error !== null && typeof obj.error !== "string") {
+    return { kind: "malformed" };
+  }
+  if (obj.errorCode !== undefined && obj.errorCode !== null && typeof obj.errorCode !== "string") {
+    return { kind: "malformed" };
+  }
+
+  if (obj.ok) {
+    if (obj.errorCode !== undefined && obj.errorCode !== null) {
+      return { kind: "malformed" };
+    }
+    const prNumber = rawPrNumber ?? (!obj.prCreated && plan.existingPr ? plan.existingPr.number : null);
+    const prUrl = rawPrUrl ?? (!obj.prCreated && plan.existingPr ? plan.existingPr.url : null);
+    if (obj.prCreated && (prNumber === null || prUrl === null)) {
+      return { kind: "malformed" };
+    }
+    if (prUrl !== null && !isValidRepoPrUrl(prUrl, plan.repoSlug, prNumber)) {
+      return { kind: "malformed" };
+    }
+    return {
+      kind: "terminal",
+      errorCode: null,
+      publish: {
+        ok: true,
+        branch: plan.targetBranch,
+        headSha,
+        committed: obj.committed,
+        pushed: obj.pushed,
+        prNumber,
+        prUrl,
+        prCreated: obj.prCreated,
+        errorCode: null,
+        error: null,
+      },
+    };
+  }
+
+  const errorCode = resolveAllowedErrorCode(obj.errorCode, "mutation_failed");
+  if (UNKNOWN_OUTCOME_ERROR_CODES.has(errorCode)) {
+    return { kind: "unknown", errorCode };
+  }
+  return {
+    kind: "terminal",
+    errorCode,
+    publish: {
+      ok: false,
+      branch: obj.branch,
+      headSha,
+      committed: obj.committed,
+      pushed: obj.pushed,
+      prNumber: rawPrNumber,
+      prUrl: rawPrUrl,
+      prCreated: obj.prCreated,
+      errorCode,
+      error: PUBLISH_ERROR_MESSAGES[errorCode],
+    },
+  };
+}
+
 /**
  * Deterministic publish orchestrator: resolves base/target context, runs preflight
  * guardrails, synthesizes commit/PR text, enforces mandatory local-secret scans before
@@ -386,6 +551,7 @@ export async function runShipPublish(
       trackedIndexPaths: context.trackedIndexPaths,
       stagedFiles: context.stagedFiles,
       candidateCommitPaths: context.candidateCommitPaths,
+      candidateTreeOid: context.candidateTreeOid,
       hasInvalidUtf8Paths: context.hasInvalidUtf8Paths,
       requestedBranch: opts.requestedBranch,
       baseBranch: opts.baseBranch,
@@ -475,7 +641,7 @@ export async function runShipPublish(
   const textSynth = synthesizePrTexts({
     branch: plan.targetBranch,
     commitSubjects: ctx.commitSubjects,
-    changedFiles: plan.filesToStage,
+    changedFiles: plan.expectedCommitPaths,
     diffText: ctx.diffText,
     titleHint: opts.titleHint,
     bodyHint: opts.bodyHint,
@@ -589,6 +755,7 @@ export async function runShipPublish(
       createBranch: plan.createBranch,
       baseBranch: plan.baseBranch,
       filesToStage: plan.filesToStage,
+      expectedCommitPaths: plan.expectedCommitPaths,
       aheadCount: plan.aheadCount,
       existingPrNumber: plan.existingPr?.number ?? null,
       existingPrUrl: plan.existingPr?.url ?? null,
@@ -612,7 +779,7 @@ export async function runShipPublish(
             : {};
         return {
           title: obj.approved === true ? `Approved push to ${plan.targetBranch}` : "Cancelled publish",
-          detail: `Repo: \`${plan.repoSlug}\` → \`${plan.baseBranch}\` (${plan.filesToStage.length} file(s) staged)`,
+          detail: `Repo: \`${plan.repoSlug}\` → \`${plan.baseBranch}\` (${plan.expectedCommitPaths.length} file(s) in commit)`,
         };
       },
     });
@@ -752,30 +919,7 @@ export async function runShipPublish(
     return { status: "rejected", preflight, reason };
   }
 
-  let rawPublish: PublishChangesOutput;
-  try {
-    rawPublish = await deps.publishChanges({
-      root: opts.root,
-      remote: plan.remote,
-      expectedRemoteUrl: plan.remoteUrl,
-      repoSlug: plan.repoSlug,
-      expectedCurrentBranch: plan.expectedCurrentBranch,
-      targetBranch: plan.targetBranch,
-      createBranch: plan.createBranch,
-      baseBranch: plan.baseBranch,
-      filesToStage: [...plan.filesToStage],
-      expectedCommitPaths: [...plan.expectedCommitPaths],
-      expectedFileFingerprints: cloneStringRecord(plan.expectedFileFingerprints),
-      expectedPins: cloneStringRecord(expectedPins),
-      commitMessage,
-      prTitle,
-      prBody,
-      draft,
-      createPr: plan.existingPr === null,
-      expectedHeadSha: plan.expectedHeadSha,
-    });
-  } catch (err) {
-    const errorCode = classifyThrownMutationError(err);
+  const recordUnknownOutcome = (errorCode: PublishErrorCode): ShipPublishResult => {
     const reason = PUBLISH_ERROR_MESSAGES[errorCode];
     deps.store.appendAudit({
       ts: nowMs(),
@@ -791,31 +935,44 @@ export async function runShipPublish(
       },
     });
     return { status: "unknown", preflight, errorCode, reason };
+  };
+
+  let rawPublish: PublishChangesOutput;
+  try {
+    rawPublish = await deps.publishChanges({
+      root: opts.root,
+      remote: plan.remote,
+      expectedRemoteUrl: plan.remoteUrl,
+      repoSlug: plan.repoSlug,
+      expectedCurrentBranch: plan.expectedCurrentBranch,
+      targetBranch: plan.targetBranch,
+      createBranch: plan.createBranch,
+      baseBranch: plan.baseBranch,
+      filesToStage: [...plan.filesToStage],
+      expectedCommitPaths: [...plan.expectedCommitPaths],
+      expectedTreeOid: plan.expectedTreeOid,
+      expectedFileFingerprints: cloneStringRecord(plan.expectedFileFingerprints),
+      expectedPins: cloneStringRecord(expectedPins),
+      commitMessage,
+      prTitle,
+      prBody,
+      draft,
+      createPr: plan.existingPr === null,
+      expectedHeadSha: plan.expectedHeadSha,
+    });
+  } catch (err) {
+    return recordUnknownOutcome(classifyThrownMutationError(err));
   }
 
-  const publishErrorCode: PublishErrorCode | null = rawPublish.ok
-    ? null
-    : resolveAllowedErrorCode(rawPublish.errorCode, "mutation_failed");
-  const safePublishError: string | null = publishErrorCode
-    ? PUBLISH_ERROR_MESSAGES[publishErrorCode]
-    : null;
+  const projected = validateAndProjectPublishOutput(rawPublish, plan);
+  if (projected.kind === "malformed") {
+    return recordUnknownOutcome("unknown_outcome");
+  }
+  if (projected.kind === "unknown") {
+    return recordUnknownOutcome(projected.errorCode);
+  }
 
-  const publish: PublishChangesOutput = {
-    ok: Boolean(rawPublish.ok),
-    branch: plan.targetBranch,
-    headSha: typeof rawPublish.headSha === "string" ? rawPublish.headSha : null,
-    committed: Boolean(rawPublish.committed),
-    pushed: Boolean(rawPublish.pushed),
-    prNumber: rawPublish.ok
-      ? (rawPublish.prNumber ?? (!rawPublish.prCreated && plan.existingPr ? plan.existingPr.number : null))
-      : null,
-    prUrl: rawPublish.ok
-      ? (rawPublish.prUrl ?? (!rawPublish.prCreated && plan.existingPr ? plan.existingPr.url : null))
-      : null,
-    prCreated: Boolean(rawPublish.prCreated),
-    errorCode: publishErrorCode,
-    error: safePublishError,
-  };
+  const { publish, errorCode: publishErrorCode } = projected;
 
   deps.store.appendAudit({
     ts: nowMs(),
@@ -828,7 +985,7 @@ export async function runShipPublish(
       headSha: publish.headSha,
       prNumber: publish.prNumber,
       prCreated: publish.prCreated,
-      ...(publishErrorCode ? { errorCode: publishErrorCode, error: safePublishError } : {}),
+      ...(publishErrorCode ? { errorCode: publishErrorCode, error: publish.error } : {}),
     },
   });
 
