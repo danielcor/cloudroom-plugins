@@ -102,7 +102,10 @@ export interface PublishChangesInput {
   expectedRemoteUrl: string;
   repoSlug: string;
   expectedCurrentBranch: string;
-  /** Checked-out target branch ref name. Host MUST push verified commit OID directly (`<verifiedCommitOid>:refs/heads/<targetBranch>`). */
+  /**
+   * Checked-out target branch ref name. Host MUST push the verified commit OID unambiguously
+   * (`<verifiedCommitOid>^{commit}:refs/heads/<targetBranch>`) after CAS-updating the local branch.
+   */
   targetBranch: string;
   createBranch: boolean;
   baseBranch: string;
@@ -114,12 +117,12 @@ export interface PublishChangesInput {
    */
   expectedCommitPaths: string[];
   /**
-   * Exact Git tree OID (`git write-tree`) bound from inspect → preflight → commit → push, or `null`
-   * when `expectedCommitPaths` is empty. When non-null, host MUST either commit directly from this
-   * verified tree (`git commit-tree <expectedTreeOid> -p <expectedHeadSha>`) or verify the created
-   * commit's exact tree (`git rev-parse <commit>^{tree} === expectedTreeOid`) and parent (`expectedHeadSha`)
-   * before pushing (aborting with `tree_oid_mismatch` otherwise), and push that exact commit OID
-   * (`<verifiedCommitOid>:refs/heads/<targetBranch>`).
+   * Exact Git tree OID (`git write-tree`) bound from inspect -> preflight -> commit -> push, or `null`
+   * when `expectedCommitPaths` is empty. When non-null, host MUST:
+   * 1. verify `HEAD` is symbolic ref `refs/heads/<expectedCurrentBranch>` at `<expectedHeadSha>` (aborting with `branch_mismatch`/`head_mismatch` otherwise),
+   * 2. commit from `<expectedTreeOid>` with parent `<expectedHeadSha>` (`git commit-tree <expectedTreeOid> -p <expectedHeadSha>`) or verify `<commit>^{tree} === expectedTreeOid` and parent `<expectedHeadSha>` (aborting with `tree_oid_mismatch` otherwise),
+   * 3. advance the local branch via compare-and-swap before pushing: when `createBranch === false`, `git update-ref refs/heads/<targetBranch> <verifiedCommitOid> <expectedHeadSha>` (aborting with `head_mismatch` on drift); when `createBranch === true`, CAS-create `refs/heads/<targetBranch>` from the all-zero OID and switch `HEAD` (`git symbolic-ref HEAD refs/heads/<targetBranch>`), keeping the checkout index aligned with `<expectedTreeOid>` so published changes are not left staged, and
+   * 4. push unambiguously using `<verifiedCommitOid>^{commit}:refs/heads/<targetBranch>`.
    */
   expectedTreeOid: string | null;
   expectedFileFingerprints: Record<string, string>;
@@ -130,7 +133,11 @@ export interface PublishChangesInput {
   prBody: string;
   draft: boolean;
   createPr: boolean;
-  /** Expected current HEAD OID (parent of any created commit, and exact commit OID pushed when not committing). */
+  /**
+   * Expected current HEAD OID (parent of any created commit, and exact commit OID pushed when not committing;
+   * when `expectedCommitPaths` is empty and `createBranch === true`, CAS-create `refs/heads/<targetBranch>` at `<expectedHeadSha>`,
+   * switch `HEAD`, and push `<expectedHeadSha>^{commit}:refs/heads/<targetBranch>`).
+   */
   expectedHeadSha: string;
 }
 
@@ -139,7 +146,7 @@ export interface PublishChangesOutput {
   branch: string;
   headSha: string | null;
   committed: boolean;
-  /** Verified tree OID (`<headSha>^{tree}`) of the created commit, or `null` when no commit was created or on failure. */
+  /** Verified tree OID (`<headSha>^{tree}`) of the created commit (`expectedTreeOid`), or `null` when `committed` is `false`. */
   committedTreeOid: string | null;
   pushed: boolean;
   prNumber: number | null;
@@ -495,14 +502,21 @@ function validateAndProjectPublishOutput(raw: unknown, plan: PublishPlan): Valid
     return { kind: "malformed" };
   }
 
+  const expectsCommit = plan.expectedCommitPaths.length > 0;
+  const expectsCreatePr = plan.existingPr === null;
+
   if (props.ok) {
-    if (rawErrorCode !== undefined && rawErrorCode !== null) {
+    if ((rawErrorCode !== undefined && rawErrorCode !== null) || props.error !== null) {
       return { kind: "malformed" };
     }
 
-    const expectsCommit = plan.expectedCommitPaths.length > 0;
-    const expectsPush = expectsCommit || plan.aheadCount > 0 || plan.createBranch;
-    const expectsCreatePr = plan.existingPr === null;
+    const remoteTipMatchesExpectedHead =
+      plan.existingPr !== null &&
+      !expectsCommit &&
+      !plan.createBranch &&
+      plan.existingPr.headRefOid !== null &&
+      plan.existingPr.headRefOid === plan.expectedHeadSha;
+    const expectsPush = !remoteTipMatchesExpectedHead;
 
     if (expectsCommit) {
       if (
@@ -570,6 +584,64 @@ function validateAndProjectPublishOutput(raw: unknown, plan: PublishPlan): Valid
   if (UNKNOWN_OUTCOME_ERROR_CODES.has(errorCode)) {
     return { kind: "unknown", errorCode };
   }
+
+  if ((props.committed || props.pushed || props.prCreated) && props.branch !== plan.targetBranch) {
+    return { kind: "malformed" };
+  }
+
+  if (props.committed) {
+    if (
+      !expectsCommit ||
+      headSha === null ||
+      headSha === plan.expectedHeadSha ||
+      committedTreeOid === null ||
+      committedTreeOid !== plan.expectedTreeOid
+    ) {
+      return { kind: "malformed" };
+    }
+  } else {
+    if (committedTreeOid !== null || (headSha !== null && headSha !== plan.expectedHeadSha)) {
+      return { kind: "malformed" };
+    }
+  }
+
+  if (props.pushed) {
+    if (expectsCommit) {
+      if (!props.committed) {
+        return { kind: "malformed" };
+      }
+    } else if (headSha !== plan.expectedHeadSha) {
+      return { kind: "malformed" };
+    }
+  }
+
+  let failedPrNumber: number | null = null;
+  let failedPrUrl: string | null = null;
+  if (props.prCreated) {
+    if (!expectsCreatePr || !props.pushed || rawPrNumber === null || canonicalPrUrl === null) {
+      return { kind: "malformed" };
+    }
+    failedPrNumber = rawPrNumber;
+    failedPrUrl = buildCanonicalPrUrl(plan.repoSlug, rawPrNumber);
+  } else if (expectsCreatePr) {
+    if (rawPrNumber !== null || props.prUrl !== null) {
+      return { kind: "malformed" };
+    }
+  } else {
+    const existingPrNumber = plan.existingPr!.number;
+    if (rawPrNumber !== null && rawPrNumber !== existingPrNumber) {
+      return { kind: "malformed" };
+    }
+    if (props.prUrl !== null) {
+      const prUrlCheck = validateAndCanonicalizePrUrl(props.prUrl, plan.repoSlug, existingPrNumber);
+      if (!prUrlCheck.ok) {
+        return { kind: "malformed" };
+      }
+      failedPrUrl = prUrlCheck.canonicalUrl;
+    }
+    failedPrNumber = rawPrNumber;
+  }
+
   return {
     kind: "terminal",
     errorCode,
@@ -580,8 +652,8 @@ function validateAndProjectPublishOutput(raw: unknown, plan: PublishPlan): Valid
       committed: props.committed,
       committedTreeOid,
       pushed: props.pushed,
-      prNumber: rawPrNumber,
-      prUrl: canonicalPrUrl,
+      prNumber: failedPrNumber,
+      prUrl: failedPrUrl,
       prCreated: props.prCreated,
       errorCode,
       error: PUBLISH_ERROR_MESSAGES[errorCode],
@@ -622,11 +694,14 @@ export async function runShipPublish(
       ...(opts.includeFiles !== undefined ? { includeFiles: [...opts.includeFiles] } : {}),
     });
 
-  const runPreflightWithContext = (context: InspectPublishContextOutput): PreflightResult =>
-    runPreflight({
+  const runPreflightWithContext = (
+    context: InspectPublishContextOutput,
+  ): { preflight: PreflightResult; verifiedPushRemoteUrl: string | null } => {
+    const rawPushRemoteUrl = context.rawPushRemoteUrl;
+    const preflight = runPreflight({
       inspection: context.inspection,
       remoteName: context.remoteName,
-      rawPushRemoteUrl: context.rawPushRemoteUrl,
+      rawPushRemoteUrl,
       pushUrlCount: context.pushUrlCount,
       repoMeta: context.repoMeta,
       existingPr: context.existingPr,
@@ -646,16 +721,21 @@ export async function runShipPublish(
       nonInteractive,
       allowPublicCommit: opts.allowPublicCommit,
     });
+    return {
+      preflight,
+      verifiedPushRemoteUrl: preflight.ok && preflight.plan ? rawPushRemoteUrl : null,
+    };
+  };
 
   let ctx = await inspectContextForBase();
-  let preflight = runPreflightWithContext(ctx);
+  let { preflight, verifiedPushRemoteUrl } = runPreflightWithContext(ctx);
 
   if (preflight.resolvedBaseBranch !== null && ctx.inspectedBaseBranch !== preflight.resolvedBaseBranch) {
     ctx = await inspectContextForBase(preflight.resolvedBaseBranch);
-    preflight = runPreflightWithContext(ctx);
+    ({ preflight, verifiedPushRemoteUrl } = runPreflightWithContext(ctx));
   }
 
-  if (!preflight.ok || !preflight.plan) {
+  if (!preflight.ok || !preflight.plan || verifiedPushRemoteUrl === null) {
     deps.store.appendAudit({
       ts: nowMs(),
       actor,
@@ -1029,7 +1109,7 @@ export async function runShipPublish(
     rawPublish = await deps.publishChanges({
       root: opts.root,
       remote: plan.remote,
-      expectedRemoteUrl: plan.remoteUrl,
+      expectedRemoteUrl: verifiedPushRemoteUrl,
       repoSlug: plan.repoSlug,
       expectedCurrentBranch: plan.expectedCurrentBranch,
       targetBranch: plan.targetBranch,

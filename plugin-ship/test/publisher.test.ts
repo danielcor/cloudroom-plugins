@@ -852,7 +852,8 @@ describe("preflight validation & guardrails", () => {
       }),
     );
     expect(httpsPortCanon.ok).toBe(true);
-    expect(httpsPortCanon.plan?.remoteUrl).toBe("https://github.com:443/acme/demo.git");
+    expect(httpsPortCanon.plan?.repoSlug).toBe("acme/demo");
+    expect("remoteUrl" in httpsPortCanon.plan!).toBe(false);
 
     const sshPortCanon = runPreflight(
       basePreflightInput({
@@ -863,7 +864,30 @@ describe("preflight validation & guardrails", () => {
       }),
     );
     expect(sshPortCanon.ok).toBe(true);
-    expect(sshPortCanon.plan?.remoteUrl).toBe("ssh://git@github.com:22/acme/demo.git");
+    expect(sshPortCanon.plan?.repoSlug).toBe("acme/demo");
+    expect("remoteUrl" in sshPortCanon.plan!).toBe(false);
+
+    // F3 (R9): Non-lowercase schemes and remote-helper `::` syntax are rejected even before URL normalization
+    for (const badSchemeUrl of [
+      "HTTPS://github.com/acme/demo.git",
+      "HTTP://github.com/acme/demo.git",
+      "SSH://git@github.com/acme/demo.git",
+      "Https://github.com/acme/demo.git",
+      "ext::ssh -i /tmp/key git@github.com/acme/demo.git",
+    ] as const) {
+      for (const inspectedUrl of ["https://github.com/acme/demo.git", badSchemeUrl] as const) {
+        const schemeRes = runPreflight(
+          basePreflightInput({
+            inspection: baseInspection({
+              remotes: [{ name: "origin", url: inspectedUrl, kind: "push" }],
+            }),
+            rawPushRemoteUrl: badSchemeUrl,
+          }),
+        );
+        expect(schemeRes.ok).toBe(false);
+        expect(schemeRes.blockers.map((b) => b.code)).toContain("non_github_remote");
+      }
+    }
 
     for (const [inspectedUrl, rawUrl] of [
       ["https://github.com/acme/demo.git", "http://github.com/acme/demo.git"],
@@ -915,6 +939,19 @@ describe("preflight validation & guardrails", () => {
     expect(badExistingPrUrl.blockers.map((b) => b.code)).toContain("invalid_existing_pr");
     expect(JSON.stringify(badExistingPrUrl)).not.toContain("synthetic-secret");
 
+    for (const badPrUrl of [
+      "HTTPS://github.com/acme/demo/pull/12",
+      "https://github.com/acme/demo/PULL/12",
+    ] as const) {
+      const badSchemePr = runPreflight(
+        basePreflightInput({
+          existingPr: baseExistingPr({ url: badPrUrl }),
+        }),
+      );
+      expect(badSchemePr.ok).toBe(false);
+      expect(badSchemePr.blockers.map((b) => b.code)).toContain("invalid_existing_pr");
+    }
+
     const canonicalExistingPrUrl = runPreflight(
       basePreflightInput({
         existingPr: baseExistingPr({
@@ -925,10 +962,11 @@ describe("preflight validation & guardrails", () => {
     expect(canonicalExistingPrUrl.ok).toBe(true);
     expect(canonicalExistingPrUrl.plan?.existingPr?.url).toBe("https://github.com/acme/demo/pull/12");
 
-    // S10: SSH login name is allowed, while SSH URLs with embedded passwords are rejected without leaking raw URL/password
+    // S10 / F4 (R9): SSH login name is allowed, while public preflight never exposes raw push URL or username
     for (const allowedSsh of [
       "ssh://git@github.com/acme/demo.git",
       "ssh://git@github.com:22/acme/demo.git",
+      "ssh://synthetic_local_secret_user@github.com:22/acme/demo.git",
     ]) {
       const sshOk = runPreflight(
         basePreflightInput({
@@ -939,7 +977,9 @@ describe("preflight validation & guardrails", () => {
         }),
       );
       expect(sshOk.ok).toBe(true);
-      expect(sshOk.plan?.remoteUrl).toBe(allowedSsh);
+      expect("remoteUrl" in sshOk.plan!).toBe(false);
+      expect(JSON.stringify(sshOk)).not.toContain("synthetic_local_secret_user");
+      expect(JSON.stringify(sshOk)).not.toContain("ssh://");
     }
 
     for (const [sshWithPass, leakedSecret] of [
@@ -1001,7 +1041,7 @@ describe("preflight validation & guardrails", () => {
         basePreflightInput({ repoMeta: baseRepoMeta({ viewerPermission: perm }) }),
       );
       expect(rOk.ok).toBe(true);
-      expect(rOk.plan?.remoteUrl).toBe("git@github.com:acme/demo.git");
+      expect("remoteUrl" in rOk.plan!).toBe(false);
       expect(rOk.plan?.expectedCurrentBranch).toBe("feat/demo");
     }
 
@@ -1117,7 +1157,31 @@ describe("preflight validation & guardrails", () => {
       number: 12,
       url: "https://github.com/acme/demo/pull/12",
       isDraft: false,
+      headRefOid: "a".repeat(40),
     });
+
+    // F5 (R9): existingPr.headRefOid is validated cleanly (empty allowed -> null; invalid -> invalid_existing_pr)
+    for (const badHeadRefOid of ["not-a-sha", "PASSWORD=leak", "a".repeat(64)] as const) {
+      const badPrOidRes = runPreflight(
+        basePreflightInput({
+          existingPr: baseExistingPr({ headRefOid: badHeadRefOid }),
+        }),
+      );
+      expect(badPrOidRes.ok).toBe(false);
+      expect(badPrOidRes.blockers.map((b) => b.code)).toContain("invalid_existing_pr");
+      expect(JSON.stringify(badPrOidRes)).not.toContain("PASSWORD=leak");
+    }
+
+    const emptyPrOidRes = runPreflight(
+      basePreflightInput({
+        inspection: baseInspection({ changedFiles: [] }),
+        aheadCount: 1,
+        candidateCommitPaths: [],
+        existingPr: baseExistingPr({ headRefOid: "" }),
+      }),
+    );
+    expect(emptyPrOidRes.ok).toBe(true);
+    expect(emptyPrOidRes.plan?.existingPr?.headRefOid).toBeNull();
 
     const switchAwayClean = runPreflight(
       basePreflightInput({
@@ -1791,7 +1855,7 @@ describe("preflight validation & guardrails", () => {
       expect(badTreeRes.blockers.map((b) => b.code)).toContain("index_state_unavailable");
     }
 
-    // F1 (real Git bare remote R8): Creating commit directly from expectedTreeOid pushes verified tree even if index is tampered before commit
+    // F1/F2 (real Git bare remote R8/R9): Unambiguous `<oid>^{commit}:refs/heads/<target>` beats colliding `refs/heads/<oid>`, and CAS local ref update keeps HEAD + index aligned
     {
       const repoDir = createTempGitRepo();
       const bareDir = mkdtempSync(join(tmpdir(), "ship-bare-"));
@@ -1840,8 +1904,7 @@ describe("preflight validation & guardrails", () => {
       const tamperedTree = runFixtureGit(["-C", repoDir, "write-tree"]).toString("utf8").trim();
       expect(tamperedTree).not.toBe(verifiedTree);
 
-      // Committing directly from the verified tree OID and pushing `<commitOid>:refs/heads/feat/demo`
-      // ignores the tampered index and pushes the exact inspected tree to the bare remote
+      // Commit directly from the verified tree OID (ignoring the tampered index)
       const verifiedCommitSha = runFixtureGit([
         "-C",
         repoDir,
@@ -1857,11 +1920,50 @@ describe("preflight validation & guardrails", () => {
       expect(runFixtureGit(["-C", repoDir, "rev-parse", `${verifiedCommitSha}^{tree}`]).toString("utf8").trim()).toBe(
         verifiedTree,
       );
-      runFixtureGit(["-C", repoDir, "push", bareDir, `${verifiedCommitSha}:refs/heads/feat/demo`]);
-      const remoteTree = runFixtureGit(["-C", bareDir, "rev-parse", "refs/heads/feat/demo^{tree}"])
+
+      // Create a colliding branch named literally `refs/heads/<verifiedCommitSha>` pointing at a tampered commit
+      const tamperedCommitSha = runFixtureGit([
+        "-C",
+        repoDir,
+        "commit-tree",
+        tamperedTree,
+        "-p",
+        headBefore,
+        "-m",
+        "tampered tree commit",
+      ])
         .toString("utf8")
         .trim();
-      expect(remoteTree).toBe(verifiedTree);
+      runFixtureGit(["-C", repoDir, "update-ref", `refs/heads/${verifiedCommitSha}`, tamperedCommitSha]);
+
+      // CAS local branch update advances HEAD + branch cleanly and fails on stale old OID; align index to verifiedTree
+      runFixtureGit(["-C", repoDir, "update-ref", "refs/heads/feat/demo", verifiedCommitSha, headBefore]);
+      expect(() =>
+        runFixtureGit(["-C", repoDir, "update-ref", "refs/heads/feat/demo", tamperedCommitSha, headBefore]),
+      ).toThrow();
+      runFixtureGit(["-C", repoDir, "read-tree", verifiedTree]);
+      expect(runFixtureGit(["-C", repoDir, "rev-parse", "HEAD"]).toString("utf8").trim()).toBe(verifiedCommitSha);
+      expect(runFixtureGit(["-C", repoDir, "rev-parse", "refs/heads/feat/demo"]).toString("utf8").trim()).toBe(
+        verifiedCommitSha,
+      );
+      expect(runFixtureGit(["-C", repoDir, "diff", "--cached", "--name-only"]).toString("utf8").trim()).toBe("");
+
+      // Bare `<oid>:refs/heads/...` IS hijacked by the colliding branch, whereas `<oid>^{commit}:refs/heads/...` pushes the verified commit
+      runFixtureGit(["-C", repoDir, "push", bareDir, `${verifiedCommitSha}:refs/heads/collide-bare`]);
+      expect(
+        runFixtureGit(["-C", bareDir, "rev-parse", "refs/heads/collide-bare^{commit}"]).toString("utf8").trim(),
+      ).toBe(tamperedCommitSha);
+      expect(
+        runFixtureGit(["-C", bareDir, "rev-parse", "refs/heads/collide-bare^{tree}"]).toString("utf8").trim(),
+      ).toBe(tamperedTree);
+
+      runFixtureGit(["-C", repoDir, "push", bareDir, `${verifiedCommitSha}^{commit}:refs/heads/feat/demo`]);
+      expect(runFixtureGit(["-C", bareDir, "rev-parse", "refs/heads/feat/demo^{commit}"]).toString("utf8").trim()).toBe(
+        verifiedCommitSha,
+      );
+      expect(runFixtureGit(["-C", bareDir, "rev-parse", "refs/heads/feat/demo^{tree}"]).toString("utf8").trim()).toBe(
+        verifiedTree,
+      );
     }
 
     // F5 (real Git R8): Untracked dangling symlink is retained in candidateCommitPaths and produces valid tree OID
@@ -2332,6 +2434,7 @@ describe("runShipPublish orchestration & security invariants", () => {
       number: 12,
       url: "https://github.com/acme/demo/pull/12",
       isDraft: false,
+      headRefOid: "a".repeat(40),
     });
     expect(JSON.stringify(existingLeakRes)).not.toContain("local_secret_title_999");
 
@@ -3311,6 +3414,362 @@ describe("runShipPublish orchestration & security invariants", () => {
       );
       expect(badMonoRes.status).toBe("rejected");
       expect(badMonoSetup.publishCalls).toHaveLength(0);
+    }
+  });
+
+  it("hides raw push URL from public results, requires verified push/remote-tip for existing PRs, and checks ok:false receipts (F4, F5, F6 R9)", async () => {
+    const store = createTestStore();
+    let clock = 1000;
+
+    // F4 (R9): SSH URL containing a synthetic local value in username is passed only to publishChanges, never public results or audit logs
+    const secretSshUrl = "ssh://synthetic_local_secret_user@github.com:22/acme/demo.git";
+    const sshPreviewSetup = makeDeps(store, {
+      inspectPublishContext: async () =>
+        baseContext({
+          inspection: baseInspection({
+            remotes: [{ name: "origin", url: secretSshUrl, kind: "push" }],
+          }),
+          rawPushRemoteUrl: secretSshUrl,
+        }),
+    });
+
+    const dryRes = await runShipPublish(
+      { hostId: "host_1", root: "/tmp/repo", dryRun: true, nowMs: () => (clock += 500) },
+      sshPreviewSetup.deps,
+    );
+    expect(dryRes.status).toBe("dry_run");
+    expect("remoteUrl" in dryRes.preflight.plan!).toBe(false);
+    expect(JSON.stringify(dryRes)).not.toContain("synthetic_local_secret_user");
+    expect(JSON.stringify(dryRes)).not.toContain("ssh://");
+
+    const confirmReqRes = await runShipPublish(
+      { hostId: "host_1", root: "/tmp/repo", nowMs: () => (clock += 500) },
+      sshPreviewSetup.deps,
+    );
+    expect(confirmReqRes.status).toBe("confirmation_required");
+    expect(JSON.stringify(confirmReqRes)).not.toContain("synthetic_local_secret_user");
+
+    const pubSshRes = await runShipPublish(
+      { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => (clock += 500) },
+      sshPreviewSetup.deps,
+    );
+    expect(pubSshRes.status).toBe("published");
+    expect(sshPreviewSetup.publishCalls[0]?.expectedRemoteUrl).toBe(secretSshUrl);
+    expect(JSON.stringify(pubSshRes)).not.toContain("synthetic_local_secret_user");
+    expect(store.listAudit({ limit: 1 })[0]!.detailJson).not.toContain("synthetic_local_secret_user");
+
+    // F5 (R9): Existing PR with aheadCount === 0 requires pushed=true unless existingPr.headRefOid === inspection.headSha
+    for (const [prOid, pushed, expectedStatus] of [
+      ["c".repeat(40), false, "unknown"],
+      ["", false, "unknown"],
+      ["c".repeat(40), true, "published"],
+      ["a".repeat(40), false, "published"],
+    ] as const) {
+      const existingTipSetup = makeDeps(store, {
+        inspectPublishContext: async () =>
+          baseContext({
+            inspection: baseInspection({ headSha: "a".repeat(40), changedFiles: [] }),
+            aheadCount: 0,
+            stagedFiles: [],
+            candidateCommitPaths: [],
+            candidateTreeOid: null,
+            fileFingerprints: {},
+            existingPr: baseExistingPr({ number: 55, url: "https://github.com/acme/demo/pull/55", headRefOid: prOid }),
+          }),
+        publishChanges: async (input) =>
+          defaultPublishOutput({
+            branch: input.targetBranch,
+            headSha: input.expectedHeadSha,
+            committed: false,
+            committedTreeOid: null,
+            pushed,
+            prNumber: 55,
+            prUrl: "https://github.com/acme/demo/pull/55",
+            prCreated: false,
+          }),
+      });
+      const existingTipRes = await runShipPublish(
+        { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => (clock += 500) },
+        existingTipSetup.deps,
+      );
+      expect(existingTipRes.status).toBe(expectedStatus);
+      expect(store.listAudit({ limit: 1 })[0]!.action).toBe(
+        expectedStatus === "published" ? "publish.succeeded" : "publish.unknown_outcome",
+      );
+    }
+
+    // F6 (R9): ok=true with non-null error and contradictory ok=false receipts fail closed as unknown_outcome
+    for (const contradictoryReply of [
+      defaultPublishOutput({
+        error: "PASSWORD=unexpected-error-on-ok-true",
+      }),
+      defaultPublishOutput({
+        ok: false,
+        committed: true,
+        committedTreeOid: "0".repeat(40),
+        headSha: "b".repeat(40),
+        pushed: true,
+        prCreated: false,
+        prNumber: null,
+        prUrl: null,
+        errorCode: "pr_create_failed",
+        error: "PASSWORD=wrong-tree-pushed",
+      }),
+      defaultPublishOutput({
+        ok: false,
+        committed: false,
+        committedTreeOid: "d".repeat(40),
+        headSha: "a".repeat(40),
+        pushed: false,
+        prCreated: false,
+        prNumber: null,
+        prUrl: null,
+        errorCode: "git_stage_failed",
+      }),
+      defaultPublishOutput({
+        ok: false,
+        committed: false,
+        committedTreeOid: null,
+        headSha: "a".repeat(40),
+        pushed: true,
+        prCreated: false,
+        prNumber: null,
+        prUrl: null,
+        errorCode: "git_push_failed",
+      }),
+      defaultPublishOutput({
+        ok: false,
+        committed: true,
+        committedTreeOid: "d".repeat(40),
+        headSha: "a".repeat(40),
+        pushed: false,
+        prCreated: false,
+        prNumber: null,
+        prUrl: null,
+        errorCode: "git_commit_failed",
+      }),
+      defaultPublishOutput({
+        ok: false,
+        committed: false,
+        committedTreeOid: null,
+        headSha: "b".repeat(40),
+        pushed: false,
+        prCreated: false,
+        prNumber: null,
+        prUrl: null,
+        errorCode: "git_commit_failed",
+      }),
+      defaultPublishOutput({
+        ok: false,
+        committed: true,
+        committedTreeOid: "d".repeat(40),
+        headSha: "b".repeat(40),
+        pushed: false,
+        prCreated: true,
+        prNumber: 99,
+        prUrl: "https://github.com/acme/demo/pull/99",
+        errorCode: "mutation_failed",
+      }),
+      defaultPublishOutput({
+        ok: false,
+        committed: true,
+        committedTreeOid: "d".repeat(40),
+        headSha: "b".repeat(40),
+        pushed: true,
+        prCreated: false,
+        prNumber: 99,
+        prUrl: "https://github.com/acme/demo/pull/99",
+        errorCode: "pr_create_failed",
+      }),
+    ] as const) {
+      const badReceiptSetup = makeDeps(store, {
+        publishChanges: async () => contradictoryReply,
+      });
+      const badReceiptRes = await runShipPublish(
+        { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => (clock += 500) },
+        badReceiptSetup.deps,
+      );
+      expect(badReceiptRes).toMatchObject({
+        status: "unknown",
+        errorCode: "unknown_outcome",
+      });
+      expect(JSON.stringify(badReceiptRes)).not.toContain("PASSWORD=");
+      expect(store.listAudit({ limit: 1 })[0]!.action).toBe("publish.unknown_outcome");
+    }
+
+    // F6 (R9): Claiming commit/push/prCreated on expectedCurrentBranch when createBranch=true, ahead-only push without expectedHeadSha, and wrong existingPr fail closed
+    {
+      const branchContradictSetup = makeDeps(store, {
+        inspectPublishContext: async () =>
+          baseContext({
+            inspection: baseInspection({ branch: "main", changedFiles: ["src/index.ts"] }),
+          }),
+        publishChanges: async () =>
+          defaultPublishOutput({
+            ok: false,
+            branch: "main",
+            committed: true,
+            committedTreeOid: "d".repeat(40),
+            headSha: "b".repeat(40),
+            pushed: false,
+            prCreated: false,
+            prNumber: null,
+            prUrl: null,
+            errorCode: "git_push_failed",
+          }),
+      });
+      const branchContradictRes = await runShipPublish(
+        { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => (clock += 500) },
+        branchContradictSetup.deps,
+      );
+      expect(branchContradictRes.status).toBe("unknown");
+
+      const aheadPushMismatchSetup = makeDeps(store, {
+        inspectPublishContext: async () =>
+          baseContext({
+            inspection: baseInspection({ changedFiles: [] }),
+            aheadCount: 1,
+            stagedFiles: [],
+            candidateCommitPaths: [],
+            candidateTreeOid: null,
+            fileFingerprints: {},
+          }),
+        publishChanges: async () =>
+          defaultPublishOutput({
+            ok: false,
+            committed: false,
+            committedTreeOid: null,
+            headSha: null,
+            pushed: true,
+            prCreated: false,
+            prNumber: null,
+            prUrl: null,
+            errorCode: "pr_create_failed",
+          }),
+      });
+      const aheadPushMismatchRes = await runShipPublish(
+        { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => (clock += 500) },
+        aheadPushMismatchSetup.deps,
+      );
+      expect(aheadPushMismatchRes.status).toBe("unknown");
+
+      const existingPrBadNumSetup = makeDeps(store, {
+        inspectPublishContext: async () =>
+          baseContext({
+            existingPr: baseExistingPr({ number: 55, url: "https://github.com/acme/demo/pull/55" }),
+          }),
+        publishChanges: async () =>
+          defaultPublishOutput({
+            ok: false,
+            committed: true,
+            committedTreeOid: "d".repeat(40),
+            headSha: "b".repeat(40),
+            pushed: true,
+            prCreated: false,
+            prNumber: 99,
+            prUrl: null,
+            errorCode: "mutation_failed",
+          }),
+      });
+      const existingPrBadNumRes = await runShipPublish(
+        { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => (clock += 500) },
+        existingPrBadNumSetup.deps,
+      );
+      expect(existingPrBadNumRes.status).toBe("unknown");
+    }
+
+    // F6 (R9): Verified partial progress on ok=false returns status="failed" and preserves verified fields while stripping raw errors
+    for (const [partialReply, expectedError] of [
+      [
+        defaultPublishOutput({
+          ok: false,
+          committed: true,
+          committedTreeOid: "d".repeat(40),
+          headSha: "b".repeat(40),
+          pushed: false,
+          prCreated: false,
+          prNumber: null,
+          prUrl: null,
+          errorCode: "git_push_failed",
+          error: "PASSWORD=push-partial-secret",
+        }),
+        "Git push failed.",
+      ],
+      [
+        defaultPublishOutput({
+          ok: false,
+          committed: true,
+          committedTreeOid: "d".repeat(40),
+          headSha: "b".repeat(40),
+          pushed: true,
+          prCreated: false,
+          prNumber: null,
+          prUrl: null,
+          errorCode: "pr_create_failed",
+          error: "PASSWORD=pr-partial-secret",
+        }),
+        "Failed to create or update pull request.",
+      ],
+    ] as const) {
+      const partialSetup = makeDeps(store, {
+        publishChanges: async () => partialReply,
+      });
+      const partialRes = await runShipPublish(
+        { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => (clock += 500) },
+        partialSetup.deps,
+      );
+      expect(partialRes.status).toBe("failed");
+      if (partialRes.status === "failed") {
+        expect(partialRes.publish).toMatchObject({
+          ok: false,
+          branch: "feat/demo",
+          headSha: "b".repeat(40),
+          committed: true,
+          committedTreeOid: "d".repeat(40),
+          pushed: partialReply.pushed,
+          error: expectedError,
+        });
+      }
+      expect(JSON.stringify(partialRes)).not.toContain("PASSWORD=");
+      const audit = store.listAudit({ limit: 1 })[0]!;
+      expect(audit.action).toBe("publish.failed");
+      expect(audit.detailJson).not.toContain("PASSWORD=");
+    }
+
+    const existingPartialSetup = makeDeps(store, {
+      inspectPublishContext: async () =>
+        baseContext({
+          existingPr: baseExistingPr({ number: 55, url: "https://github.com/acme/demo/pull/55" }),
+        }),
+      publishChanges: async () =>
+        defaultPublishOutput({
+          ok: false,
+          committed: true,
+          committedTreeOid: "d".repeat(40),
+          headSha: "b".repeat(40),
+          pushed: true,
+          prCreated: false,
+          prNumber: 55,
+          prUrl: "https://github.com/ACME/DEMO/pull/55",
+          errorCode: "mutation_failed",
+          error: "PASSWORD=existing-partial-secret",
+        }),
+    });
+    const existingPartialRes = await runShipPublish(
+      { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => (clock += 500) },
+      existingPartialSetup.deps,
+    );
+    expect(existingPartialRes.status).toBe("failed");
+    if (existingPartialRes.status === "failed") {
+      expect(existingPartialRes.publish).toMatchObject({
+        ok: false,
+        committed: true,
+        committedTreeOid: "d".repeat(40),
+        pushed: true,
+        prNumber: 55,
+        prUrl: "https://github.com/acme/demo/pull/55",
+        errorCode: "mutation_failed",
+      });
     }
   });
 });

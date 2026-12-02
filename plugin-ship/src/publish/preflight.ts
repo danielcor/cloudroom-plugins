@@ -44,16 +44,13 @@ export interface PublishPlanExistingPr {
   number: number;
   url: string;
   isDraft: boolean;
+  /** Verified remote head commit OID of the existing PR, or `null` when unavailable. */
+  headRefOid: string | null;
 }
 
 export interface PublishPlan {
   repoSlug: string;
   remote: string;
-  /**
-   * Verified raw effective push URL strictly reserved for `PublishChangesInput.expectedRemoteUrl`;
-   * never display in previews or audit logs.
-   */
-  remoteUrl: string;
   expectedCurrentBranch: string;
   targetBranch: string;
   createBranch: boolean;
@@ -189,7 +186,7 @@ export function validateAndCanonicalizePrUrl(
   if (/[\\?%#]/u.test(url)) {
     return { ok: false };
   }
-  const match = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/([1-9][0-9]*)$/iu.exec(url);
+  const match = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/([1-9][0-9]*)$/u.exec(url);
   if (!match) {
     return { ok: false };
   }
@@ -216,18 +213,24 @@ export function validateAndCanonicalizePrUrl(
 }
 
 function hasCleanRawRemotePath(trimmed: string): boolean {
-  if (!trimmed || REF_CTRL_RE.test(trimmed) || /\s/u.test(trimmed) || stripInvisible(trimmed) !== trimmed) {
+  if (
+    !trimmed ||
+    trimmed.includes("::") ||
+    REF_CTRL_RE.test(trimmed) ||
+    /\s/u.test(trimmed) ||
+    stripInvisible(trimmed) !== trimmed
+  ) {
     return false;
   }
   if (/[\\?%#]/u.test(trimmed)) {
     return false;
   }
-  if (!/^(?:https?|ssh):\/\//iu.test(trimmed)) {
-    const scpMatch = /^(?:[A-Za-z0-9._-]+@)?github\.com:([^/\\?#\s]+)\/([^/\\?#\s]+?)\/?$/iu.exec(trimmed);
+  if (!trimmed.includes("://")) {
+    const scpMatch = /^(?:[A-Za-z0-9._-]+@)?github\.com:([^/\\?#\s:]+)\/([^/\\?#\s]+?)\/?$/iu.exec(trimmed);
     if (!scpMatch) return false;
     return scpMatch[1] !== "." && scpMatch[1] !== ".." && scpMatch[2] !== "." && scpMatch[2] !== "..";
   }
-  const urlMatch = /^(?:https?|ssh):\/\/[^/?#\\]+(\/[^?#\\]*)$/iu.exec(trimmed);
+  const urlMatch = /^(?:https|http|ssh):\/\/[^/?#\\]+(\/[^?#\\]*)$/u.exec(trimmed);
   if (!urlMatch) return false;
   const rawPath = urlMatch[1]!;
   const pathMatch = /^\/([^/]+)\/([^/]+)\/?$/u.exec(rawPath);
@@ -248,8 +251,9 @@ function canonicalizeGitHubDestination(rawUrl: string): CanonicalGitHubDestinati
   const parsedRemote = parseGitHubRemoteUrl(trimmed);
   if (!parsedRemote) return null;
 
-  const scpMatch = /^(?:([A-Za-z0-9._-]+)@)?github\.com:/iu.exec(trimmed);
-  if (scpMatch) {
+  if (!trimmed.includes("://")) {
+    const scpMatch = /^(?:([A-Za-z0-9._-]+)@)?github\.com:/iu.exec(trimmed);
+    if (!scpMatch) return null;
     return {
       transport: "scp",
       sshUser: scpMatch[1] ?? "",
@@ -257,6 +261,10 @@ function canonicalizeGitHubDestination(rawUrl: string): CanonicalGitHubDestinati
       port: 22,
       slugLower: parsedRemote.slug.toLowerCase(),
     };
+  }
+
+  if (!/^(?:https|http|ssh):\/\//u.test(trimmed)) {
+    return null;
   }
 
   try {
@@ -598,17 +606,27 @@ export function runPreflight(input: PreflightInput): PreflightResult {
     });
   }
 
+  let safeExistingPrHeadRefOid: string | null = null;
   if (effectiveExistingPr && repoMeta) {
+    const rawHeadRefOid = effectiveExistingPr.headRefOid;
+    const headRefOidEmpty = rawHeadRefOid === "";
+    const headRefOidValid =
+      typeof rawHeadRefOid === "string" &&
+      GIT_OID_RE.test(rawHeadRefOid) &&
+      (!hasValidHeadSha || rawHeadRefOid.length === inspection.headSha!.length);
     if (
       !Number.isSafeInteger(effectiveExistingPr.number) ||
       effectiveExistingPr.number <= 0 ||
       typeof effectiveExistingPr.isDraft !== "boolean" ||
+      (!headRefOidEmpty && !headRefOidValid) ||
       !validateAndCanonicalizePrUrl(effectiveExistingPr.url, repoMeta.slug, effectiveExistingPr.number).ok
     ) {
       blockers.push({
         code: "invalid_existing_pr",
-        message: "Existing pull request metadata contains an invalid number or URL.",
+        message: "Existing pull request metadata contains an invalid number, head SHA, or URL.",
       });
+    } else if (headRefOidValid) {
+      safeExistingPrHeadRefOid = rawHeadRefOid;
     }
   }
 
@@ -891,6 +909,7 @@ export function runPreflight(input: PreflightInput): PreflightResult {
           number: effectiveExistingPr.number,
           url: buildCanonicalPrUrl(repoMeta.slug, effectiveExistingPr.number),
           isDraft: effectiveExistingPr.isDraft,
+          headRefOid: safeExistingPrHeadRefOid,
         }
       : null;
 
@@ -902,7 +921,6 @@ export function runPreflight(input: PreflightInput): PreflightResult {
     plan: {
       repoSlug: repoMeta.slug,
       remote: input.remoteName,
-      remoteUrl: verifiedPushUrl,
       expectedCurrentBranch: inspection.branch,
       targetBranch,
       createBranch,
