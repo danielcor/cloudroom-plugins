@@ -56,11 +56,25 @@ const PUBLISH_ERROR_MESSAGES: Readonly<Record<PublishErrorCode, string>> = {
   unknown_outcome: "Publish mutation was interrupted; outcome is unknown.",
 };
 
-const UNKNOWN_OUTCOME_ERROR_CODES = new Set<PublishErrorCode>([
-  "timeout",
-  "transport_disconnected",
-  "unknown_outcome",
-]);
+type PublishErrorPhase = "unknown" | "pre_commit" | "push" | "pr_create" | "any";
+
+const PUBLISH_ERROR_PHASES: Readonly<Record<PublishErrorCode, PublishErrorPhase>> = {
+  pin_drift: "pre_commit",
+  head_mismatch: "pre_commit",
+  branch_mismatch: "pre_commit",
+  remote_mismatch: "pre_commit",
+  fingerprint_mismatch: "pre_commit",
+  tree_oid_mismatch: "pre_commit",
+  commit_delta_mismatch: "pre_commit",
+  git_stage_failed: "pre_commit",
+  git_commit_failed: "pre_commit",
+  git_push_failed: "push",
+  pr_create_failed: "pr_create",
+  transport_disconnected: "unknown",
+  timeout: "unknown",
+  mutation_failed: "any",
+  unknown_outcome: "unknown",
+};
 const GIT_OID_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 
 const defaultMonotonicMs = (): number => performance.now();
@@ -103,8 +117,13 @@ export interface PublishChangesInput {
   repoSlug: string;
   expectedCurrentBranch: string;
   /**
-   * Checked-out target branch ref name. Host MUST push the verified commit OID unambiguously
-   * (`<verifiedCommitOid>^{commit}:refs/heads/<targetBranch>`) after CAS-updating the local branch.
+   * Checked-out target branch ref name. Host MUST couple local branch creation/update, symbolic `HEAD`
+   * checks, and checkout index verification in an atomic `git update-ref` transaction (`--stdin -z` deref
+   * mode when `createBranch === false`; `--no-deref --stdin -z` with `symref-update` when `createBranch === true`,
+   * failing closed if Git lacks `symref-update`), then push unambiguously using
+   * `<targetOid>^{commit}:refs/heads/<targetBranch>`. When skipping push (`pushed: false`) on an existing PR
+   * with no commit delta, host MUST live-verify remote `refs/heads/<targetBranch>` inside mutation and return
+   * the observed OID in `PublishChangesOutput.remoteHeadSha` (pushing or failing with `git_push_failed` if drifted).
    */
   targetBranch: string;
   createBranch: boolean;
@@ -119,10 +138,24 @@ export interface PublishChangesInput {
   /**
    * Exact Git tree OID (`git write-tree`) bound from inspect -> preflight -> commit -> push, or `null`
    * when `expectedCommitPaths` is empty. When non-null, host MUST:
-   * 1. verify `HEAD` is symbolic ref `refs/heads/<expectedCurrentBranch>` at `<expectedHeadSha>` (aborting with `branch_mismatch`/`head_mismatch` otherwise),
-   * 2. commit from `<expectedTreeOid>` with parent `<expectedHeadSha>` (`git commit-tree <expectedTreeOid> -p <expectedHeadSha>`) or verify `<commit>^{tree} === expectedTreeOid` and parent `<expectedHeadSha>` (aborting with `tree_oid_mismatch` otherwise),
-   * 3. advance the local branch via compare-and-swap before pushing: when `createBranch === false`, `git update-ref refs/heads/<targetBranch> <verifiedCommitOid> <expectedHeadSha>` (aborting with `head_mismatch` on drift); when `createBranch === true`, CAS-create `refs/heads/<targetBranch>` from the all-zero OID and switch `HEAD` (`git symbolic-ref HEAD refs/heads/<targetBranch>`), keeping the checkout index aligned with `<expectedTreeOid>` so published changes are not left staged, and
-   * 4. push unambiguously using `<verifiedCommitOid>^{commit}:refs/heads/<targetBranch>`.
+   * 1. commit directly from `<expectedTreeOid>` with parent `<expectedHeadSha>` (`git commit-tree <expectedTreeOid> -p <expectedHeadSha>`)
+   *    or verify `<commit>^{tree} === expectedTreeOid` and parent `<expectedHeadSha>` (aborting with `tree_oid_mismatch` otherwise),
+   * 2. execute an atomic `git update-ref` transaction (`start\0` ... `prepare\0`):
+   *    - when `createBranch === false` (`targetBranch === expectedCurrentBranch`): run `git update-ref --stdin -z`
+   *      (deref mode) with `update HEAD\0<verifiedCommitOid>\0<expectedHeadSha>\0`. At `prepare: ok`, Git atomically
+   *      holds `HEAD.lock` and `refs/heads/<currentBranch>.lock` and has CAS-verified `<expectedHeadSha>`. While both
+   *      locks are held, verify `git symbolic-ref -q HEAD` equals `refs/heads/<targetBranch>` (send `abort\0` and
+   *      abort with `branch_mismatch` on detached `HEAD` or branch switch) and `git write-tree === expectedTreeOid`
+   *      (send `abort\0` and abort with `tree_oid_mismatch` on drift, never running `git read-tree`) before `commit\0`,
+   *    - when `createBranch === true` (`targetBranch !== expectedCurrentBranch`): run `git update-ref --no-deref --stdin -z`
+   *      (fail closed if Git lacks `symref-update`; never fall back to non-atomic `git symbolic-ref`) with
+   *      `create refs/heads/<targetBranch>\0<verifiedCommitOid>\0` and
+   *      `symref-update HEAD\0refs/heads/<targetBranch>\0ref\0refs/heads/<expectedCurrentBranch>\0`. At `prepare: ok`,
+   *      Git holds `HEAD.lock` and `refs/heads/<targetBranch>.lock` and has verified `HEAD === ref: refs/heads/<expectedCurrentBranch>`
+   *      and non-existence of `<targetBranch>`. While locks are held, verify
+   *      `git rev-parse --verify refs/heads/<expectedCurrentBranch>^{commit} === expectedHeadSha` (else `abort\0` + `head_mismatch`)
+   *      and `git write-tree === expectedTreeOid` (else `abort\0` + `tree_oid_mismatch`, never `git read-tree`) before `commit\0`, and
+   * 3. push unambiguously using `<verifiedCommitOid>^{commit}:refs/heads/<targetBranch>`.
    */
   expectedTreeOid: string | null;
   expectedFileFingerprints: Record<string, string>;
@@ -135,20 +168,38 @@ export interface PublishChangesInput {
   createPr: boolean;
   /**
    * Expected current HEAD OID (parent of any created commit, and exact commit OID pushed when not committing;
-   * when `expectedCommitPaths` is empty and `createBranch === true`, CAS-create `refs/heads/<targetBranch>` at `<expectedHeadSha>`,
-   * switch `HEAD`, and push `<expectedHeadSha>^{commit}:refs/heads/<targetBranch>`).
+   * when `expectedCommitPaths` is empty, execute the same atomic `git update-ref` transaction with
+   * `verify HEAD\0<expectedHeadSha>\0` under `--stdin -z` when `!createBranch`, or
+   * `create refs/heads/<targetBranch>\0<expectedHeadSha>\0` + `symref-update HEAD` under `--no-deref --stdin -z`
+   * when `createBranch`, verify symbolic `HEAD` / source branch OID and `git write-tree === <expectedHeadSha>^{tree}`
+   * while locks are held before `commit\0`, never run `git read-tree`, and push `<expectedHeadSha>^{commit}:refs/heads/<targetBranch>`).
    */
   expectedHeadSha: string;
 }
 
 export interface PublishChangesOutput {
   ok: boolean;
+  /** Planned `targetBranch` or `expectedCurrentBranch` (never an unvalidated raw ref string). */
   branch: string;
+  /**
+   * Last verified publish commit OID (newly created verified commit when `committed` is `true`,
+   * `expectedHeadSha` when `!committed && pushed`, or `expectedHeadSha | null` when `!committed && !pushed`).
+   */
   headSha: string | null;
+  /**
+   * Live checkout `HEAD` OID observed during pre-mutation drift checks (`head_mismatch`, `branch_mismatch`, `pin_drift`),
+   * or `null` when not reporting checkout drift; distinct from `headSha`.
+   */
+  observedHeadSha: string | null;
   committed: boolean;
   /** Verified tree OID (`<headSha>^{tree}`) of the created commit (`expectedTreeOid`), or `null` when `committed` is `false`. */
   committedTreeOid: string | null;
   pushed: boolean;
+  /**
+   * Live remote `refs/heads/<targetBranch>` OID observed by host during mutation, or `null` when not observed;
+   * required to equal `expectedHeadSha` before accepting `ok: true, pushed: false`.
+   */
+  remoteHeadSha: string | null;
   prNumber: number | null;
   prUrl: string | null;
   prCreated: boolean;
@@ -400,6 +451,19 @@ type ValidatedPublishProjection =
   | { kind: "unknown"; errorCode: PublishErrorCode }
   | { kind: "terminal"; publish: PublishChangesOutput; errorCode: PublishErrorCode | null };
 
+function parseOptionalGitOid(
+  value: unknown,
+  expectedLength: number,
+): { ok: true; oid: string | null } | { ok: false } {
+  if (value === null) {
+    return { ok: true, oid: null };
+  }
+  if (typeof value === "string" && GIT_OID_RE.test(value) && value.length === expectedLength) {
+    return { ok: true, oid: value };
+  }
+  return { ok: false };
+}
+
 function validateAndProjectPublishOutput(raw: unknown, plan: PublishPlan): ValidatedPublishProjection {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     return { kind: "malformed" };
@@ -409,9 +473,11 @@ function validateAndProjectPublishOutput(raw: unknown, plan: PublishPlan): Valid
     "ok",
     "branch",
     "headSha",
+    "observedHeadSha",
     "committed",
     "committedTreeOid",
     "pushed",
+    "remoteHeadSha",
     "prNumber",
     "prUrl",
     "prCreated",
@@ -451,31 +517,23 @@ function validateAndProjectPublishOutput(raw: unknown, plan: PublishPlan): Valid
     return { kind: "malformed" };
   }
 
-  let headSha: string | null = null;
-  if (props.headSha !== null) {
-    if (
-      typeof props.headSha === "string" &&
-      GIT_OID_RE.test(props.headSha) &&
-      props.headSha.length === plan.expectedHeadSha.length
-    ) {
-      headSha = props.headSha;
-    } else {
-      return { kind: "malformed" };
-    }
+  const expectedOidLength = plan.expectedHeadSha.length;
+  const parsedHeadSha = parseOptionalGitOid(props.headSha, expectedOidLength);
+  const parsedObservedHeadSha = parseOptionalGitOid(props.observedHeadSha, expectedOidLength);
+  const parsedCommittedTreeOid = parseOptionalGitOid(props.committedTreeOid, expectedOidLength);
+  const parsedRemoteHeadSha = parseOptionalGitOid(props.remoteHeadSha, expectedOidLength);
+  if (
+    !parsedHeadSha.ok ||
+    !parsedObservedHeadSha.ok ||
+    !parsedCommittedTreeOid.ok ||
+    !parsedRemoteHeadSha.ok
+  ) {
+    return { kind: "malformed" };
   }
-
-  let committedTreeOid: string | null = null;
-  if (props.committedTreeOid !== null) {
-    if (
-      typeof props.committedTreeOid === "string" &&
-      GIT_OID_RE.test(props.committedTreeOid) &&
-      props.committedTreeOid.length === plan.expectedHeadSha.length
-    ) {
-      committedTreeOid = props.committedTreeOid;
-    } else {
-      return { kind: "malformed" };
-    }
-  }
+  const headSha = parsedHeadSha.oid;
+  const observedHeadSha = parsedObservedHeadSha.oid;
+  const committedTreeOid = parsedCommittedTreeOid.oid;
+  const remoteHeadSha = parsedRemoteHeadSha.oid;
 
   let rawPrNumber: number | null = null;
   if (props.prNumber !== null) {
@@ -504,19 +562,21 @@ function validateAndProjectPublishOutput(raw: unknown, plan: PublishPlan): Valid
 
   const expectsCommit = plan.expectedCommitPaths.length > 0;
   const expectsCreatePr = plan.existingPr === null;
+  const remoteTipVerifiedAtMutation =
+    plan.existingPr !== null &&
+    !expectsCommit &&
+    !plan.createBranch &&
+    plan.existingPr.headRefOid !== null &&
+    plan.existingPr.headRefOid === plan.expectedHeadSha &&
+    remoteHeadSha !== null &&
+    remoteHeadSha === plan.expectedHeadSha;
 
   if (props.ok) {
     if ((rawErrorCode !== undefined && rawErrorCode !== null) || props.error !== null) {
       return { kind: "malformed" };
     }
 
-    const remoteTipMatchesExpectedHead =
-      plan.existingPr !== null &&
-      !expectsCommit &&
-      !plan.createBranch &&
-      plan.existingPr.headRefOid !== null &&
-      plan.existingPr.headRefOid === plan.expectedHeadSha;
-    const expectsPush = !remoteTipMatchesExpectedHead;
+    const expectsPush = !remoteTipVerifiedAtMutation;
 
     if (expectsCommit) {
       if (
@@ -534,7 +594,14 @@ function validateAndProjectPublishOutput(raw: unknown, plan: PublishPlan): Valid
       }
     }
 
+    if (observedHeadSha !== null && observedHeadSha !== headSha) {
+      return { kind: "malformed" };
+    }
+
     if (expectsPush && !props.pushed) {
+      return { kind: "malformed" };
+    }
+    if (props.pushed && remoteHeadSha !== null && remoteHeadSha !== headSha) {
       return { kind: "malformed" };
     }
 
@@ -568,9 +635,11 @@ function validateAndProjectPublishOutput(raw: unknown, plan: PublishPlan): Valid
         ok: true,
         branch: plan.targetBranch,
         headSha,
+        observedHeadSha,
         committed: props.committed,
         committedTreeOid,
         pushed: props.pushed,
+        remoteHeadSha,
         prNumber,
         prUrl,
         prCreated: props.prCreated,
@@ -581,8 +650,40 @@ function validateAndProjectPublishOutput(raw: unknown, plan: PublishPlan): Valid
   }
 
   const errorCode = resolveAllowedErrorCode(rawErrorCode, "mutation_failed");
-  if (UNKNOWN_OUTCOME_ERROR_CODES.has(errorCode)) {
+  const errorPhase = PUBLISH_ERROR_PHASES[errorCode];
+  if (errorPhase === "unknown") {
     return { kind: "unknown", errorCode };
+  }
+
+  if (errorPhase === "pre_commit") {
+    if (props.committed || props.pushed || props.prCreated) {
+      return { kind: "malformed" };
+    }
+    if (
+      (errorCode === "git_stage_failed" ||
+        errorCode === "git_commit_failed" ||
+        errorCode === "commit_delta_mismatch") &&
+      !expectsCommit
+    ) {
+      return { kind: "malformed" };
+    }
+    if (
+      errorCode === "head_mismatch" &&
+      (headSha !== null || (observedHeadSha !== null && observedHeadSha === plan.expectedHeadSha))
+    ) {
+      return { kind: "malformed" };
+    }
+    if (errorCode === "branch_mismatch" && headSha !== null) {
+      return { kind: "malformed" };
+    }
+  } else if (errorPhase === "push") {
+    if (props.pushed || props.prCreated) {
+      return { kind: "malformed" };
+    }
+  } else if (errorPhase === "pr_create") {
+    if (props.prCreated || (!props.pushed && !remoteTipVerifiedAtMutation)) {
+      return { kind: "malformed" };
+    }
   }
 
   if ((props.committed || props.pushed || props.prCreated) && props.branch !== plan.targetBranch) {
@@ -613,6 +714,13 @@ function validateAndProjectPublishOutput(raw: unknown, plan: PublishPlan): Valid
     } else if (headSha !== plan.expectedHeadSha) {
       return { kind: "malformed" };
     }
+    if (remoteHeadSha !== null && remoteHeadSha !== headSha) {
+      return { kind: "malformed" };
+    }
+  }
+
+  if ((props.committed || props.pushed) && observedHeadSha !== null && observedHeadSha !== headSha) {
+    return { kind: "malformed" };
   }
 
   let failedPrNumber: number | null = null;
@@ -649,9 +757,11 @@ function validateAndProjectPublishOutput(raw: unknown, plan: PublishPlan): Valid
       ok: false,
       branch: props.branch,
       headSha,
+      observedHeadSha,
       committed: props.committed,
       committedTreeOid,
       pushed: props.pushed,
+      remoteHeadSha,
       prNumber: failedPrNumber,
       prUrl: failedPrUrl,
       prCreated: props.prCreated,
@@ -1155,6 +1265,8 @@ export async function runShipPublish(
       repo: plan.repoSlug,
       branch: publish.branch,
       headSha: publish.headSha,
+      ...(publish.observedHeadSha ? { observedHeadSha: publish.observedHeadSha } : {}),
+      ...(publish.remoteHeadSha ? { remoteHeadSha: publish.remoteHeadSha } : {}),
       prNumber: publish.prNumber,
       prCreated: publish.prCreated,
       ...(publishErrorCode ? { errorCode: publishErrorCode, error: publish.error } : {}),

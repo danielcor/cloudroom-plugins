@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import {
   copyFileSync,
   existsSync,
@@ -59,17 +59,27 @@ function getIsolatedGitHome(): string {
   return isolatedGitHome;
 }
 
-function runFixtureGit(
-  args: readonly string[],
-  opts: { cwd?: string; extraEnv?: Record<string, string> } = {},
-): Buffer {
+const SAFE_FIXTURE_GIT_ARGS = [
+  "-c",
+  "core.hooksPath=/dev/null",
+  "-c",
+  "commit.gpgsign=false",
+  "-c",
+  "tag.gpgsign=false",
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.autocrlf=false",
+] as const;
+
+function buildFixtureGitEnv(extraEnv: Record<string, string> = {}): NodeJS.ProcessEnv {
   const cleanEnv: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(process.env)) {
     if (v === undefined || /^GIT_/iu.test(k)) continue;
     cleanEnv[k] = v;
   }
   const homeDir = getIsolatedGitHome();
-  const env: NodeJS.ProcessEnv = {
+  return {
     ...cleanEnv,
     HOME: homeDir,
     XDG_CONFIG_HOME: homeDir,
@@ -82,25 +92,128 @@ function runFixtureGit(
     GIT_AUTHOR_EMAIL: "ship-test@example.com",
     GIT_COMMITTER_NAME: "Ship Test",
     GIT_COMMITTER_EMAIL: "ship-test@example.com",
-    ...opts.extraEnv,
+    ...extraEnv,
   };
-  return execFileSync(
-    "git",
-    [
-      "-c",
-      "core.hooksPath=/dev/null",
-      "-c",
-      "commit.gpgsign=false",
-      "-c",
-      "tag.gpgsign=false",
-      "-c",
-      "core.fsmonitor=false",
-      "-c",
-      "core.autocrlf=false",
-      ...args,
-    ],
-    { cwd: opts.cwd, env },
-  );
+}
+
+function runFixtureGit(
+  args: readonly string[],
+  opts: { cwd?: string; extraEnv?: Record<string, string> } = {},
+): Buffer {
+  return execFileSync("git", [...SAFE_FIXTURE_GIT_ARGS, ...args], {
+    cwd: opts.cwd,
+    env: buildFixtureGitEnv(opts.extraEnv),
+  });
+}
+
+type AtomicRefTxResult =
+  | { ok: true; decision: "commit" | "abort"; stdout: string; stderr: string }
+  | { ok: false; stage: "start" | "prepare" | "finalize"; stderr: string };
+
+async function runAtomicLocalRefTransaction(opts: {
+  repoDir: string;
+  createBranch: boolean;
+  targetBranch: string;
+  expectedCurrentBranch: string;
+  targetOid: string;
+  expectedHeadSha: string;
+  onPrepared: () => Promise<"commit" | "abort"> | "commit" | "abort";
+}): Promise<AtomicRefTxResult> {
+  const args = opts.createBranch
+    ? [...SAFE_FIXTURE_GIT_ARGS, "-C", opts.repoDir, "update-ref", "--no-deref", "--stdin", "-z"]
+    : [...SAFE_FIXTURE_GIT_ARGS, "-C", opts.repoDir, "update-ref", "--stdin", "-z"];
+
+  const child = spawn("git", args, {
+    env: buildFixtureGitEnv(),
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+
+  let stdout = "";
+  let stderr = "";
+  let exitedCode: number | null = null;
+  let closed = false;
+  const listeners = new Set<() => void>();
+  const notify = (): void => {
+    for (const fn of [...listeners]) fn();
+  };
+
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (chunk: string) => {
+    stdout += chunk;
+    notify();
+  });
+  child.stderr.on("data", (chunk: string) => {
+    stderr += chunk;
+    notify();
+  });
+  child.on("close", (code) => {
+    exitedCode = code ?? 1;
+    closed = true;
+    notify();
+  });
+  child.on("error", (err) => {
+    stderr += err.message;
+    exitedCode = 1;
+    closed = true;
+    notify();
+  });
+
+  const waitFor = (pred: () => boolean, timeoutMs = 5000): Promise<boolean> =>
+    new Promise((resolve) => {
+      if (pred() || closed) {
+        resolve(pred());
+        return;
+      }
+      const timer = setTimeout(() => {
+        cleanup();
+        resolve(false);
+      }, timeoutMs);
+      const check = () => {
+        if (pred() || closed) {
+          cleanup();
+          resolve(pred());
+        }
+      };
+      const cleanup = () => {
+        clearTimeout(timer);
+        listeners.delete(check);
+      };
+      listeners.add(check);
+    });
+
+  try {
+    child.stdin.write("start\0");
+    if (!(await waitFor(() => stdout.includes("start: ok\n")))) {
+      return { ok: false, stage: "start", stderr };
+    }
+
+    const txCommands = opts.createBranch
+      ? `create refs/heads/${opts.targetBranch}\0${opts.targetOid}\0` +
+        `symref-update HEAD\0refs/heads/${opts.targetBranch}\0ref\0refs/heads/${opts.expectedCurrentBranch}\0`
+      : `update HEAD\0${opts.targetOid}\0${opts.expectedHeadSha}\0`;
+
+    child.stdin.write(`${txCommands}prepare\0`);
+    if (!(await waitFor(() => stdout.includes("prepare: ok\n")))) {
+      return { ok: false, stage: "prepare", stderr };
+    }
+
+    const decision = await opts.onPrepared();
+    child.stdin.write(`${decision}\0`);
+    child.stdin.end();
+
+    const expectedToken = decision === "commit" ? "commit: ok\n" : "abort: ok\n";
+    const finished = await waitFor(() => closed);
+    if (!finished || exitedCode !== 0 || !stdout.includes(expectedToken)) {
+      return { ok: false, stage: "finalize", stderr };
+    }
+    return { ok: true, decision, stdout, stderr };
+  } finally {
+    if (!closed) {
+      child.kill("SIGKILL");
+      await waitFor(() => closed, 1000);
+    }
+  }
 }
 
 function createTempGitRepo(): string {
@@ -464,9 +577,11 @@ function defaultPublishOutput(overrides: Partial<PublishChangesOutput> = {}): Pu
     ok: true,
     branch: "feat/demo",
     headSha: "b".repeat(40),
+    observedHeadSha: null,
     committed: true,
     committedTreeOid: "d".repeat(40),
     pushed: true,
+    remoteHeadSha: null,
     prNumber: 99,
     prUrl: "https://github.com/acme/demo/pull/99",
     prCreated: true,
@@ -1855,117 +1970,6 @@ describe("preflight validation & guardrails", () => {
       expect(badTreeRes.blockers.map((b) => b.code)).toContain("index_state_unavailable");
     }
 
-    // F1/F2 (real Git bare remote R8/R9): Unambiguous `<oid>^{commit}:refs/heads/<target>` beats colliding `refs/heads/<oid>`, and CAS local ref update keeps HEAD + index aligned
-    {
-      const repoDir = createTempGitRepo();
-      const bareDir = mkdtempSync(join(tmpdir(), "ship-bare-"));
-      tempDirs.push(bareDir);
-      runFixtureGit(["init", "--bare", bareDir]);
-
-      writeRepoFile(repoDir, "a.ts", "export const a = 1;\n");
-      runFixtureGit(["-C", repoDir, "add", "a.ts"]);
-      runFixtureGit(["-C", repoDir, "commit", "-m", "initial commit"]);
-      runFixtureGit(["-C", repoDir, "checkout", "-b", "feat/demo"]);
-      const headBefore = runFixtureGit(["-C", repoDir, "rev-parse", "HEAD"]).toString("utf8").trim();
-
-      writeRepoFile(repoDir, "a.ts", "export const a = 2;\n");
-      const inspected = inspectRealGitIndexAndStatus(repoDir, ["a.ts"]);
-      const planRes = runPreflight(
-        basePreflightInput({
-          inspection: baseInspection({
-            headSha: headBefore,
-            branch: "feat/demo",
-            changedFiles: inspected.changedFiles,
-          }),
-          includeFiles: ["a.ts"],
-          directoryPaths: inspected.directoryPaths,
-          trackedIndexPaths: inspected.trackedIndexPaths,
-          stagedFiles: inspected.stagedFiles,
-          candidateCommitPaths: inspected.candidateCommitPaths,
-          candidateTreeOid: inspected.candidateTreeOid,
-          hasInvalidUtf8Paths: inspected.hasInvalidUtf8Paths,
-          fileFingerprints: inspected.fileFingerprints,
-        }),
-      );
-      expect(planRes.ok).toBe(true);
-      const verifiedTree = planRes.plan!.expectedTreeOid!;
-
-      // Adapter stages approved files into the repo and verifies write-tree === expectedTreeOid
-      runFixtureGit(["--literal-pathspecs", "-C", repoDir, "add", "--", ...planRes.plan!.filesToStage]);
-      expect(runFixtureGit(["-C", repoDir, "write-tree"]).toString("utf8").trim()).toBe(verifiedTree);
-
-      // Tamper the real repo index before commit (path list stays ["a.ts"], only staged blob changes)
-      const evilFileDir = mkdtempSync(join(tmpdir(), "ship-evil-idx-"));
-      tempDirs.push(evilFileDir);
-      const evilFile = join(evilFileDir, "evil.ts");
-      writeFileSync(evilFile, "export const a = 'tampered';\n", "utf8");
-      const evilBlob = runFixtureGit(["-C", repoDir, "hash-object", "-w", evilFile]).toString("utf8").trim();
-      runFixtureGit(["-C", repoDir, "update-index", "--cacheinfo", `100644,${evilBlob},a.ts`]);
-      const tamperedTree = runFixtureGit(["-C", repoDir, "write-tree"]).toString("utf8").trim();
-      expect(tamperedTree).not.toBe(verifiedTree);
-
-      // Commit directly from the verified tree OID (ignoring the tampered index)
-      const verifiedCommitSha = runFixtureGit([
-        "-C",
-        repoDir,
-        "commit-tree",
-        verifiedTree,
-        "-p",
-        headBefore,
-        "-m",
-        "verified tree commit",
-      ])
-        .toString("utf8")
-        .trim();
-      expect(runFixtureGit(["-C", repoDir, "rev-parse", `${verifiedCommitSha}^{tree}`]).toString("utf8").trim()).toBe(
-        verifiedTree,
-      );
-
-      // Create a colliding branch named literally `refs/heads/<verifiedCommitSha>` pointing at a tampered commit
-      const tamperedCommitSha = runFixtureGit([
-        "-C",
-        repoDir,
-        "commit-tree",
-        tamperedTree,
-        "-p",
-        headBefore,
-        "-m",
-        "tampered tree commit",
-      ])
-        .toString("utf8")
-        .trim();
-      runFixtureGit(["-C", repoDir, "update-ref", `refs/heads/${verifiedCommitSha}`, tamperedCommitSha]);
-
-      // CAS local branch update advances HEAD + branch cleanly and fails on stale old OID; align index to verifiedTree
-      runFixtureGit(["-C", repoDir, "update-ref", "refs/heads/feat/demo", verifiedCommitSha, headBefore]);
-      expect(() =>
-        runFixtureGit(["-C", repoDir, "update-ref", "refs/heads/feat/demo", tamperedCommitSha, headBefore]),
-      ).toThrow();
-      runFixtureGit(["-C", repoDir, "read-tree", verifiedTree]);
-      expect(runFixtureGit(["-C", repoDir, "rev-parse", "HEAD"]).toString("utf8").trim()).toBe(verifiedCommitSha);
-      expect(runFixtureGit(["-C", repoDir, "rev-parse", "refs/heads/feat/demo"]).toString("utf8").trim()).toBe(
-        verifiedCommitSha,
-      );
-      expect(runFixtureGit(["-C", repoDir, "diff", "--cached", "--name-only"]).toString("utf8").trim()).toBe("");
-
-      // Bare `<oid>:refs/heads/...` IS hijacked by the colliding branch, whereas `<oid>^{commit}:refs/heads/...` pushes the verified commit
-      runFixtureGit(["-C", repoDir, "push", bareDir, `${verifiedCommitSha}:refs/heads/collide-bare`]);
-      expect(
-        runFixtureGit(["-C", bareDir, "rev-parse", "refs/heads/collide-bare^{commit}"]).toString("utf8").trim(),
-      ).toBe(tamperedCommitSha);
-      expect(
-        runFixtureGit(["-C", bareDir, "rev-parse", "refs/heads/collide-bare^{tree}"]).toString("utf8").trim(),
-      ).toBe(tamperedTree);
-
-      runFixtureGit(["-C", repoDir, "push", bareDir, `${verifiedCommitSha}^{commit}:refs/heads/feat/demo`]);
-      expect(runFixtureGit(["-C", bareDir, "rev-parse", "refs/heads/feat/demo^{commit}"]).toString("utf8").trim()).toBe(
-        verifiedCommitSha,
-      );
-      expect(runFixtureGit(["-C", bareDir, "rev-parse", "refs/heads/feat/demo^{tree}"]).toString("utf8").trim()).toBe(
-        verifiedTree,
-      );
-    }
-
     // F5 (real Git R8): Untracked dangling symlink is retained in candidateCommitPaths and produces valid tree OID
     {
       const repoDir = createTempGitRepo();
@@ -2149,6 +2153,345 @@ describe("preflight validation & guardrails", () => {
         }),
       ).ok,
     ).toBe(true);
+  });
+
+  it("executes atomic local ref/HEAD transactions and unambiguous push specs in real Git across intervening checkouts and tampered indexes (F1, F2 R10)", async () => {
+    const prepareCommitSetup = (opts: { branch: string; createNewBranch: boolean }) => {
+      const repoDir = createTempGitRepo();
+      const bareDir = mkdtempSync(join(tmpdir(), "ship-bare-"));
+      tempDirs.push(bareDir);
+      runFixtureGit(["init", "--bare", bareDir]);
+
+      writeRepoFile(repoDir, "a.ts", "export const a = 1;\n");
+      runFixtureGit(["-C", repoDir, "add", "a.ts"]);
+      runFixtureGit(["-C", repoDir, "commit", "-m", "initial commit"]);
+      if (opts.createNewBranch) {
+        runFixtureGit(["-C", repoDir, "checkout", "-b", opts.branch]);
+      }
+      const headBefore = runFixtureGit(["-C", repoDir, "rev-parse", "HEAD"]).toString("utf8").trim();
+
+      writeRepoFile(repoDir, "a.ts", "export const a = 2;\n");
+      const inspected = inspectRealGitIndexAndStatus(repoDir, ["a.ts"]);
+      const planRes = runPreflight(
+        basePreflightInput({
+          inspection: baseInspection({
+            headSha: headBefore,
+            branch: opts.branch,
+            changedFiles: inspected.changedFiles,
+          }),
+          includeFiles: ["a.ts"],
+          directoryPaths: inspected.directoryPaths,
+          trackedIndexPaths: inspected.trackedIndexPaths,
+          stagedFiles: inspected.stagedFiles,
+          candidateCommitPaths: inspected.candidateCommitPaths,
+          candidateTreeOid: inspected.candidateTreeOid,
+          hasInvalidUtf8Paths: inspected.hasInvalidUtf8Paths,
+          fileFingerprints: inspected.fileFingerprints,
+        }),
+      );
+      expect(planRes.ok).toBe(true);
+      const plan = planRes.plan!;
+      const verifiedTree = plan.expectedTreeOid!;
+      runFixtureGit(["--literal-pathspecs", "-C", repoDir, "add", "--", ...plan.filesToStage]);
+      expect(runFixtureGit(["-C", repoDir, "write-tree"]).toString("utf8").trim()).toBe(verifiedTree);
+
+      const verifiedCommitSha = runFixtureGit([
+        "-C",
+        repoDir,
+        "commit-tree",
+        verifiedTree,
+        "-p",
+        headBefore,
+        "-m",
+        "verified commit",
+      ])
+        .toString("utf8")
+        .trim();
+      expect(runFixtureGit(["-C", repoDir, "rev-parse", `${verifiedCommitSha}^{tree}`]).toString("utf8").trim()).toBe(
+        verifiedTree,
+      );
+
+      return { repoDir, bareDir, headBefore, plan, verifiedTree, verifiedCommitSha };
+    };
+
+    // 1. Happy path (createBranch: false) + colliding `refs/heads/<oid>` branch + HEAD.lock exclusivity + no git read-tree
+    {
+      const { repoDir, bareDir, headBefore, plan, verifiedTree, verifiedCommitSha } = prepareCommitSetup({
+        branch: "feat/demo",
+        createNewBranch: true,
+      });
+      const decoyFileDir = mkdtempSync(join(tmpdir(), "ship-decoy-"));
+      tempDirs.push(decoyFileDir);
+      const decoyFile = join(decoyFileDir, "tampered.ts");
+      writeFileSync(decoyFile, "export const a = 'tampered';\n", "utf8");
+      const tamperedBlob = runFixtureGit(["-C", repoDir, "hash-object", "-w", decoyFile]).toString("utf8").trim();
+      const decoyIdxDir = mkdtempSync(join(tmpdir(), "ship-decoy-idx-"));
+      tempDirs.push(decoyIdxDir);
+      const decoyIndex = join(decoyIdxDir, "index");
+      copyFileSync(join(repoDir, ".git", "index"), decoyIndex);
+      runFixtureGit(["-C", repoDir, "update-index", "--cacheinfo", `100644,${tamperedBlob},a.ts`], {
+        extraEnv: { GIT_INDEX_FILE: decoyIndex },
+      });
+      const realTamperedTree = runFixtureGit(["-C", repoDir, "write-tree"], {
+        extraEnv: { GIT_INDEX_FILE: decoyIndex },
+      })
+        .toString("utf8")
+        .trim();
+      expect(realTamperedTree).not.toBe(verifiedTree);
+      const tamperedCommitSha = runFixtureGit([
+        "-C",
+        repoDir,
+        "commit-tree",
+        realTamperedTree,
+        "-p",
+        headBefore,
+        "-m",
+        "tampered commit",
+      ])
+        .toString("utf8")
+        .trim();
+      runFixtureGit(["-C", repoDir, "update-ref", `refs/heads/${verifiedCommitSha}`, tamperedCommitSha]);
+
+      let sawConcurrentCheckoutFailure = false;
+      const txRes = await runAtomicLocalRefTransaction({
+        repoDir,
+        createBranch: false,
+        targetBranch: plan.targetBranch,
+        expectedCurrentBranch: plan.expectedCurrentBranch,
+        targetOid: verifiedCommitSha,
+        expectedHeadSha: headBefore,
+        onPrepared: () => {
+          expect(() => runFixtureGit(["-C", repoDir, "checkout", "main"])).toThrow();
+          sawConcurrentCheckoutFailure = true;
+          const symref = runFixtureGit(["-C", repoDir, "symbolic-ref", "-q", "HEAD"]).toString("utf8").trim();
+          const treeNow = runFixtureGit(["-C", repoDir, "write-tree"]).toString("utf8").trim();
+          expect(symref).toBe("refs/heads/feat/demo");
+          expect(treeNow).toBe(verifiedTree);
+          return "commit";
+        },
+      });
+      expect(txRes).toMatchObject({ ok: true, decision: "commit" });
+      expect(sawConcurrentCheckoutFailure).toBe(true);
+      expect(runFixtureGit(["-C", repoDir, "rev-parse", "HEAD"]).toString("utf8").trim()).toBe(verifiedCommitSha);
+      expect(runFixtureGit(["-C", repoDir, "rev-parse", "refs/heads/feat/demo"]).toString("utf8").trim()).toBe(
+        verifiedCommitSha,
+      );
+      expect(runFixtureGit(["-C", repoDir, "diff", "--cached", "--name-only"]).toString("utf8").trim()).toBe("");
+
+      // Bare refspec IS hijacked by colliding `refs/heads/<oid>`, whereas `^{commit}` pushes the verified commit/tree
+      runFixtureGit(["-C", repoDir, "push", bareDir, `${verifiedCommitSha}:refs/heads/collide-bare`]);
+      expect(
+        runFixtureGit(["-C", bareDir, "rev-parse", "refs/heads/collide-bare^{commit}"]).toString("utf8").trim(),
+      ).toBe(tamperedCommitSha);
+      expect(
+        runFixtureGit(["-C", bareDir, "rev-parse", "refs/heads/collide-bare^{tree}"]).toString("utf8").trim(),
+      ).toBe(realTamperedTree);
+
+      runFixtureGit(["-C", repoDir, "push", bareDir, `${verifiedCommitSha}^{commit}:refs/heads/feat/demo`]);
+      expect(runFixtureGit(["-C", bareDir, "rev-parse", "refs/heads/feat/demo^{commit}"]).toString("utf8").trim()).toBe(
+        verifiedCommitSha,
+      );
+      expect(runFixtureGit(["-C", bareDir, "rev-parse", "refs/heads/feat/demo^{tree}"]).toString("utf8").trim()).toBe(
+        verifiedTree,
+      );
+
+      // Re-running CAS with stale headBefore fails at prepare
+      const staleTx = await runAtomicLocalRefTransaction({
+        repoDir,
+        createBranch: false,
+        targetBranch: plan.targetBranch,
+        expectedCurrentBranch: plan.expectedCurrentBranch,
+        targetOid: tamperedCommitSha,
+        expectedHeadSha: headBefore,
+        onPrepared: () => "commit",
+      });
+      expect(staleTx).toMatchObject({ ok: false, stage: "prepare" });
+    }
+
+    // 2. Interleaved checkout switch onto same-OID branch (createBranch: false) aborts cleanly without mutating either branch
+    {
+      const { repoDir, headBefore, plan, verifiedCommitSha } = prepareCommitSetup({
+        branch: "feat/demo",
+        createNewBranch: true,
+      });
+      runFixtureGit(["-C", repoDir, "checkout", "-b", "other-work"]);
+      expect(runFixtureGit(["-C", repoDir, "rev-parse", "HEAD"]).toString("utf8").trim()).toBe(headBefore);
+
+      const switchedTx = await runAtomicLocalRefTransaction({
+        repoDir,
+        createBranch: false,
+        targetBranch: plan.targetBranch,
+        expectedCurrentBranch: plan.expectedCurrentBranch,
+        targetOid: verifiedCommitSha,
+        expectedHeadSha: headBefore,
+        onPrepared: () => {
+          const symref = runFixtureGit(["-C", repoDir, "symbolic-ref", "-q", "HEAD"]).toString("utf8").trim();
+          expect(symref).toBe("refs/heads/other-work");
+          return symref === `refs/heads/${plan.targetBranch}` ? "commit" : "abort";
+        },
+      });
+      expect(switchedTx).toMatchObject({ ok: true, decision: "abort" });
+      expect(runFixtureGit(["-C", repoDir, "symbolic-ref", "-q", "HEAD"]).toString("utf8").trim()).toBe(
+        "refs/heads/other-work",
+      );
+      expect(runFixtureGit(["-C", repoDir, "rev-parse", "refs/heads/other-work"]).toString("utf8").trim()).toBe(
+        headBefore,
+      );
+      expect(runFixtureGit(["-C", repoDir, "rev-parse", "refs/heads/feat/demo"]).toString("utf8").trim()).toBe(
+        headBefore,
+      );
+    }
+
+    // 3. Tampered index aborts inside prepare without overwriting index (no git read-tree) or updating refs
+    {
+      const { repoDir, headBefore, plan, verifiedTree, verifiedCommitSha } = prepareCommitSetup({
+        branch: "feat/demo",
+        createNewBranch: true,
+      });
+      const evilFileDir = mkdtempSync(join(tmpdir(), "ship-evil-idx2-"));
+      tempDirs.push(evilFileDir);
+      const evilFile = join(evilFileDir, "evil.ts");
+      writeFileSync(evilFile, "export const a = 'tampered-live-index';\n", "utf8");
+      const evilBlob = runFixtureGit(["-C", repoDir, "hash-object", "-w", evilFile]).toString("utf8").trim();
+      runFixtureGit(["-C", repoDir, "update-index", "--cacheinfo", `100644,${evilBlob},a.ts`]);
+      const tamperedTree = runFixtureGit(["-C", repoDir, "write-tree"]).toString("utf8").trim();
+      expect(tamperedTree).not.toBe(verifiedTree);
+
+      const tamperedTx = await runAtomicLocalRefTransaction({
+        repoDir,
+        createBranch: false,
+        targetBranch: plan.targetBranch,
+        expectedCurrentBranch: plan.expectedCurrentBranch,
+        targetOid: verifiedCommitSha,
+        expectedHeadSha: headBefore,
+        onPrepared: () => {
+          const treeNow = runFixtureGit(["-C", repoDir, "write-tree"]).toString("utf8").trim();
+          expect(treeNow).toBe(tamperedTree);
+          return treeNow === verifiedTree ? "commit" : "abort";
+        },
+      });
+      expect(tamperedTx).toMatchObject({ ok: true, decision: "abort" });
+      expect(runFixtureGit(["-C", repoDir, "rev-parse", "HEAD"]).toString("utf8").trim()).toBe(headBefore);
+      expect(runFixtureGit(["-C", repoDir, "rev-parse", "refs/heads/feat/demo"]).toString("utf8").trim()).toBe(
+        headBefore,
+      );
+      expect(runFixtureGit(["-C", repoDir, "write-tree"]).toString("utf8").trim()).toBe(tamperedTree);
+    }
+
+    // 4. Interleaved checkout switch on createBranch: true fails atomically at prepare without creating branch or switching HEAD
+    {
+      const { repoDir, bareDir, plan, headBefore, verifiedCommitSha } = prepareCommitSetup({
+        branch: "main",
+        createNewBranch: false,
+      });
+      expect(plan.createBranch).toBe(true);
+      runFixtureGit(["-C", repoDir, "checkout", "-b", "other-work"]);
+
+      let ranOnPrepared = false;
+      const createSwitchedTx = await runAtomicLocalRefTransaction({
+        repoDir,
+        createBranch: true,
+        targetBranch: "ship/new-branch",
+        expectedCurrentBranch: "main",
+        targetOid: verifiedCommitSha,
+        expectedHeadSha: headBefore,
+        onPrepared: () => {
+          ranOnPrepared = true;
+          return "commit";
+        },
+      });
+      expect(createSwitchedTx).toMatchObject({ ok: false, stage: "prepare" });
+      expect(ranOnPrepared).toBe(false);
+      expect(runFixtureGit(["-C", repoDir, "symbolic-ref", "-q", "HEAD"]).toString("utf8").trim()).toBe(
+        "refs/heads/other-work",
+      );
+      expect(() => runFixtureGit(["-C", repoDir, "rev-parse", "--verify", "refs/heads/ship/new-branch"])).toThrow();
+      expect(runFixtureGit(["-C", bareDir, "for-each-ref"]).toString("utf8").trim()).toBe("");
+    }
+
+    // 5. Source branch OID drift on createBranch: true aborts inside prepare without creating targetBranch or moving HEAD
+    {
+      const { repoDir, headBefore, verifiedCommitSha } = prepareCommitSetup({
+        branch: "main",
+        createNewBranch: false,
+      });
+      const movedMainCommit = runFixtureGit([
+        "-C",
+        repoDir,
+        "commit-tree",
+        `${headBefore}^{tree}`,
+        "-p",
+        headBefore,
+        "-m",
+        "concurrent commit on main",
+      ])
+        .toString("utf8")
+        .trim();
+      runFixtureGit(["-C", repoDir, "update-ref", "refs/heads/main", movedMainCommit, headBefore]);
+
+      const driftedSourceTx = await runAtomicLocalRefTransaction({
+        repoDir,
+        createBranch: true,
+        targetBranch: "ship/new-branch",
+        expectedCurrentBranch: "main",
+        targetOid: verifiedCommitSha,
+        expectedHeadSha: headBefore,
+        onPrepared: () => {
+          const mainOid = runFixtureGit(["-C", repoDir, "rev-parse", "--verify", "refs/heads/main^{commit}"])
+            .toString("utf8")
+            .trim();
+          expect(mainOid).toBe(movedMainCommit);
+          return mainOid === headBefore ? "commit" : "abort";
+        },
+      });
+      expect(driftedSourceTx).toMatchObject({ ok: true, decision: "abort" });
+      expect(runFixtureGit(["-C", repoDir, "symbolic-ref", "-q", "HEAD"]).toString("utf8").trim()).toBe(
+        "refs/heads/main",
+      );
+      expect(() => runFixtureGit(["-C", repoDir, "rev-parse", "--verify", "refs/heads/ship/new-branch"])).toThrow();
+    }
+
+    // 6. Happy path createBranch: true creates branch, switches HEAD atomically, preserves source branch, and pushes verified tree
+    {
+      const { repoDir, bareDir, headBefore, verifiedTree, verifiedCommitSha } = prepareCommitSetup({
+        branch: "main",
+        createNewBranch: false,
+      });
+      const createOkTx = await runAtomicLocalRefTransaction({
+        repoDir,
+        createBranch: true,
+        targetBranch: "ship/new-branch",
+        expectedCurrentBranch: "main",
+        targetOid: verifiedCommitSha,
+        expectedHeadSha: headBefore,
+        onPrepared: () => {
+          const mainOid = runFixtureGit(["-C", repoDir, "rev-parse", "--verify", "refs/heads/main^{commit}"])
+            .toString("utf8")
+            .trim();
+          const treeNow = runFixtureGit(["-C", repoDir, "write-tree"]).toString("utf8").trim();
+          expect(mainOid).toBe(headBefore);
+          expect(treeNow).toBe(verifiedTree);
+          return "commit";
+        },
+      });
+      expect(createOkTx).toMatchObject({ ok: true, decision: "commit" });
+      expect(runFixtureGit(["-C", repoDir, "symbolic-ref", "-q", "HEAD"]).toString("utf8").trim()).toBe(
+        "refs/heads/ship/new-branch",
+      );
+      expect(runFixtureGit(["-C", repoDir, "rev-parse", "refs/heads/ship/new-branch"]).toString("utf8").trim()).toBe(
+        verifiedCommitSha,
+      );
+      expect(runFixtureGit(["-C", repoDir, "rev-parse", "refs/heads/main"]).toString("utf8").trim()).toBe(headBefore);
+      expect(runFixtureGit(["-C", repoDir, "diff", "--cached", "--name-only"]).toString("utf8").trim()).toBe("");
+
+      runFixtureGit(["-C", repoDir, "push", bareDir, `${verifiedCommitSha}^{commit}:refs/heads/ship/new-branch`]);
+      expect(
+        runFixtureGit(["-C", bareDir, "rev-parse", "refs/heads/ship/new-branch^{commit}"]).toString("utf8").trim(),
+      ).toBe(verifiedCommitSha);
+      expect(
+        runFixtureGit(["-C", bareDir, "rev-parse", "refs/heads/ship/new-branch^{tree}"]).toString("utf8").trim(),
+      ).toBe(verifiedTree);
+    }
   });
 });
 
@@ -2740,9 +3083,11 @@ describe("runShipPublish orchestration & security invariants", () => {
           ok: true,
           branch: input.targetBranch,
           headSha: "c".repeat(40),
+          observedHeadSha: null,
           committed: true,
           committedTreeOid: input.expectedTreeOid,
           pushed: true,
+          remoteHeadSha: null,
           prNumber: null,
           prUrl: null,
           prCreated: false,
@@ -2890,9 +3235,11 @@ describe("runShipPublish orchestration & security invariants", () => {
           ok: false,
           branch: "feat/demo",
           headSha: null,
+          observedHeadSha: null,
           committed: false,
           committedTreeOid: null,
           pushed: false,
+          remoteHeadSha: null,
           prNumber: null,
           prUrl: null,
           prCreated: false,
@@ -2967,9 +3314,11 @@ describe("runShipPublish orchestration & security invariants", () => {
     const throwingGetterReply = {
       ok: true,
       branch: "feat/demo",
+      observedHeadSha: null,
       committed: true,
       committedTreeOid: "d".repeat(40),
       pushed: true,
+      remoteHeadSha: null,
       prNumber: 99,
       prUrl: "https://github.com/acme/demo/pull/99",
       prCreated: true,
@@ -2985,9 +3334,11 @@ describe("runShipPublish orchestration & security invariants", () => {
     const nonThrowingGetterReply = {
       ok: true,
       branch: "feat/demo",
+      observedHeadSha: null,
       committed: true,
       committedTreeOid: "d".repeat(40),
       pushed: true,
+      remoteHeadSha: null,
       prNumber: 99,
       prUrl: "https://github.com/acme/demo/pull/99",
       prCreated: true,
@@ -3008,9 +3359,11 @@ describe("runShipPublish orchestration & security invariants", () => {
         ok: "false",
         branch: "feat/demo",
         headSha: "b".repeat(40),
+        observedHeadSha: null,
         committed: true,
         committedTreeOid: "d".repeat(40),
         pushed: true,
+        remoteHeadSha: null,
         prNumber: 99,
         prUrl: "https://github.com/acme/demo/pull/99",
         prCreated: true,
@@ -3020,9 +3373,11 @@ describe("runShipPublish orchestration & security invariants", () => {
         ok: false,
         branch: "feat/demo",
         headSha: "fatal: PASSWORD=headsha-leak",
+        observedHeadSha: null,
         committed: false,
         committedTreeOid: null,
         pushed: false,
+        remoteHeadSha: null,
         prNumber: null,
         prUrl: null,
         prCreated: false,
@@ -3032,9 +3387,11 @@ describe("runShipPublish orchestration & security invariants", () => {
         ok: true,
         branch: "feat/demo",
         headSha: "b".repeat(40),
+        observedHeadSha: null,
         committed: true,
         committedTreeOid: "d".repeat(40),
         pushed: true,
+        remoteHeadSha: null,
         prNumber: 99,
         prUrl: "https://evil.example/PASSWORD=leak",
         prCreated: true,
@@ -3044,9 +3401,11 @@ describe("runShipPublish orchestration & security invariants", () => {
         ok: true,
         branch: "feat/demo",
         headSha: "b".repeat(40),
+        observedHeadSha: null,
         committed: true,
         committedTreeOid: "d".repeat(40),
         pushed: true,
+        remoteHeadSha: null,
         prNumber: 7,
         prUrl: "https://github.com/acme/demo/synthetic-secret/../pull/7",
         prCreated: true,
@@ -3056,9 +3415,11 @@ describe("runShipPublish orchestration & security invariants", () => {
         ok: true,
         branch: "feat/demo",
         headSha: "b".repeat(40),
+        observedHeadSha: null,
         committed: true,
         committedTreeOid: "d".repeat(40),
         pushed: true,
+        remoteHeadSha: null,
         prNumber: 99,
         prUrl: "https://github.com/other/repo/pull/99",
         prCreated: true,
@@ -3068,9 +3429,11 @@ describe("runShipPublish orchestration & security invariants", () => {
         ok: true,
         branch: "feat/demo",
         headSha: "b".repeat(40),
+        observedHeadSha: null,
         committed: true,
         committedTreeOid: "d".repeat(40),
         pushed: true,
+        remoteHeadSha: null,
         prNumber: 99,
         prUrl: "https://github.com/acme/demo/pull/100",
         prCreated: true,
@@ -3080,9 +3443,11 @@ describe("runShipPublish orchestration & security invariants", () => {
         ok: true,
         branch: "feat/demo",
         headSha: null,
+        observedHeadSha: null,
         committed: true,
         committedTreeOid: "d".repeat(40),
         pushed: true,
+        remoteHeadSha: null,
         prNumber: 99,
         prUrl: "https://github.com/acme/demo/pull/99",
         prCreated: true,
@@ -3092,9 +3457,11 @@ describe("runShipPublish orchestration & security invariants", () => {
         ok: true,
         branch: "feat/demo",
         headSha: "b".repeat(40),
+        observedHeadSha: null,
         committed: true,
         committedTreeOid: "0".repeat(40),
         pushed: true,
+        remoteHeadSha: null,
         prNumber: 99,
         prUrl: "https://github.com/acme/demo/pull/99",
         prCreated: true,
@@ -3105,9 +3472,11 @@ describe("runShipPublish orchestration & security invariants", () => {
         ok: true,
         branch: "feat/demo",
         headSha: "a".repeat(40),
+        observedHeadSha: null,
         committed: false,
         committedTreeOid: null,
         pushed: false,
+        remoteHeadSha: null,
         prNumber: null,
         prUrl: null,
         prCreated: false,
@@ -3117,9 +3486,11 @@ describe("runShipPublish orchestration & security invariants", () => {
         ok: true,
         branch: "feat/demo",
         headSha: "b".repeat(40),
+        observedHeadSha: null,
         committed: true,
         committedTreeOid: "d".repeat(40),
         pushed: false,
+        remoteHeadSha: null,
         prNumber: 99,
         prUrl: "https://github.com/acme/demo/pull/99",
         prCreated: true,
@@ -3129,9 +3500,11 @@ describe("runShipPublish orchestration & security invariants", () => {
         ok: true,
         branch: "feat/demo",
         headSha: "b".repeat(40),
+        observedHeadSha: null,
         committed: true,
         committedTreeOid: "d".repeat(40),
         pushed: true,
+        remoteHeadSha: null,
         prNumber: 99,
         prUrl: "https://github.com/acme/demo/pull/99",
         prCreated: true,
@@ -3142,9 +3515,11 @@ describe("runShipPublish orchestration & security invariants", () => {
         ok: false,
         branch: "evil/PASSWORD=branch-leak",
         headSha: null,
+        observedHeadSha: null,
         committed: false,
         committedTreeOid: null,
         pushed: false,
+        remoteHeadSha: null,
         prNumber: null,
         prUrl: null,
         prCreated: false,
@@ -3458,12 +3833,16 @@ describe("runShipPublish orchestration & security invariants", () => {
     expect(JSON.stringify(pubSshRes)).not.toContain("synthetic_local_secret_user");
     expect(store.listAudit({ limit: 1 })[0]!.detailJson).not.toContain("synthetic_local_secret_user");
 
-    // F5 (R9): Existing PR with aheadCount === 0 requires pushed=true unless existingPr.headRefOid === inspection.headSha
-    for (const [prOid, pushed, expectedStatus] of [
-      ["c".repeat(40), false, "unknown"],
-      ["", false, "unknown"],
-      ["c".repeat(40), true, "published"],
-      ["a".repeat(40), false, "published"],
+    // F5 (R9) + F2 (R10): Existing PR with aheadCount === 0 requires pushed=true unless BOTH preflight headRefOid and live mutation remoteHeadSha match inspection.headSha
+    for (const [prOid, remoteOid, pushed, expectedStatus] of [
+      ["a".repeat(40), "c".repeat(40), false, "unknown"],
+      ["a".repeat(40), null, false, "unknown"],
+      ["a".repeat(40), "a".repeat(40), false, "published"],
+      ["c".repeat(40), "a".repeat(40), false, "unknown"],
+      ["", "a".repeat(40), false, "unknown"],
+      ["a".repeat(40), "c".repeat(40), true, "unknown"],
+      ["c".repeat(40), "a".repeat(40), true, "published"],
+      ["a".repeat(40), "a".repeat(40), true, "published"],
     ] as const) {
       const existingTipSetup = makeDeps(store, {
         inspectPublishContext: async () =>
@@ -3483,6 +3862,7 @@ describe("runShipPublish orchestration & security invariants", () => {
             committed: false,
             committedTreeOid: null,
             pushed,
+            remoteHeadSha: remoteOid,
             prNumber: 55,
             prUrl: "https://github.com/acme/demo/pull/55",
             prCreated: false,
@@ -3498,10 +3878,57 @@ describe("runShipPublish orchestration & security invariants", () => {
       );
     }
 
-    // F6 (R9): ok=true with non-null error and contradictory ok=false receipts fail closed as unknown_outcome
+    // F6 (R9) + F2/F3 (R10): Contradictory ok:true / ok:false receipts, phase violations, malformed observedHeadSha/remoteHeadSha, and getters fail closed as unknown_outcome
+    const throwingObservedGetter = defaultPublishOutput({
+      ok: false,
+      committed: false,
+      committedTreeOid: null,
+      headSha: null,
+      pushed: false,
+      prCreated: false,
+      prNumber: null,
+      prUrl: null,
+      errorCode: "head_mismatch",
+    });
+    Object.defineProperty(throwingObservedGetter, "observedHeadSha", {
+      enumerable: true,
+      get() {
+        throw new Error("PASSWORD=observed-getter-boom");
+      },
+    });
+    const throwingRemoteGetter = defaultPublishOutput({
+      ok: true,
+    });
+    Object.defineProperty(throwingRemoteGetter, "remoteHeadSha", {
+      enumerable: true,
+      get() {
+        throw new Error("PASSWORD=remote-getter-boom");
+      },
+    });
+
     for (const contradictoryReply of [
+      throwingObservedGetter as unknown as PublishChangesOutput,
+      throwingRemoteGetter as unknown as PublishChangesOutput,
       defaultPublishOutput({
         error: "PASSWORD=unexpected-error-on-ok-true",
+      }),
+      defaultPublishOutput({
+        observedHeadSha: "f".repeat(40),
+      }),
+      defaultPublishOutput({
+        remoteHeadSha: "PASSWORD=remote-leak" as never,
+      }),
+      defaultPublishOutput({
+        ok: false,
+        committed: false,
+        committedTreeOid: null,
+        headSha: null,
+        observedHeadSha: "PASSWORD=obs-leak" as never,
+        pushed: false,
+        prCreated: false,
+        prNumber: null,
+        prUrl: null,
+        errorCode: "head_mismatch",
       }),
       defaultPublishOutput({
         ok: false,
@@ -3532,6 +3959,125 @@ describe("runShipPublish orchestration & security invariants", () => {
         committedTreeOid: null,
         headSha: "a".repeat(40),
         pushed: true,
+        prCreated: false,
+        prNumber: null,
+        prUrl: null,
+        errorCode: "git_push_failed",
+      }),
+      // F3 (R10): git_push_failed with pushed=true (even when commit matches) is contradictory -> unknown_outcome
+      defaultPublishOutput({
+        ok: false,
+        committed: true,
+        committedTreeOid: "d".repeat(40),
+        headSha: "b".repeat(40),
+        pushed: true,
+        prCreated: false,
+        prNumber: null,
+        prUrl: null,
+        errorCode: "git_push_failed",
+      }),
+      // F3 (R10): pre-commit pin_drift claiming pushed=true or committed=true is contradictory -> unknown_outcome
+      defaultPublishOutput({
+        ok: false,
+        committed: true,
+        committedTreeOid: "d".repeat(40),
+        headSha: "b".repeat(40),
+        pushed: true,
+        prCreated: false,
+        prNumber: null,
+        prUrl: null,
+        errorCode: "pin_drift",
+      }),
+      defaultPublishOutput({
+        ok: false,
+        committed: true,
+        committedTreeOid: "d".repeat(40),
+        headSha: "b".repeat(40),
+        pushed: false,
+        prCreated: false,
+        prNumber: null,
+        prUrl: null,
+        errorCode: "pin_drift",
+      }),
+      // F3 (R10): head_mismatch with committed=true, drifted OID placed in headSha, or observedHeadSha === expectedHeadSha
+      defaultPublishOutput({
+        ok: false,
+        committed: true,
+        committedTreeOid: "d".repeat(40),
+        headSha: "b".repeat(40),
+        observedHeadSha: "b".repeat(40),
+        pushed: false,
+        prCreated: false,
+        prNumber: null,
+        prUrl: null,
+        errorCode: "head_mismatch",
+      }),
+      defaultPublishOutput({
+        ok: false,
+        committed: false,
+        committedTreeOid: null,
+        headSha: "f".repeat(40),
+        observedHeadSha: null,
+        pushed: false,
+        prCreated: false,
+        prNumber: null,
+        prUrl: null,
+        errorCode: "head_mismatch",
+      }),
+      defaultPublishOutput({
+        ok: false,
+        committed: false,
+        committedTreeOid: null,
+        headSha: null,
+        observedHeadSha: "a".repeat(40),
+        pushed: false,
+        prCreated: false,
+        prNumber: null,
+        prUrl: null,
+        errorCode: "head_mismatch",
+      }),
+      defaultPublishOutput({
+        ok: false,
+        committed: false,
+        committedTreeOid: null,
+        headSha: "a".repeat(40),
+        observedHeadSha: "f".repeat(40),
+        pushed: false,
+        prCreated: false,
+        prNumber: null,
+        prUrl: null,
+        errorCode: "branch_mismatch",
+      }),
+      // F3 (R10): pr_create_failed without push (or claiming prCreated=true) fails closed
+      defaultPublishOutput({
+        ok: false,
+        committed: true,
+        committedTreeOid: "d".repeat(40),
+        headSha: "b".repeat(40),
+        pushed: false,
+        prCreated: false,
+        prNumber: null,
+        prUrl: null,
+        errorCode: "pr_create_failed",
+      }),
+      defaultPublishOutput({
+        ok: false,
+        committed: true,
+        committedTreeOid: "d".repeat(40),
+        headSha: "b".repeat(40),
+        pushed: true,
+        prCreated: true,
+        prNumber: 99,
+        prUrl: "https://github.com/acme/demo/pull/99",
+        errorCode: "pr_create_failed",
+      }),
+      defaultPublishOutput({
+        ok: false,
+        committed: true,
+        committedTreeOid: "d".repeat(40),
+        headSha: "b".repeat(40),
+        observedHeadSha: "a".repeat(40),
+        pushed: false,
         prCreated: false,
         prNumber: null,
         prUrl: null,
@@ -3597,7 +4143,7 @@ describe("runShipPublish orchestration & security invariants", () => {
       expect(store.listAudit({ limit: 1 })[0]!.action).toBe("publish.unknown_outcome");
     }
 
-    // F6 (R9): Claiming commit/push/prCreated on expectedCurrentBranch when createBranch=true, ahead-only push without expectedHeadSha, and wrong existingPr fail closed
+    // F6 (R9) + F3 (R10): Claiming commit/push/prCreated on expectedCurrentBranch when createBranch=true, ahead-only push without expectedHeadSha, git_commit_failed on ahead-only plan, and wrong existingPr fail closed
     {
       const branchContradictSetup = makeDeps(store, {
         inspectPublishContext: async () =>
@@ -3623,6 +4169,35 @@ describe("runShipPublish orchestration & security invariants", () => {
         branchContradictSetup.deps,
       );
       expect(branchContradictRes.status).toBe("unknown");
+
+      const aheadCommitErrSetup = makeDeps(store, {
+        inspectPublishContext: async () =>
+          baseContext({
+            inspection: baseInspection({ changedFiles: [] }),
+            aheadCount: 1,
+            stagedFiles: [],
+            candidateCommitPaths: [],
+            candidateTreeOid: null,
+            fileFingerprints: {},
+          }),
+        publishChanges: async () =>
+          defaultPublishOutput({
+            ok: false,
+            committed: false,
+            committedTreeOid: null,
+            headSha: null,
+            pushed: false,
+            prCreated: false,
+            prNumber: null,
+            prUrl: null,
+            errorCode: "git_commit_failed",
+          }),
+      });
+      const aheadCommitErrRes = await runShipPublish(
+        { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => (clock += 500) },
+        aheadCommitErrSetup.deps,
+      );
+      expect(aheadCommitErrRes.status).toBe("unknown");
 
       const aheadPushMismatchSetup = makeDeps(store, {
         inspectPublishContext: async () =>
@@ -3678,7 +4253,57 @@ describe("runShipPublish orchestration & security invariants", () => {
       expect(existingPrBadNumRes.status).toBe("unknown");
     }
 
-    // F6 (R9): Verified partial progress on ok=false returns status="failed" and preserves verified fields while stripping raw errors
+    // F3 (R10): Valid pre-mutation drift receipts preserve observedHeadSha + headSha=null as status="failed" / publish.failed
+    for (const [driftCode, driftObsOid, expectedErrMsg] of [
+      ["head_mismatch", "f".repeat(40), "Repository HEAD changed before mutation."],
+      ["branch_mismatch", "f".repeat(40), "Checked-out branch changed before mutation."],
+      ["pin_drift", "a".repeat(40), "Checkout safety pins drifted before mutation."],
+    ] as const) {
+      const driftSetup = makeDeps(store, {
+        publishChanges: async () =>
+          defaultPublishOutput({
+            ok: false,
+            branch: "feat/demo",
+            headSha: null,
+            observedHeadSha: driftObsOid,
+            committed: false,
+            committedTreeOid: null,
+            pushed: false,
+            remoteHeadSha: null,
+            prCreated: false,
+            prNumber: null,
+            prUrl: null,
+            errorCode: driftCode,
+            error: "PASSWORD=drift-secret",
+          }),
+      });
+      const driftRes = await runShipPublish(
+        { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => (clock += 500) },
+        driftSetup.deps,
+      );
+      expect(driftRes.status).toBe("failed");
+      if (driftRes.status === "failed") {
+        expect(driftRes.publish).toMatchObject({
+          ok: false,
+          headSha: null,
+          observedHeadSha: driftObsOid,
+          committed: false,
+          pushed: false,
+          errorCode: driftCode,
+          error: expectedErrMsg,
+        });
+      }
+      expect(JSON.stringify(driftRes)).not.toContain("PASSWORD=drift-secret");
+      const driftAudit = store.listAudit({ limit: 1 })[0]!;
+      expect(driftAudit.action).toBe("publish.failed");
+      expect(JSON.parse(driftAudit.detailJson)).toMatchObject({
+        headSha: null,
+        observedHeadSha: driftObsOid,
+        errorCode: driftCode,
+      });
+    }
+
+    // F6 (R9) + F3 (R10): Verified partial progress on ok=false returns status="failed" and preserves verified fields + remoteHeadSha while stripping raw errors
     for (const [partialReply, expectedError] of [
       [
         defaultPublishOutput({
@@ -3686,7 +4311,9 @@ describe("runShipPublish orchestration & security invariants", () => {
           committed: true,
           committedTreeOid: "d".repeat(40),
           headSha: "b".repeat(40),
+          observedHeadSha: "b".repeat(40),
           pushed: false,
+          remoteHeadSha: "c".repeat(40),
           prCreated: false,
           prNumber: null,
           prUrl: null,
@@ -3701,7 +4328,9 @@ describe("runShipPublish orchestration & security invariants", () => {
           committed: true,
           committedTreeOid: "d".repeat(40),
           headSha: "b".repeat(40),
+          observedHeadSha: "b".repeat(40),
           pushed: true,
+          remoteHeadSha: "b".repeat(40),
           prCreated: false,
           prNumber: null,
           prUrl: null,
@@ -3724,9 +4353,11 @@ describe("runShipPublish orchestration & security invariants", () => {
           ok: false,
           branch: "feat/demo",
           headSha: "b".repeat(40),
+          observedHeadSha: "b".repeat(40),
           committed: true,
           committedTreeOid: "d".repeat(40),
           pushed: partialReply.pushed,
+          remoteHeadSha: partialReply.remoteHeadSha,
           error: expectedError,
         });
       }
