@@ -129,13 +129,16 @@ export interface PublishChangesInput {
    * `<gitDir>/index.lock`, and MUST refuse to start if a pending `<gitDir>/ship-publish-recovery.json` exists
    * (failing closed without deleting it). All disposable-index Git commands MUST pass
    * `-c core.splitIndex=false -c splitIndex.sharedIndexExpire=never` so split-index shared files backing the live
-   * index are never pruned or mutated on abort, and staged bytes copied into `<gitDir>/index.lock` MUST be flattened
+   * index are never pruned or mutated on abort, staged bytes copied into `<gitDir>/index.lock` MUST be flattened
    * (`git -c core.splitIndex=false -c splitIndex.sharedIndexExpire=never update-index --no-split-index`) into a
-   * self-contained index. Execute the atomic `git update-ref` transaction (with `--no-recurse` direct-ref verification
-   * and, on `createBranch && files`, exclusive `<commonDir>/refs/heads/<expectedCurrentBranch>.lock`), persist
-   * `<gitDir>/ship-publish-recovery.json` atomically before `commit\0` when `filesToStage.length > 0`, retain both
-   * `<gitDir>/index.lock` and `<gitDir>/ship-publish-recovery.json` if `commit\0` or `rename(<gitDir>/index.lock, <gitDir>/index)`
-   * fails (reporting `unknown_outcome`), and push unambiguously using `<targetOid>^{commit}:refs/heads/<targetBranch>`.
+   * self-contained index, and `<gitDir>/index.lock` MUST preserve the prepared disposable index's floored timestamp
+   * (`futimesSync`) before `fsync` so racy-git worktree edit checks still trigger after installation. Execute the atomic
+   * `git update-ref` transaction (with `--no-recurse` direct-ref verification and, on `createBranch && files`, exclusive
+   * `<commonDir>/refs/heads/<expectedCurrentBranch>.lock`), persist `<gitDir>/ship-publish-recovery.json` with strict
+   * directory `fsync` before `commit\0` when `filesToStage.length > 0` (aborting before `commit\0` on error), install
+   * `<gitDir>/index.lock` onto `<gitDir>/index` under a re-acquired `verify HEAD <targetOid>` ref lock with strict
+   * directory `fsync`, retain both `<gitDir>/index.lock` and `<gitDir>/ship-publish-recovery.json` on `commit\0`/drift/rename/dir-fsync
+   * failure (reporting `unknown_outcome`), and push unambiguously using `<targetOid>^{commit}:refs/heads/<targetBranch>`.
    * When skipping push (`pushed: false`) on an existing PR with no commit delta, host MUST live-verify remote
    * `refs/heads/<targetBranch>` inside mutation and return the observed OID in `PublishChangesOutput.remoteHeadSha`
    * (pushing or failing with `git_push_failed` if drifted).
@@ -165,7 +168,9 @@ export interface PublishChangesInput {
    *    `update-index --no-split-index` so live `<gitDir>/sharedindex.*` is untouched and the result is self-contained, verify
    *    `diff --cached --no-renames --ignore-submodules=none --name-only -z <expectedHeadSha>` decoded strictly as UTF-8
    *    matches `expectedCommitPaths` (else `commit_delta_mismatch`) and `write-tree === expectedTreeOid` (else `tree_oid_mismatch`),
-   *    then write `<tmpIndex>` into our held `<gitDir>/index.lock` fd (`fsync` + `close`, leaving live `<gitDir>/index` untouched),
+   *    then write `<tmpIndex>` into our held `<gitDir>/index.lock` fd, apply the prepared disposable index's floored timestamp
+   *    (`atime`, `min(postAddMtimeSec, finalDispMtimeSec)`) via `futimesSync` so racy-git worktree edits remain detectable
+   *    after rename, then `fsync` + `close` (leaving live `<gitDir>/index` untouched),
    * 3. commit directly from `<expectedTreeOid>` with parent `<expectedHeadSha>` (`git commit-tree <expectedTreeOid> -p <expectedHeadSha>`)
    *    and verify `<verifiedCommitOid>^{tree} === expectedTreeOid` and parent `<expectedHeadSha>`,
    * 4. execute the atomic `git update-ref` transaction (`start\0` ... `prepare\0` ... `commit\0`/`abort\0`) while `<gitDir>/index.lock` is held:
@@ -183,18 +188,26 @@ export interface PublishChangesInput {
    *      else `abort\0` + `branch_mismatch`) AND `git rev-parse --verify refs/heads/<expectedCurrentBranch>^{commit} === expectedHeadSha`
    *      (else `abort\0` + `head_mismatch`), then `commit\0`,
    * 5. when `filesToStage.length > 0`, BEFORE dispatching `commit\0` on the prepared transaction, atomically persist
-   *    `<gitDir>/ship-publish-recovery.json` (temp file via `O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW` + `fsync` + `close` + `rename` + dir `fsync`)
+   *    `<gitDir>/ship-publish-recovery.json` (temp file via `O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW` + `fsync` + `close` + `rename` + strict dir `fsync`,
+   *    never swallowing directory `fsync` errors: on persist/sync failure, abort the ref transaction before `commit\0` so `HEAD` never advances)
    *    containing `{ version: 1, createBranch, expectedCurrentBranch, targetBranch, expectedHeadSha, targetOid, expectedIndexTreeOid, expectedTargetTreeOid, preparedIndexSha256 }`;
-   *    once `commit\0` is dispatched, NEVER unlink `<gitDir>/index.lock` or `<gitDir>/ship-publish-recovery.json` in `finally` or error paths:
-   *    on uncertain commit or `rename(<gitDir>/index.lock, <gitDir>/index)` failure, retain both files and report `unknown_outcome`;
-   *    only after `commit: ok` (exit `0`) succeeds, atomically `rename` `<gitDir>/index.lock` onto `<gitDir>/index`, dir `fsync`, and only then
-   *    unlink `<gitDir>/ship-publish-recovery.json`.
+   *    once `commit\0` is dispatched, NEVER unlink `<gitDir>/index.lock` or `<gitDir>/ship-publish-recovery.json` in `finally` or error paths.
+   *    After `commit: ok` (exit `0`), release any source ref lock and install `<gitDir>/index.lock` via the exact locked finish path:
+   *    re-acquire a `verify HEAD <targetOid>` ref lock (`git update-ref --stdin -z`), re-verify direct `HEAD -> refs/heads/<targetBranch>` at `<targetOid>`,
+   *    expected parent/tree, live `<gitDir>/index === expectedIndexTreeOid`, and `index.lock` SHA-256/tree under the held lock, atomically `rename`
+   *    `<gitDir>/index.lock` onto `<gitDir>/index`, run strict `<gitDir>` directory `fsync` while holding the lock (retaining `<gitDir>/ship-publish-recovery.json`
+   *    and reporting `unknown_outcome` on any ref drift, rename failure, or post-rename dir `fsync` failure, and retaining `<gitDir>/index.lock` too whenever rename did not run),
+   *    commit the `verify` lock, and only after post-rename dir `fsync` succeeds, unlink `<gitDir>/ship-publish-recovery.json` followed by strict `<gitDir>` dir `fsync`.
    *    Verified recovery from `<gitDir>/ship-publish-recovery.json` MUST validate non-symlink files, OID/SHA-256 bindings, and frozen index trees with
    *    split-index writes/expiry disabled: (a) finish-install checks committed `HEAD`/branch refs and `expectedTargetTreeOid` under a `verify HEAD <targetOid>` lock,
-   *    cleans a stale journal if already installed, or verifies live `<gitDir>/index === expectedIndexTreeOid`, renames `index.lock` onto `index` under lock,
-   *    and unlinks the journal; (b) pre-push rollback verifies valid `index.lock` and live `<gitDir>/index === expectedIndexTreeOid`, CAS-rolls back committed `HEAD`
-   *    (`update HEAD <expectedHeadSha> <targetOid>` when `!createBranch`; resumable two-step `--no-deref` `symref-update HEAD` under dual branch locks + CAS `delete refs/heads/<targetBranch>`
-   *    when `createBranch`), or cleans up an uncommitted ref transaction under `verify HEAD <expectedHeadSha>` lock before unlinking `index.lock` + journal; and
+   *    on stale post-rename recovery (`already_installed`) runs strict `<gitDir>` dir `fsync` before unlinking the journal (followed by dir `fsync`), or verifies live
+   *    `<gitDir>/index === expectedIndexTreeOid`, renames `index.lock` onto `index` under the lock, runs strict dir `fsync`, unlinks the journal, and dir-syncs;
+   *    (b) pre-push rollback verifies valid `index.lock` and live `<gitDir>/index === expectedIndexTreeOid` (or cleans a stale journal when only `unlink(recoveryPath)`
+   *    remained after ref revert), CAS-rolls back committed `HEAD` (`update HEAD <expectedHeadSha> <targetOid>` when `!createBranch`; single atomic `--no-deref`
+   *    `symref-update HEAD refs/heads/<expectedCurrentBranch> ref refs/heads/<targetBranch>` under dual branch locks/`reftable` when `createBranch`, retaining the
+   *    unpushed `refs/heads/<targetBranch>` ref cleanly so another worktree cannot lose its checked-out branch, and resuming safely via `verify HEAD <expectedHeadSha>`
+   *    without touching `targetBranch` if interrupted after `HEAD` restore), or verifies uncommitted state under `verify HEAD <expectedHeadSha>` before unlinking `index.lock`
+   *    (with strict dir `fsync`) and unlinking the journal (with strict dir `fsync`); and
    *    (c) fails closed without deleting `index.lock` or mutating refs on any ref drift, symbolic branch, tampered `index.lock`, or unexpected live index tree, and
    * 6. push unambiguously using `<verifiedCommitOid>^{commit}:refs/heads/<targetBranch>`.
    */
@@ -217,11 +230,13 @@ export interface PublishChangesInput {
    * Expected current HEAD OID (parent of any created commit, and exact commit OID pushed when not committing;
    * when `expectedCommitPaths` is empty, execute the same locked disposable-index verification against `expectedIndexTreeOid`
    * with `-c core.splitIndex=false -c splitIndex.sharedIndexExpire=never` (and if `filesToStage.length > 0`, stage into `<tmpIndex>`,
-   * flatten via `update-index --no-split-index`, persist `<gitDir>/ship-publish-recovery.json` before `commit\0`, retain `index.lock` + journal on partial failure,
+   * flatten via `update-index --no-split-index`, preserve prepared timestamp via `futimesSync` on `index.lock`, strictly dir-sync
+   * `<gitDir>/ship-publish-recovery.json` before `commit\0`, retain `index.lock` + journal on partial/drift/dir-fsync failure,
    * and verify resulting tree equals `<expectedHeadSha>^{tree}`), run the atomic `git update-ref` transaction with `verify HEAD\0<expectedHeadSha>\0` under `--stdin -z`
    * when `!createBranch` or `create refs/heads/<targetBranch>\0<expectedHeadSha>\0` + `symref-update HEAD` under `--no-deref --stdin -z` when `createBranch`,
    * verify `--no-recurse` direct target/source ref and `<expectedHeadSha>` under locks, atomically swap `<gitDir>/index.lock` onto `<gitDir>/index`
-   * only after `commit: ok` when `filesToStage.length > 0`, unlink the recovery journal only after rename succeeds, and push `<expectedHeadSha>^{commit}:refs/heads/<targetBranch>`).
+   * under a re-acquired `verify HEAD` lock with strict dir `fsync` only after `commit: ok` when `filesToStage.length > 0`, unlink the recovery journal only after
+   * post-rename dir `fsync` succeeds, and push `<expectedHeadSha>^{commit}:refs/heads/<targetBranch>`).
    */
   expectedHeadSha: string;
 }
