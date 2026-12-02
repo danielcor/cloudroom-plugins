@@ -11,10 +11,13 @@ export interface PreflightIssue {
 export interface PublishPlan {
   repoSlug: string;
   remote: string;
+  remoteUrl: string;
+  expectedCurrentBranch: string;
   targetBranch: string;
   createBranch: boolean;
   baseBranch: string;
   filesToStage: string[];
+  expectedFileFingerprints: Record<string, string>;
   isPrivate: boolean;
   existingPr: PullRequestSummary | null;
   expectedHeadSha: string;
@@ -25,6 +28,7 @@ export interface PreflightResult {
   ok: boolean;
   blockers: PreflightIssue[];
   warnings: PreflightIssue[];
+  resolvedBaseBranch: string | null;
   plan: PublishPlan | null;
 }
 
@@ -37,6 +41,7 @@ export interface PreflightInput {
   aheadCount: number;
   diffSecretFinding: { kind: string; line: number } | null;
   localSecretMatchSource: string | null;
+  fileFingerprints: Readonly<Record<string, string>>;
   requestedBranch?: string;
   baseBranch?: string;
   includeFiles?: readonly string[];
@@ -44,36 +49,39 @@ export interface PreflightInput {
   allowPublicCommit?: boolean;
 }
 
-const VALID_BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$/u;
-const VALID_REMOTE_RE = /^[A-Za-z0-9_][A-Za-z0-9._/-]{0,119}$/u;
+const MAX_REF_BYTES = 255;
+const REF_CTRL_RE = /[\x00-\x1F\x7F]/u;
+const REF_FORBIDDEN_CHARS_RE = /[~^:?*[\\]/u;
 const GIT_OID_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 const PUSH_PERMISSIONS = new Set(["admin", "maintain", "write"]);
 
-function hasValidRefSegments(name: string): boolean {
+function hasValidGitRefName(name: string): boolean {
+  if (!name || Buffer.byteLength(name, "utf8") > MAX_REF_BYTES) return false;
+  if (name.startsWith("-") || name === "@") return false;
+  if (REF_CTRL_RE.test(name) || /\p{White_Space}/u.test(name) || stripInvisible(name) !== name) return false;
+  if (REF_FORBIDDEN_CHARS_RE.test(name)) return false;
   if (
-    name.includes("..") ||
-    name.includes("@{") ||
-    name.includes("//") ||
+    name.startsWith("/") ||
     name.endsWith("/") ||
     name.endsWith(".") ||
-    name.endsWith(".lock")
+    name.includes("..") ||
+    name.includes("//") ||
+    name.includes("@{")
   ) {
     return false;
   }
   const parts = name.split("/");
-  return parts.every((p) => p.length > 0 && !p.startsWith(".") && !p.endsWith(".") && !p.endsWith(".lock"));
+  return parts.every((p) => p.length > 0 && !p.startsWith(".") && !p.endsWith(".lock"));
 }
 
-/** Validate a Git branch name strictly without silent whitespace trimming. */
+/** Validate a Git branch name using Git-compatible ref rules without silent trimming. */
 export function isValidGitBranchName(name: string): boolean {
-  if (!name || name === "HEAD" || !VALID_BRANCH_RE.test(name)) return false;
-  return hasValidRefSegments(name);
+  return name !== "HEAD" && hasValidGitRefName(name);
 }
 
-/** Validate a Git remote name strictly without silent whitespace trimming. */
+/** Validate a Git remote name using Git-compatible ref rules without silent trimming. */
 export function isValidGitRemoteName(name: string): boolean {
-  if (!name || !VALID_REMOTE_RE.test(name)) return false;
-  return hasValidRefSegments(name);
+  return hasValidGitRefName(name);
 }
 
 /** Suggest a safe `ship/<slug>` branch name derived from a hint or changed filenames. */
@@ -92,7 +100,9 @@ export function suggestShipBranchName(changedFiles: readonly string[], hint?: st
 
 function isSafeRelativeFilePath(p: string): boolean {
   if (!p || p.includes("\0") || /[\r\n]/u.test(p)) return false;
-  if (p.startsWith("/") || p.startsWith("\\") || /^[A-Za-z]:/u.test(p)) return false;
+  if (p.startsWith("/") || p.startsWith("\\") || p.endsWith("/") || p.endsWith("\\") || /^[A-Za-z]:/u.test(p)) {
+    return false;
+  }
   const rawSegs = p.split(/[\\/]/u);
   if (rawSegs.some((seg) => seg === "..")) return false;
   const norm = normalizePathForCheck(p);
@@ -123,40 +133,72 @@ export function runPreflight(input: PreflightInput): PreflightResult {
     });
   }
 
-  const parsedRemote = parseGitHubRemoteUrl(input.remoteUrl);
-  if (!parsedRemote) {
+  const pushRemotes = inspection.remotes.filter((r) => r.name === input.remoteName && r.kind === "push");
+  let verifiedPushUrl: string | null = null;
+  let parsedPushRemote: ReturnType<typeof parseGitHubRemoteUrl> = null;
+
+  if (pushRemotes.length === 0) {
     blockers.push({
       code: "non_github_remote",
-      message: input.remoteUrl
-        ? `Remote "${input.remoteName}" (${input.remoteUrl}) is not a supported GitHub.com repository.`
-        : `No GitHub remote found for "${input.remoteName}".`,
+      message: `No push URL found for remote "${input.remoteName}".`,
     });
-  } else if (!repoMeta || !parseRepoSlug(repoMeta.slug)) {
+  } else if (pushRemotes.length > 1) {
     blockers.push({
-      code: "repo_metadata_unavailable",
-      message: `GitHub repository metadata for "${parsedRemote.slug}" is missing or invalid.`,
+      code: "ambiguous_push_remote",
+      message: `Remote "${input.remoteName}" has multiple push URLs; refusing ambiguous push destination.`,
     });
   } else {
-    if (repoMeta.isFork) {
+    verifiedPushUrl = pushRemotes[0]!.url;
+    parsedPushRemote = parseGitHubRemoteUrl(verifiedPushUrl);
+    const parsedInputRemote = parseGitHubRemoteUrl(input.remoteUrl);
+    if (!parsedPushRemote || !parsedInputRemote) {
       blockers.push({
-        code: "fork_repo",
-        message: repoMeta.parentSlug
-          ? `Repository ${repoMeta.slug} is a fork of ${repoMeta.parentSlug}; fork publishing is blocked.`
-          : `Repository ${repoMeta.slug} is a fork; fork publishing is blocked.`,
+        code: "non_github_remote",
+        message: `Remote "${input.remoteName}" (${verifiedPushUrl}) is not a supported GitHub.com repository.`,
       });
-    }
-    const perm = repoMeta.viewerPermission.trim().toLowerCase();
-    if (!PUSH_PERMISSIONS.has(perm)) {
+    } else if (
+      verifiedPushUrl.trim() !== input.remoteUrl.trim() ||
+      parsedPushRemote.slug.toLowerCase() !== parsedInputRemote.slug.toLowerCase()
+    ) {
       blockers.push({
-        code: "insufficient_repo_permission",
-        message: `GitHub user lacks push permission on ${repoMeta.slug} (permission: "${perm || "none"}").`,
+        code: "remote_url_mismatch",
+        message: `Push remote "${input.remoteName}" (${verifiedPushUrl}) does not match inspected remote URL (${input.remoteUrl}).`,
       });
-    }
-    if (!isValidGitBranchName(repoMeta.defaultBranch)) {
+    } else if (!repoMeta) {
       blockers.push({
-        code: "invalid_base_branch",
-        message: `Repository default branch "${repoMeta.defaultBranch}" is not a valid git branch name.`,
+        code: "repo_metadata_unavailable",
+        message: `GitHub repository metadata for "${parsedPushRemote.slug}" is missing.`,
       });
+    } else {
+      const parsedMetaSlug = parseRepoSlug(repoMeta.slug);
+      const parsedOwnerName = parseRepoSlug(`${repoMeta.owner}/${repoMeta.name}`);
+      if (
+        !parsedMetaSlug ||
+        !parsedOwnerName ||
+        parsedMetaSlug.slug.toLowerCase() !== parsedPushRemote.slug.toLowerCase() ||
+        parsedOwnerName.slug.toLowerCase() !== parsedPushRemote.slug.toLowerCase()
+      ) {
+        blockers.push({
+          code: "repo_meta_mismatch",
+          message: `GitHub repository metadata "${repoMeta.slug}" does not match push remote "${parsedPushRemote.slug}".`,
+        });
+      } else {
+        if (repoMeta.isFork) {
+          blockers.push({
+            code: "fork_repo",
+            message: repoMeta.parentSlug
+              ? `Repository ${repoMeta.slug} is a fork of ${repoMeta.parentSlug}; fork publishing is blocked.`
+              : `Repository ${repoMeta.slug} is a fork; fork publishing is blocked.`,
+          });
+        }
+        const perm = repoMeta.viewerPermission.trim().toLowerCase();
+        if (!PUSH_PERMISSIONS.has(perm)) {
+          blockers.push({
+            code: "insufficient_repo_permission",
+            message: `GitHub user lacks push permission on ${repoMeta.slug} (permission: "${perm || "none"}").`,
+          });
+        }
+      }
     }
   }
 
@@ -196,7 +238,7 @@ export function runPreflight(input: PreflightInput): PreflightResult {
     });
   }
 
-  const defaultBranch = repoMeta?.defaultBranch || "main";
+  const defaultBranch = repoMeta ? repoMeta.defaultBranch : "main";
   const explicitBase = input.baseBranch ?? "";
   const requested = input.requestedBranch ?? "";
   const prMatchesCurrentBranch =
@@ -213,15 +255,29 @@ export function runPreflight(input: PreflightInput): PreflightResult {
         ? existingPr.baseRefName
         : defaultBranch;
 
-  const alreadyBlockedDefaultBase = Boolean(repoMeta && !isValidGitBranchName(repoMeta.defaultBranch) && effectiveBase === repoMeta.defaultBranch);
-  if (!isValidGitBranchName(effectiveBase) && !alreadyBlockedDefaultBase) {
+  const resolvedBaseBranch = isValidGitBranchName(effectiveBase) ? effectiveBase : null;
+  if (resolvedBaseBranch === null) {
     blockers.push({
       code: "invalid_base_branch",
       message: `Base branch "${effectiveBase}" is not a valid git branch name.`,
     });
   }
 
-  const filesToStage = [...new Set(input.includeFiles ? [...input.includeFiles] : [...inspection.changedFiles])];
+  const inspectedChangedSet = new Set(inspection.changedFiles);
+  const filesToStage = [
+    ...new Set(input.includeFiles !== undefined ? [...input.includeFiles] : [...inspection.changedFiles]),
+  ];
+  if (input.includeFiles !== undefined) {
+    const uninspectedFiles = filesToStage.filter((f) => !inspectedChangedSet.has(f));
+    if (uninspectedFiles.length > 0) {
+      blockers.push({
+        code: "uninspected_file_path",
+        message: `Requested file(s) did not match inspected changed files: ${uninspectedFiles.join(", ")}`,
+        paths: uninspectedFiles,
+      });
+    }
+  }
+
   const onDefaultOrBase =
     inspection.branch !== null && (inspection.branch === defaultBranch || inspection.branch === effectiveBase);
 
@@ -308,7 +364,7 @@ export function runPreflight(input: PreflightInput): PreflightResult {
   const normFiles = filesToStage.map((f) => normalizePathForCheck(f));
   const normFileSet = new Set(normFiles);
 
-  const hardlinkHits = input.includeFiles
+  const hardlinkHits = input.includeFiles !== undefined
     ? inspection.hardLinks.filter((p) => rawFileSet.has(p) || normFileSet.has(normalizePathForCheck(p)))
     : inspection.hardLinks;
   if (hardlinkHits.length > 0) {
@@ -319,7 +375,7 @@ export function runPreflight(input: PreflightInput): PreflightResult {
     });
   }
 
-  const submoduleHits = input.includeFiles
+  const submoduleHits = input.includeFiles !== undefined
     ? inspection.submodules.filter((sub) => {
         const subRawNoSlash = sub.replace(/\/+$/u, "");
         const subNorm = normalizePathForCheck(sub).replace(/\/+$/u, "");
@@ -354,6 +410,29 @@ export function runPreflight(input: PreflightInput): PreflightResult {
     });
   }
 
+  const expectedFileFingerprints: Record<string, string> = {};
+  const missingFingerprints: string[] = [];
+  for (const file of filesToStage) {
+    const fp = Object.hasOwn(input.fileFingerprints, file) ? input.fileFingerprints[file] : undefined;
+    if (typeof fp !== "string" || fp.trim() === "" || /[\0\r\n]/u.test(fp)) {
+      missingFingerprints.push(file);
+      continue;
+    }
+    Object.defineProperty(expectedFileFingerprints, file, {
+      value: fp,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  if (missingFingerprints.length > 0) {
+    blockers.push({
+      code: "missing_file_fingerprint",
+      message: `Missing or invalid content fingerprint for staged file(s): ${missingFingerprints.join(", ")}`,
+      paths: missingFingerprints,
+    });
+  }
+
   const secretDetails: string[] = [];
   if (input.diffSecretFinding) {
     secretDetails.push(`${input.diffSecretFinding.kind} (line ${input.diffSecretFinding.line})`);
@@ -376,21 +455,33 @@ export function runPreflight(input: PreflightInput): PreflightResult {
     });
   }
 
-  if (blockers.length > 0 || !parsedRemote || !repoMeta || !inspection.headSha || !targetBranch) {
-    return { ok: false, blockers, warnings, plan: null };
+  if (
+    blockers.length > 0 ||
+    verifiedPushUrl === null ||
+    !parsedPushRemote ||
+    !repoMeta ||
+    !inspection.headSha ||
+    !inspection.branch ||
+    !targetBranch
+  ) {
+    return { ok: false, blockers, warnings, resolvedBaseBranch, plan: null };
   }
 
   return {
     ok: true,
     blockers: [],
     warnings,
+    resolvedBaseBranch,
     plan: {
       repoSlug: repoMeta.slug,
       remote: input.remoteName,
+      remoteUrl: verifiedPushUrl,
+      expectedCurrentBranch: inspection.branch,
       targetBranch,
       createBranch,
       baseBranch: effectiveBase,
       filesToStage,
+      expectedFileFingerprints,
       isPrivate: repoMeta.isPrivate,
       existingPr: effectiveExistingPr,
       expectedHeadSha: inspection.headSha,

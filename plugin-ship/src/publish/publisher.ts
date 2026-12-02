@@ -19,21 +19,26 @@ export interface InspectPublishContextOutput {
   remoteUrl: string;
   repoMeta: RepoMeta | null;
   existingPr: PullRequestSummary | null;
+  inspectedBaseBranch: string;
   aheadCount: number;
   commitSubjects: string[];
   diffText: string;
   diffSecretFinding: { kind: string; line: number } | null;
   localSecretMatchSource: string | null;
+  fileFingerprints: Record<string, string>;
 }
 
 export interface PublishChangesInput {
   root: string;
   remote: string;
+  expectedRemoteUrl: string;
   repoSlug: string;
+  expectedCurrentBranch: string;
   targetBranch: string;
   createBranch: boolean;
   baseBranch: string;
   filesToStage: string[];
+  expectedFileFingerprints: Record<string, string>;
   commitMessage: string;
   prTitle: string;
   prBody: string;
@@ -150,16 +155,17 @@ export interface ShipPublishDeps {
     root: string;
     remote?: string;
     baseBranch?: string;
+    requestedBranch?: string;
   }) => Promise<InspectPublishContextOutput>;
   publishChanges: (input: PublishChangesInput) => Promise<PublishChangesOutput>;
   requestInput: (req: PluginInteractionRequest) => Promise<PluginInteractionResult>;
   store: PublishAuditStore;
-  computePins?: (input: { root: string }) => Promise<PinSnapshotOutput>;
-  verifyPins?: (input: {
+  computePins: (input: { root: string }) => Promise<PinSnapshotOutput>;
+  verifyPins: (input: {
     root: string;
     expectedPins: Record<string, string>;
   }) => Promise<PinVerifyOutput>;
-  scanOutboundForLocalSecrets?: (input: {
+  scanOutboundForLocalSecrets: (input: {
     root: string;
     text: string;
   }) => Promise<LocalSecretsScanOutput>;
@@ -218,9 +224,10 @@ function sanitizeExistingPrTitle(rawTitle: string): string {
 }
 
 /**
- * Deterministic publish orchestrator: runs preflight guardrails, synthesizes commit/PR
- * text, enforces interactive confirmation + dwell timing, verifies checkout pins &
- * outbound local-secret scans, and records structured audit entries.
+ * Deterministic publish orchestrator: resolves base/target context, runs preflight
+ * guardrails, synthesizes commit/PR text, enforces mandatory local-secret scans before
+ * preview/card exposure and after edits, enforces interactive confirmation + dwell
+ * timing, verifies checkout pins & file fingerprints, and records structured audit entries.
  */
 export async function runShipPublish(
   opts: RunShipPublishOptions,
@@ -232,29 +239,45 @@ export async function runShipPublish(
     opts.minDwellMs !== undefined && Number.isFinite(opts.minDwellMs) && opts.minDwellMs >= 0
       ? opts.minDwellMs
       : CONFIRM_DWELL_MS;
-
-  const ctx = await deps.inspectPublishContext({
-    root: opts.root,
-    ...(opts.remote ? { remote: opts.remote } : {}),
-    ...(opts.baseBranch ? { baseBranch: opts.baseBranch } : {}),
-  });
-
   const nonInteractive = !opts.threadId || Boolean(opts.skipConfirmation);
-  const preflight = runPreflight({
-    inspection: ctx.inspection,
-    remoteName: ctx.remoteName,
-    remoteUrl: ctx.remoteUrl,
-    repoMeta: ctx.repoMeta,
-    existingPr: ctx.existingPr,
-    aheadCount: ctx.aheadCount,
-    diffSecretFinding: ctx.diffSecretFinding,
-    localSecretMatchSource: ctx.localSecretMatchSource,
-    requestedBranch: opts.requestedBranch,
-    baseBranch: opts.baseBranch,
-    includeFiles: opts.includeFiles,
-    nonInteractive,
-    allowPublicCommit: opts.allowPublicCommit,
-  });
+
+  const inspectContextForBase = (baseBranchOverride?: string) =>
+    deps.inspectPublishContext({
+      root: opts.root,
+      ...(opts.remote ? { remote: opts.remote } : {}),
+      ...(baseBranchOverride
+        ? { baseBranch: baseBranchOverride }
+        : opts.baseBranch
+          ? { baseBranch: opts.baseBranch }
+          : {}),
+      ...(opts.requestedBranch ? { requestedBranch: opts.requestedBranch } : {}),
+    });
+
+  const runPreflightWithContext = (context: InspectPublishContextOutput): PreflightResult =>
+    runPreflight({
+      inspection: context.inspection,
+      remoteName: context.remoteName,
+      remoteUrl: context.remoteUrl,
+      repoMeta: context.repoMeta,
+      existingPr: context.existingPr,
+      aheadCount: context.aheadCount,
+      diffSecretFinding: context.diffSecretFinding,
+      localSecretMatchSource: context.localSecretMatchSource,
+      fileFingerprints: context.fileFingerprints,
+      requestedBranch: opts.requestedBranch,
+      baseBranch: opts.baseBranch,
+      includeFiles: opts.includeFiles,
+      nonInteractive,
+      allowPublicCommit: opts.allowPublicCommit,
+    });
+
+  let ctx = await inspectContextForBase();
+  let preflight = runPreflightWithContext(ctx);
+
+  if (preflight.resolvedBaseBranch !== null && ctx.inspectedBaseBranch !== preflight.resolvedBaseBranch) {
+    ctx = await inspectContextForBase(preflight.resolvedBaseBranch);
+    preflight = runPreflightWithContext(ctx);
+  }
 
   if (!preflight.ok || !preflight.plan) {
     deps.store.appendAudit({
@@ -271,6 +294,40 @@ export async function runShipPublish(
   }
 
   const plan = preflight.plan;
+  if (ctx.inspectedBaseBranch !== plan.baseBranch) {
+    const reason = `Inspected base branch "${ctx.inspectedBaseBranch}" does not match resolved base branch "${plan.baseBranch}".`;
+    deps.store.appendAudit({
+      ts: nowMs(),
+      actor,
+      action: "publish.base_mismatch",
+      outcome: "rejected",
+      detail: {
+        repo: plan.repoSlug,
+        branch: plan.targetBranch,
+        inspectedBaseBranch: ctx.inspectedBaseBranch,
+        expectedBaseBranch: plan.baseBranch,
+      },
+    });
+    return { status: "rejected", preflight, reason };
+  }
+
+  if (
+    typeof deps.computePins !== "function" ||
+    typeof deps.verifyPins !== "function" ||
+    typeof deps.scanOutboundForLocalSecrets !== "function"
+  ) {
+    const reason =
+      "Mandatory publish safety dependencies (computePins, verifyPins, scanOutboundForLocalSecrets) are missing.";
+    deps.store.appendAudit({
+      ts: nowMs(),
+      actor,
+      action: "publish.safety_deps_missing",
+      outcome: "rejected",
+      detail: { repo: plan.repoSlug, branch: plan.targetBranch, reason },
+    });
+    return { status: "rejected", preflight, reason };
+  }
+
   let commitMessage = "";
   if (plan.filesToStage.length > 0) {
     const commitSynth = synthesizeCommitMessage({
@@ -315,20 +372,52 @@ export async function runShipPublish(
   let prBody = textSynth.body;
   let draft = opts.draft ?? plan.existingPr?.isDraft ?? false;
 
-  const initialTextCheck = validateOutboundPrFields(prTitle, prBody);
-  if (!initialTextCheck.ok) {
+  const checkPrFields = (): boolean => {
+    const textCheck = validateOutboundPrFields(prTitle, prBody);
+    if (textCheck.ok) return true;
     deps.store.appendAudit({
       ts: nowMs(),
       actor,
-      action: initialTextCheck.action,
+      action: textCheck.action,
       outcome: "rejected",
       detail: {
         repo: plan.repoSlug,
         branch: plan.targetBranch,
-        ...(initialTextCheck.secretKind ? { kind: initialTextCheck.secretKind } : { reason: initialTextCheck.reason }),
+        ...(textCheck.secretKind ? { kind: textCheck.secretKind } : { reason: textCheck.reason }),
       },
     });
-    return { status: "rejected", preflight, reason: initialTextCheck.reason };
+    rejectedReason = textCheck.reason;
+    return false;
+  };
+
+  let rejectedReason = "";
+  if (!checkPrFields()) {
+    return { status: "rejected", preflight, reason: rejectedReason };
+  }
+
+  const scanOutboundLocalSecrets = async (): Promise<{ ok: true } | { ok: false; reason: string }> => {
+    const textToScan = [plan.filesToStage.length > 0 ? commitMessage : "", prTitle, prBody]
+      .filter(Boolean)
+      .join("\n");
+    const localScan = await deps.scanOutboundForLocalSecrets({ root: opts.root, text: textToScan });
+    if (!localScan.ok) {
+      const matchedSource = localScan.matchedSource ?? "unknown";
+      const reason = `Potential local secret or incomplete credential scan blocked outbound publish text (${matchedSource}).`;
+      deps.store.appendAudit({
+        ts: nowMs(),
+        actor,
+        action: "publish.secret_rejected",
+        outcome: "rejected",
+        detail: { repo: plan.repoSlug, branch: plan.targetBranch, matchedSource },
+      });
+      return { ok: false, reason };
+    }
+    return { ok: true };
+  };
+
+  const preExposeScan = await scanOutboundLocalSecrets();
+  if (!preExposeScan.ok) {
+    return { status: "rejected", preflight, reason: preExposeScan.reason };
   }
 
   if (opts.dryRun) {
@@ -343,21 +432,7 @@ export async function runShipPublish(
     };
   }
 
-  const capturePinSnapshot = async (): Promise<{ ok: true; snap: PinSnapshotOutput | null } | { ok: false; reason: string }> => {
-    if (deps.verifyPins && !deps.computePins) {
-      const reason = "Checkout pin verification requires computePins dependency.";
-      deps.store.appendAudit({
-        ts: nowMs(),
-        actor,
-        action: "publish.pins_failed",
-        outcome: "rejected",
-        detail: { repo: plan.repoSlug, branch: plan.targetBranch, reason },
-      });
-      return { ok: false, reason };
-    }
-    if (!deps.computePins) {
-      return { ok: true, snap: null };
-    }
+  const capturePinSnapshot = async (): Promise<{ ok: true; snap: PinSnapshotOutput } | { ok: false; reason: string }> => {
     const snap = await deps.computePins({ root: opts.root });
     if (!snap.ok) {
       const reason = snap.error || "Failed to capture checkout tamper-detection pins.";
@@ -373,7 +448,7 @@ export async function runShipPublish(
     return { ok: true, snap };
   };
 
-  let pinSnap: PinSnapshotOutput | null = null;
+  let pinSnap: PinSnapshotOutput;
 
   if (opts.threadId && !opts.skipConfirmation) {
     const pinCapture = await capturePinSnapshot();
@@ -481,6 +556,30 @@ export async function runShipPublish(
       commitMessage = sub.commitMessage.trim();
     }
     if (typeof sub.draft === "boolean") draft = sub.draft;
+
+    if (!checkPrFields()) {
+      return { status: "rejected", preflight, reason: rejectedReason };
+    }
+
+    if (plan.filesToStage.length > 0) {
+      const cmCheck = validateCommitMessage(commitMessage);
+      if (!cmCheck.ok) {
+        const reason = `Invalid commit message: ${cmCheck.reason}`;
+        deps.store.appendAudit({
+          ts: nowMs(),
+          actor,
+          action: "publish.invalid_commit_msg",
+          outcome: "rejected",
+          detail: { repo: plan.repoSlug, branch: plan.targetBranch, reason },
+        });
+        return { status: "rejected", preflight, reason };
+      }
+    }
+
+    const postEditScan = await scanOutboundLocalSecrets();
+    if (!postEditScan.ok) {
+      return { status: "rejected", preflight, reason: postEditScan.reason };
+    }
   } else if (!opts.skipConfirmation && !opts.confirm) {
     return {
       status: "confirmation_required",
@@ -498,95 +597,35 @@ export async function runShipPublish(
     pinSnap = pinCapture.snap;
   }
 
-  const outboundCheck = validateOutboundPrFields(prTitle, prBody);
-  if (!outboundCheck.ok) {
+  const pinVerify = await deps.verifyPins({ root: opts.root, expectedPins: pinSnap.pins });
+  if (!pinVerify.ok) {
+    const reason = pinVerify.reason || `Checkout pin drift detected (${pinVerify.driftedKey ?? "unknown"}).`;
     deps.store.appendAudit({
       ts: nowMs(),
       actor,
-      action: outboundCheck.action,
+      action: "publish.pin_drift",
       outcome: "rejected",
       detail: {
         repo: plan.repoSlug,
         branch: plan.targetBranch,
-        ...(outboundCheck.secretKind ? { kind: outboundCheck.secretKind } : { reason: outboundCheck.reason }),
+        driftedKey: pinVerify.driftedKey,
+        reason,
       },
     });
-    return { status: "rejected", preflight, reason: outboundCheck.reason };
-  }
-
-  if (plan.filesToStage.length > 0) {
-    const cmCheck = validateCommitMessage(commitMessage);
-    if (!cmCheck.ok) {
-      const reason = `Invalid commit message: ${cmCheck.reason}`;
-      deps.store.appendAudit({
-        ts: nowMs(),
-        actor,
-        action: "publish.invalid_commit_msg",
-        outcome: "rejected",
-        detail: { repo: plan.repoSlug, branch: plan.targetBranch, reason },
-      });
-      return { status: "rejected", preflight, reason };
-    }
-  }
-
-  if (deps.scanOutboundForLocalSecrets) {
-    const textToScan = [plan.filesToStage.length > 0 ? commitMessage : "", prTitle, prBody]
-      .filter(Boolean)
-      .join("\n");
-    const localScan = await deps.scanOutboundForLocalSecrets({ root: opts.root, text: textToScan });
-    if (!localScan.ok) {
-      const matchedSource = localScan.matchedSource ?? "unknown";
-      const reason = `Potential local secret or incomplete credential scan blocked outbound publish text (${matchedSource}).`;
-      deps.store.appendAudit({
-        ts: nowMs(),
-        actor,
-        action: "publish.secret_rejected",
-        outcome: "rejected",
-        detail: { repo: plan.repoSlug, branch: plan.targetBranch, matchedSource },
-      });
-      return { status: "rejected", preflight, reason };
-    }
-  }
-
-  if (deps.verifyPins) {
-    if (!pinSnap) {
-      const reason = "Checkout pin snapshot missing before publish.";
-      deps.store.appendAudit({
-        ts: nowMs(),
-        actor,
-        action: "publish.pins_failed",
-        outcome: "rejected",
-        detail: { repo: plan.repoSlug, branch: plan.targetBranch, reason },
-      });
-      return { status: "rejected", preflight, reason };
-    }
-    const pinVerify = await deps.verifyPins({ root: opts.root, expectedPins: pinSnap.pins });
-    if (!pinVerify.ok) {
-      const reason = pinVerify.reason || `Checkout pin drift detected (${pinVerify.driftedKey ?? "unknown"}).`;
-      deps.store.appendAudit({
-        ts: nowMs(),
-        actor,
-        action: "publish.pin_drift",
-        outcome: "rejected",
-        detail: {
-          repo: plan.repoSlug,
-          branch: plan.targetBranch,
-          driftedKey: pinVerify.driftedKey,
-          reason,
-        },
-      });
-      return { status: "rejected", preflight, reason };
-    }
+    return { status: "rejected", preflight, reason };
   }
 
   const rawPublish = await deps.publishChanges({
     root: opts.root,
     remote: plan.remote,
+    expectedRemoteUrl: plan.remoteUrl,
     repoSlug: plan.repoSlug,
+    expectedCurrentBranch: plan.expectedCurrentBranch,
     targetBranch: plan.targetBranch,
     createBranch: plan.createBranch,
     baseBranch: plan.baseBranch,
     filesToStage: plan.filesToStage,
+    expectedFileFingerprints: plan.expectedFileFingerprints,
     commitMessage,
     prTitle,
     prBody,

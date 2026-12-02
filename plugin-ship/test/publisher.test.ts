@@ -1,6 +1,6 @@
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
-import type { PluginInteractionRequest, PluginInteractionResult } from "@get-bb/plugin-sdk";
+import type { PluginInteractionRequest } from "@get-bb/plugin-sdk";
 import type { CheckoutInspection } from "../src/contract.js";
 import { MIGRATIONS, ShipStore } from "../src/db.js";
 import type { PullRequestSummary, RepoMeta } from "../src/github/client.js";
@@ -89,9 +89,23 @@ function baseExistingPr(overrides: Partial<PullRequestSummary> = {}): PullReques
   };
 }
 
+function fingerprintsFor(files: readonly string[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const f of files) {
+    Object.defineProperty(out, f, {
+      value: `sha256:${f}`,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return out;
+}
+
 function basePreflightInput(overrides: Partial<PreflightInput> = {}): PreflightInput {
+  const inspection = overrides.inspection ?? baseInspection();
   return {
-    inspection: baseInspection(),
+    inspection,
     remoteName: "origin",
     remoteUrl: "git@github.com:acme/demo.git",
     repoMeta: baseRepoMeta(),
@@ -99,22 +113,26 @@ function basePreflightInput(overrides: Partial<PreflightInput> = {}): PreflightI
     aheadCount: 1,
     diffSecretFinding: null,
     localSecretMatchSource: null,
+    fileFingerprints: overrides.fileFingerprints ?? fingerprintsFor(inspection.changedFiles),
     ...overrides,
   };
 }
 
 function baseContext(overrides: Partial<InspectPublishContextOutput> = {}): InspectPublishContextOutput {
+  const inspection = overrides.inspection ?? baseInspection();
   return {
-    inspection: baseInspection(),
+    inspection,
     remoteName: "origin",
     remoteUrl: "git@github.com:acme/demo.git",
     repoMeta: baseRepoMeta(),
     existingPr: null,
+    inspectedBaseBranch: "main",
     aheadCount: 1,
     commitSubjects: ["Add ship publisher workflow"],
     diffText: "+ export const publisherReady = true;\n",
     diffSecretFinding: null,
     localSecretMatchSource: null,
+    fileFingerprints: overrides.fileFingerprints ?? fingerprintsFor(inspection.changedFiles),
     ...overrides,
   };
 }
@@ -284,41 +302,144 @@ describe("pr-texts synthesis", () => {
 });
 
 describe("preflight validation & guardrails", () => {
-  it("strictly validates branch names, remote names, and suggested branch names", () => {
+  it("validates Git-compatible branch/remote names while keeping generated branch slugs narrow (S7)", () => {
     expect(isValidGitBranchName("feat/demo-1.0")).toBe(true);
     expect(isValidGitBranchName("ship/src-widget")).toBe(true);
+    expect(isValidGitBranchName("_release")).toBe(true);
+    expect(isValidGitBranchName("feat/añadir")).toBe(true);
+    expect(isValidGitBranchName("feat/a+b")).toBe(true);
+    expect(isValidGitBranchName("feat/a./b")).toBe(true);
+    expect(isValidGitBranchName("feat/@bar")).toBe(true);
+
     expect(isValidGitBranchName("HEAD")).toBe(false);
+    expect(isValidGitBranchName("@")).toBe(false);
     expect(isValidGitBranchName(" feat/demo")).toBe(false);
     expect(isValidGitBranchName("feat/demo ")).toBe(false);
     expect(isValidGitBranchName("feat/demo\n")).toBe(false);
+    expect(isValidGitBranchName("feat/\u200Bdemo")).toBe(false);
     expect(isValidGitBranchName("-feat")).toBe(false);
+    expect(isValidGitBranchName("feat/a~b")).toBe(false);
+    expect(isValidGitBranchName("feat/a^b")).toBe(false);
+    expect(isValidGitBranchName("feat/a:b")).toBe(false);
+    expect(isValidGitBranchName("feat/a?b")).toBe(false);
+    expect(isValidGitBranchName("feat/a*b")).toBe(false);
+    expect(isValidGitBranchName("feat/a[b")).toBe(false);
+    expect(isValidGitBranchName("feat/a\\b")).toBe(false);
     expect(isValidGitBranchName("feat..bar")).toBe(false);
     expect(isValidGitBranchName("feat@{0}")).toBe(false);
     expect(isValidGitBranchName("feat//bar")).toBe(false);
+    expect(isValidGitBranchName("/feat")).toBe(false);
     expect(isValidGitBranchName("feat/")).toBe(false);
     expect(isValidGitBranchName("feat.")).toBe(false);
     expect(isValidGitBranchName("feat.lock")).toBe(false);
     expect(isValidGitBranchName("a/.hidden")).toBe(false);
-    expect(isValidGitBranchName("a/b./c")).toBe(false);
     expect(isValidGitBranchName("a/b.lock/c")).toBe(false);
+    expect(isValidGitBranchName("a".repeat(256))).toBe(false);
 
     expect(isValidGitRemoteName("origin")).toBe(true);
     expect(isValidGitRemoteName("_upstream")).toBe(true);
     expect(isValidGitRemoteName(" origin")).toBe(false);
     expect(isValidGitRemoteName("origin ")).toBe(false);
     expect(isValidGitRemoteName("-origin")).toBe(false);
+    expect(isValidGitRemoteName("@")).toBe(false);
     expect(isValidGitRemoteName("origin/bad..ref")).toBe(false);
     expect(isValidGitRemoteName("origin/bad.lock")).toBe(false);
 
     expect(suggestShipBranchName(["src/widget.ts"])).toBe("ship/src-widget");
     expect(suggestShipBranchName(["src/\u200Bwidget.ts"])).toBe("ship/src-widget");
+    expect(suggestShipBranchName(["feat/añadir.ts"])).toBe("ship/feat-a-adir");
     expect(suggestShipBranchName(["---"])).toBe("ship/changes");
-    // 48-char slug ending with a dash boundary strips trailing hyphen cleanly
     const hintAtBoundary = `${"a".repeat(47)}!${"b".repeat(10)}`;
     expect(suggestShipBranchName([], hintAtBoundary)).toBe(`ship/${"a".repeat(47)}`);
+
+    // Repo with `_release` defaultBranch publishes cleanly
+    const underscoreBase = runPreflight(
+      basePreflightInput({
+        repoMeta: baseRepoMeta({ defaultBranch: "_release" }),
+      }),
+    );
+    expect(underscoreBase.ok).toBe(true);
+    expect(underscoreBase.plan?.baseBranch).toBe("_release");
+
+    // Repo with invalid defaultBranch succeeds when valid explicit baseBranch is given, and blocks when omitted
+    const explicitValidOverride = runPreflight(
+      basePreflightInput({
+        repoMeta: baseRepoMeta({ defaultBranch: "../bad" }),
+        baseBranch: "main",
+      }),
+    );
+    expect(explicitValidOverride.ok).toBe(true);
+    expect(explicitValidOverride.plan?.baseBranch).toBe("main");
+
+    const invalidOmitted = runPreflight(
+      basePreflightInput({
+        repoMeta: baseRepoMeta({ defaultBranch: "../bad" }),
+      }),
+    );
+    expect(invalidOmitted.ok).toBe(false);
+    expect(invalidOmitted.blockers.map((b) => b.code)).toContain("invalid_base_branch");
   });
 
-  it("blocks invalid remotes, missing/bad repo metadata, insufficient permissions, forks, invalid checkouts, and invalid counts", () => {
+  it("binds single verified push URL to repoMeta and blocks mismatches, missing/ambiguous push URLs, permissions, and bad checkouts (S1)", () => {
+    // Public push URL paired with private repoMeta for a different repo must fail closed
+    const mismatchedRepo = runPreflight(
+      basePreflightInput({
+        inspection: baseInspection({
+          remotes: [{ name: "origin", url: "https://github.com/acme/public-repo.git", kind: "push" }],
+        }),
+        remoteUrl: "https://github.com/acme/public-repo.git",
+        repoMeta: baseRepoMeta({ slug: "acme/private-repo", name: "private-repo", isPrivate: true }),
+      }),
+    );
+    expect(mismatchedRepo.ok).toBe(false);
+    expect(mismatchedRepo.blockers.map((b) => b.code)).toContain("repo_meta_mismatch");
+
+    // repoMeta owner/name inconsistent with repoMeta.slug
+    const mismatchedOwnerName = runPreflight(
+      basePreflightInput({
+        repoMeta: baseRepoMeta({ slug: "acme/demo", owner: "evil", name: "demo" }),
+      }),
+    );
+    expect(mismatchedOwnerName.ok).toBe(false);
+    expect(mismatchedOwnerName.blockers.map((b) => b.code)).toContain("repo_meta_mismatch");
+
+    // Inspected push remote URL disagrees with remoteUrl
+    const urlMismatch = runPreflight(
+      basePreflightInput({
+        inspection: baseInspection({
+          remotes: [{ name: "origin", url: "https://github.com/acme/other.git", kind: "push" }],
+        }),
+        remoteUrl: "git@github.com:acme/demo.git",
+      }),
+    );
+    expect(urlMismatch.ok).toBe(false);
+    expect(urlMismatch.blockers.map((b) => b.code)).toContain("remote_url_mismatch");
+
+    // Multiple push URLs on the same remote name -> ambiguous_push_remote
+    const multiPush = runPreflight(
+      basePreflightInput({
+        inspection: baseInspection({
+          remotes: [
+            { name: "origin", url: "git@github.com:acme/demo.git", kind: "push" },
+            { name: "origin", url: "git@github.com:acme/mirror.git", kind: "push" },
+          ],
+        }),
+      }),
+    );
+    expect(multiPush.ok).toBe(false);
+    expect(multiPush.blockers.map((b) => b.code)).toContain("ambiguous_push_remote");
+
+    // Only a fetch remote entry exists (no push entry)
+    const noPush = runPreflight(
+      basePreflightInput({
+        inspection: baseInspection({
+          remotes: [{ name: "origin", url: "git@github.com:acme/demo.git", kind: "fetch" }],
+        }),
+      }),
+    );
+    expect(noPush.ok).toBe(false);
+    expect(noPush.blockers.map((b) => b.code)).toContain("non_github_remote");
+
     const rBadRemote = runPreflight(
       basePreflightInput({
         remoteName: "-bad remote",
@@ -347,6 +468,8 @@ describe("preflight validation & guardrails", () => {
         basePreflightInput({ repoMeta: baseRepoMeta({ viewerPermission: perm }) }),
       );
       expect(rOk.ok).toBe(true);
+      expect(rOk.plan?.remoteUrl).toBe("git@github.com:acme/demo.git");
+      expect(rOk.plan?.expectedCurrentBranch).toBe("feat/demo");
     }
 
     const rMulti = runPreflight(
@@ -374,7 +497,6 @@ describe("preflight validation & guardrails", () => {
       ]),
     );
 
-    // Supports 64-character SHA-256 object format repos
     const rSha256 = runPreflight(
       basePreflightInput({
         inspection: baseInspection({ headSha: "f".repeat(64) }),
@@ -384,7 +506,7 @@ describe("preflight validation & guardrails", () => {
     expect(rSha256.plan?.expectedHeadSha).toBe("f".repeat(64));
   });
 
-  it("validates branch/base rules, cross-repo PRs, branch switches, and preserves raw labels (no premature steward label block)", () => {
+  it("validates branch/base rules, cross-repo PRs, branch switches, and preserves raw labels", () => {
     const onDefault = runPreflight(
       basePreflightInput({
         inspection: baseInspection({ branch: "main", changedFiles: ["src/widget.ts"] }),
@@ -396,7 +518,6 @@ describe("preflight validation & guardrails", () => {
     expect(onDefault.plan?.targetBranch).toBe("ship/src-widget");
     expect(onDefault.warnings.map((w) => w.code)).toContain("create_branch_from_default");
 
-    // Auto-suggested branch collides with baseBranch -> disambiguates cleanly
     const collisionAvoid = runPreflight(
       basePreflightInput({
         inspection: baseInspection({ branch: "ship/changes", changedFiles: [] }),
@@ -450,7 +571,6 @@ describe("preflight validation & guardrails", () => {
     expect(baseMismatch.ok).toBe(false);
     expect(baseMismatch.blockers.map((b) => b.code)).toContain("base_branch_mismatch");
 
-    // Contract delta (PR #21 S11): Steward labels remain raw and are NOT blocked prematurely in PR 2B
     const rawLabelsPr = baseExistingPr({ labels: ["claude-pr-steward-active", "needs-review"] });
     const withRawLabels = runPreflight(
       basePreflightInput({
@@ -462,7 +582,6 @@ describe("preflight validation & guardrails", () => {
     expect(withRawLabels.ok).toBe(true);
     expect(withRawLabels.plan?.existingPr?.labels).toEqual(["claude-pr-steward-active", "needs-review"]);
 
-    // Switching to a new branch via requestedBranch clears existingPr and enforces nothing_to_ship if clean + aheadCount 0
     const switchAwayClean = runPreflight(
       basePreflightInput({
         inspection: baseInspection({ branch: "feat/demo", changedFiles: [], isClean: true }),
@@ -485,9 +604,54 @@ describe("preflight validation & guardrails", () => {
     expect(switchAwayWithFiles.ok).toBe(true);
     expect(switchAwayWithFiles.plan?.createBranch).toBe(true);
     expect(switchAwayWithFiles.plan?.existingPr).toBeNull();
+    expect(switchAwayWithFiles.resolvedBaseBranch).toBe("main");
   });
 
-  it("blocks unsafe file paths, normalized hardlinks/submodules, secret filenames, never-edit paths, secrets, and non-interactive public commits", () => {
+  it("enforces exact includeFiles matching, file fingerprints, path safety, hardlinks/submodules, secret guards, and public repo guard (S2, S4)", () => {
+    // S2: directory names or non-exact paths in includeFiles are blocked even if they contain protected workflows
+    const dirInclude = runPreflight(
+      basePreflightInput({
+        inspection: baseInspection({
+          changedFiles: ["nested/.github/workflows/ci.yml", "src/app.ts"],
+        }),
+        includeFiles: ["nested", "src", "./src/app.ts"],
+      }),
+    );
+    expect(dirInclude.ok).toBe(false);
+    expect(dirInclude.blockers.map((b) => b.code)).toContain("uninspected_file_path");
+    expect(dirInclude.blockers.find((b) => b.code === "uninspected_file_path")?.paths).toEqual([
+      "nested",
+      "src",
+      "./src/app.ts",
+    ]);
+
+    // S4: Missing, empty, or prototype-inherited fileFingerprints block preflight; only staged entries enter expectedFileFingerprints
+    const missingFp = runPreflight(
+      basePreflightInput({
+        inspection: baseInspection({ changedFiles: ["src/index.ts", "toString"] }),
+        fileFingerprints: { "src/index.ts": "" },
+      }),
+    );
+    expect(missingFp.ok).toBe(false);
+    expect(missingFp.blockers.map((b) => b.code)).toContain("missing_file_fingerprint");
+    expect(missingFp.blockers.find((b) => b.code === "missing_file_fingerprint")?.paths).toEqual([
+      "src/index.ts",
+      "toString",
+    ]);
+
+    const selectiveClean = runPreflight(
+      basePreflightInput({
+        inspection: baseInspection({ changedFiles: [".env", "src/clean.ts", "src/other.ts"] }),
+        includeFiles: ["src/clean.ts", "src/clean.ts"],
+        fileFingerprints: fingerprintsFor([".env", "src/clean.ts", "src/other.ts"]),
+      }),
+    );
+    expect(selectiveClean.ok).toBe(true);
+    expect(selectiveClean.plan?.filesToStage).toEqual(["src/clean.ts"]);
+    expect(selectiveClean.plan?.expectedFileFingerprints).toEqual({
+      "src/clean.ts": "sha256:src/clean.ts",
+    });
+
     const blocked = runPreflight(
       basePreflightInput({
         inspection: baseInspection({
@@ -517,7 +681,6 @@ describe("preflight validation & guardrails", () => {
     expect(secMsg).toContain("AWS access key id");
     expect(secMsg).toContain("local_secrets_incomplete:truncated:.env");
 
-    // Traversal, absolute paths, drive letters, NUL bytes, and normalized hardlink/submodule evasion via includeFiles
     const bypass = runPreflight(
       basePreflightInput({
         inspection: baseInspection({
@@ -530,6 +693,7 @@ describe("preflight validation & guardrails", () => {
           "a/../b.ts",
           "C:\\secret.txt",
           "bad\0file",
+          "src/dir/",
           "\u200B",
           "./src/app.ts",
           "SRC//app.ts",
@@ -539,20 +703,14 @@ describe("preflight validation & guardrails", () => {
     );
     expect(bypass.ok).toBe(false);
     expect(bypass.blockers.map((b) => b.code)).toEqual(
-      expect.arrayContaining(["invalid_file_path", "hardlink_changed_file", "submodule_changed"]),
+      expect.arrayContaining([
+        "uninspected_file_path",
+        "invalid_file_path",
+        "hardlink_changed_file",
+        "submodule_changed",
+      ]),
     );
 
-    // Selective includeFiles safely omits untracked `.env` when other files are clean
-    const selectiveClean = runPreflight(
-      basePreflightInput({
-        inspection: baseInspection({ changedFiles: [".env", "src/clean.ts"] }),
-        includeFiles: ["src/clean.ts", "src/clean.ts"],
-      }),
-    );
-    expect(selectiveClean.ok).toBe(true);
-    expect(selectiveClean.plan?.filesToStage).toEqual(["src/clean.ts"]);
-
-    // Public repo rules: interactive ok, clean aheadCount>0 ok, explicit allowPublicCommit ok
     expect(
       runPreflight(
         basePreflightInput({
@@ -604,12 +762,78 @@ describe("runShipPublish orchestration & security invariants", () => {
         return { outcome: "cancelled", reason: "user" };
       },
       store,
+      computePins: async () => ({ ok: true, pins: { "git:config": "pin-default" }, error: null }),
+      verifyPins: async () => ({ ok: true, driftedKey: null, reason: null }),
+      scanOutboundForLocalSecrets: async () => ({ ok: true, matchedSource: null }),
       ...overrides,
     };
     return { deps, publishCalls, requests };
   }
 
-  it("handles blocked preflight, invalid commitMessageHint, dry-run, CLI confirmation_required, confirm=true, and publish failure", async () => {
+  it("re-inspects context when preflight resolves a different base branch and fails closed on persistent mismatch (S3)", async () => {
+    const store = createTestStore();
+
+    // Open PR targets "release", but caller requests a new branch (so preflight resolves base="main")
+    const seenInputs: Array<{ baseBranch?: string; requestedBranch?: string }> = [];
+    const reinspectSetup = makeDeps(store, {
+      inspectPublishContext: async ({ baseBranch, requestedBranch }) => {
+        seenInputs.push({ baseBranch, requestedBranch });
+        if (baseBranch !== "main") {
+          return baseContext({
+            inspection: baseInspection({ branch: "feat/demo", changedFiles: [] }),
+            existingPr: baseExistingPr({ baseRefName: "release" }),
+            inspectedBaseBranch: "release",
+            aheadCount: 0,
+            commitSubjects: ["Old release subject"],
+            fileFingerprints: {},
+          });
+        }
+        return baseContext({
+          inspection: baseInspection({ branch: "feat/demo", changedFiles: ["src/rebased.ts"] }),
+          existingPr: baseExistingPr({ baseRefName: "release" }),
+          inspectedBaseBranch: "main",
+          aheadCount: 2,
+          commitSubjects: ["Add change against main"],
+          fileFingerprints: fingerprintsFor(["src/rebased.ts"]),
+        });
+      },
+    });
+
+    const reinspectRes = await runShipPublish(
+      { hostId: "host_1", root: "/tmp/repo", requestedBranch: "feat/new", confirm: true, nowMs: () => 500 },
+      reinspectSetup.deps,
+    );
+    expect(reinspectRes.status).toBe("published");
+    expect(seenInputs).toEqual([
+      { baseBranch: undefined, requestedBranch: "feat/new" },
+      { baseBranch: "main", requestedBranch: "feat/new" },
+    ]);
+    expect(reinspectSetup.publishCalls[0]).toMatchObject({
+      targetBranch: "feat/new",
+      baseBranch: "main",
+      createBranch: true,
+      createPr: true,
+      prTitle: "Add change against main",
+      expectedFileFingerprints: { "src/rebased.ts": "sha256:src/rebased.ts" },
+    });
+
+    // If re-inspection still disagrees on inspectedBaseBranch, fail closed with publish.base_mismatch
+    const mismatchSetup = makeDeps(store, {
+      inspectPublishContext: async () =>
+        baseContext({
+          inspectedBaseBranch: "wrong-base",
+        }),
+    });
+    const mismatchRes = await runShipPublish(
+      { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => 600 },
+      mismatchSetup.deps,
+    );
+    expect(mismatchRes.status).toBe("rejected");
+    expect(mismatchSetup.publishCalls).toHaveLength(0);
+    expect(store.listAudit({ limit: 1 })[0]!.action).toBe("publish.base_mismatch");
+  });
+
+  it("handles blocked preflight, missing runtime safety deps, invalid commitMessageHint, dry-run, CLI confirmation_required, confirm=true, and publish failure (S5)", async () => {
     const store = createTestStore();
 
     // 1) Blocked preflight
@@ -631,7 +855,22 @@ describe("runShipPublish orchestration & security invariants", () => {
       ts: 1000,
     });
 
-    // 2) Invalid commitMessageHint with secret (does not leak raw secret in reason or audit log)
+    // 2) S5: Missing mandatory safety deps fails closed at runtime before requestInput or publishChanges
+    for (const missingKey of ["computePins", "verifyPins", "scanOutboundForLocalSecrets"] as const) {
+      const setup = makeDeps(store);
+      const incompleteDeps = { ...setup.deps } as Record<string, unknown>;
+      delete incompleteDeps[missingKey];
+      const res = await runShipPublish(
+        { hostId: "host_1", root: "/tmp/repo", threadId: "thr_1", confirm: true, nowMs: () => 1500 },
+        incompleteDeps as unknown as ShipPublishDeps,
+      );
+      expect(res.status).toBe("rejected");
+      expect(setup.requests).toHaveLength(0);
+      expect(setup.publishCalls).toHaveLength(0);
+      expect(store.listAudit({ limit: 1 })[0]!.action).toBe("publish.safety_deps_missing");
+    }
+
+    // 3) Invalid commitMessageHint with secret (never echoes raw secret)
     const secretHint = `ship: token ${["sk-", "live-secretvalue1234567890123"].join("")}`;
     const badCommitSetup = makeDeps(store);
     const badCommitRes = await runShipPublish(
@@ -644,7 +883,7 @@ describe("runShipPublish orchestration & security invariants", () => {
     expect(commitAudit.action).toBe("publish.invalid_commit_msg");
     expect(commitAudit.detailJson).not.toContain("sk-live-");
 
-    // 3) Dry run records zero audits and zero mutations
+    // 4) Dry run records zero audits and zero mutations
     const beforeAuditCount = store.listAudit({ limit: 50 }).length;
     const drySetup = makeDeps(store);
     const dryRes = await runShipPublish(
@@ -661,7 +900,7 @@ describe("runShipPublish orchestration & security invariants", () => {
     expect(drySetup.publishCalls).toHaveLength(0);
     expect(store.listAudit({ limit: 50 })).toHaveLength(beforeAuditCount);
 
-    // 4) CLI without --confirm returns confirmation_required without mutations
+    // 5) CLI without --confirm returns confirmation_required without mutations
     const cliNeedConfirm = makeDeps(store);
     const needConfirmRes = await runShipPublish(
       { hostId: "host_1", root: "/tmp/repo" },
@@ -670,7 +909,7 @@ describe("runShipPublish orchestration & security invariants", () => {
     expect(needConfirmRes.status).toBe("confirmation_required");
     expect(cliNeedConfirm.publishCalls).toHaveLength(0);
 
-    // 5) CLI with confirm=true publishes and records audit
+    // 6) CLI with confirm=true publishes and records audit
     const cliConfirm = makeDeps(store);
     const publishedRes = await runShipPublish(
       { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => 3000 },
@@ -684,7 +923,7 @@ describe("runShipPublish orchestration & security invariants", () => {
       ts: 3000,
     });
 
-    // 6) Underlying publishChanges failure records publish.failed
+    // 7) Underlying publishChanges failure records publish.failed
     const cliFail = makeDeps(store, {
       publishChanges: async (input) =>
         defaultPublishOutput({
@@ -710,10 +949,69 @@ describe("runShipPublish orchestration & security invariants", () => {
     });
   });
 
+  it("scans outbound text for local secrets BEFORE dry-run/confirmation card and AGAIN after confirmation edits (S6)", async () => {
+    const store = createTestStore();
+
+    // Pre-card scan fails -> zero requestInput calls, zero dry-run exposure
+    const preLeakInteractive = makeDeps(store, {
+      scanOutboundForLocalSecrets: async () => ({
+        ok: false,
+        matchedSource: "API_KEY in .env",
+      }),
+    });
+    const preLeakCardRes = await runShipPublish(
+      { hostId: "host_1", root: "/tmp/repo", threadId: "thr_1", nowMs: () => 1000 },
+      preLeakInteractive.deps,
+    );
+    expect(preLeakCardRes.status).toBe("rejected");
+    expect(preLeakInteractive.requests).toHaveLength(0);
+    expect(preLeakInteractive.publishCalls).toHaveLength(0);
+    expect(store.listAudit({ limit: 1 })[0]!.action).toBe("publish.secret_rejected");
+
+    const preLeakDryRes = await runShipPublish(
+      { hostId: "host_1", root: "/tmp/repo", dryRun: true, nowMs: () => 2000 },
+      preLeakInteractive.deps,
+    );
+    expect(preLeakDryRes.status).toBe("rejected");
+
+    // Pre-card scan passes, user edits a local secret into confirmation card -> post-edit scan blocks publishChanges
+    let scanCalls = 0;
+    let requestCalls = 0;
+    let clock = 10_000;
+    const postEditLeak = makeDeps(store, {
+      scanOutboundForLocalSecrets: async ({ text }) => {
+        scanCalls += 1;
+        if (text.includes("edited-local-secret")) {
+          return { ok: false, matchedSource: "LOCAL_SECRET in .env" };
+        }
+        return { ok: true, matchedSource: null };
+      },
+      requestInput: async () => {
+        requestCalls += 1;
+        clock += 4000;
+        return {
+          outcome: "submitted",
+          value: {
+            approved: true,
+            prBody: "## Summary\n\n- Contains edited-local-secret value",
+          },
+        };
+      },
+    });
+    const postEditRes = await runShipPublish(
+      { hostId: "host_1", root: "/tmp/repo", threadId: "thr_1", nowMs: () => clock },
+      postEditLeak.deps,
+    );
+    expect(postEditRes.status).toBe("rejected");
+    expect(scanCalls).toBe(2);
+    expect(requestCalls).toBe(1);
+    expect(postEditLeak.publishCalls).toHaveLength(0);
+    expect(store.listAudit({ limit: 1 })[0]!.action).toBe("publish.secret_rejected");
+  });
+
   it("enforces interactive dwell timing (including rollback and invalid minDwellMs), strict approval, and cancellation", async () => {
     const store = createTestStore();
 
-    // 1) Fast submission (< 3.5s) rejected
     let clock = 10_000;
     const earlySetup = makeDeps(store, {
       requestInput: async () => {
@@ -732,7 +1030,6 @@ describe("runShipPublish orchestration & security invariants", () => {
     expect(earlySetup.publishCalls).toHaveLength(0);
     expect(store.listAudit({ limit: 1 })[0]!.action).toBe("publish.dwell_rejected");
 
-    // 2) Clock rollback (elapsedMs < 0) rejected
     let rollbackClock = 20_000;
     const rollbackSetup = makeDeps(store, {
       requestInput: async () => {
@@ -747,7 +1044,6 @@ describe("runShipPublish orchestration & security invariants", () => {
     expect(rollbackRes.status).toBe("rejected");
     expect(rollbackSetup.publishCalls).toHaveLength(0);
 
-    // 3) NaN / negative minDwellMs falls back to CONFIRM_DWELL_MS (3500ms)
     for (const badMin of [Number.NaN, -100]) {
       let c = 30_000;
       const badMinSetup = makeDeps(store, {
@@ -766,7 +1062,6 @@ describe("runShipPublish orchestration & security invariants", () => {
       });
     }
 
-    // 4) Cancelled interaction outcome
     const cancelSetup = makeDeps(store, {
       requestInput: async () => ({ outcome: "cancelled", reason: "timeout" }),
     });
@@ -776,7 +1071,6 @@ describe("runShipPublish orchestration & security invariants", () => {
     );
     expect(cancelRes).toMatchObject({ status: "cancelled", reason: "timeout" });
 
-    // 5) Explicit decline and truthy non-boolean approved ("true") both cancel cleanly and describeSubmission checks === true
     for (const approvedVal of [false, "true"]) {
       let seenDescTitle = "";
       const declineSetup = makeDeps(store, {
@@ -796,20 +1090,16 @@ describe("runShipPublish orchestration & security invariants", () => {
     }
   });
 
-  it("blocks malformed, invisible, newline-in-title, secret-bearing, or invalid commit edits and local secret scans", async () => {
+  it("blocks malformed, invisible, newline-in-title, secret-bearing, or invalid commit edits", async () => {
     const store = createTestStore();
 
-    const submitAfterDwell = async (
-      value: Record<string, unknown>,
-      extraDeps: Partial<ShipPublishDeps> = {},
-    ) => {
+    const submitAfterDwell = async (value: Record<string, unknown>) => {
       let c = 100_000;
       const setup = makeDeps(store, {
         requestInput: async () => {
           c += 4000;
           return { outcome: "submitted", value: value as never };
         },
-        ...extraDeps,
       });
       const result = await runShipPublish(
         { hostId: "host_1", root: "/tmp/repo", threadId: "thr_1", nowMs: () => c },
@@ -818,13 +1108,11 @@ describe("runShipPublish orchestration & security invariants", () => {
       return { result, publishCalls: setup.publishCalls };
     };
 
-    // Malformed types
     const badType = await submitAfterDwell({ approved: true, prTitle: 123 });
     expect(badType.result.status).toBe("rejected");
     expect(badType.publishCalls).toHaveLength(0);
     expect(store.listAudit({ limit: 1 })[0]!.action).toBe("publish.invalid_pr_text");
 
-    // Newline in prTitle / bidi in prBody / oversize title / oversize body
     for (const badEdit of [
       { approved: true, prTitle: "Line 1\nLine 2" },
       { approved: true, prTitle: "Hidden\u202ETitle" },
@@ -838,7 +1126,6 @@ describe("runShipPublish orchestration & security invariants", () => {
       expect(store.listAudit({ limit: 1 })[0]!.action).toBe("publish.invalid_pr_text");
     }
 
-    // Secret edited into PR title/body (never echoed in audit_log)
     const awsKey = ["AKIA", "IOSFODNN7EXAMPLE"].join("");
     const secretEdit = await submitAfterDwell({
       approved: true,
@@ -850,7 +1137,6 @@ describe("runShipPublish orchestration & security invariants", () => {
     expect(secAudit.action).toBe("publish.secret_rejected");
     expect(secAudit.detailJson).not.toContain(awsKey);
 
-    // Invalid edited commitMessage
     const badCommitEdit = await submitAfterDwell({
       approved: true,
       commitMessage: "feat: fix bug\n\nCloses #99",
@@ -858,43 +1144,14 @@ describe("runShipPublish orchestration & security invariants", () => {
     expect(badCommitEdit.result.status).toBe("rejected");
     expect(badCommitEdit.publishCalls).toHaveLength(0);
     expect(store.listAudit({ limit: 1 })[0]!.action).toBe("publish.invalid_commit_msg");
-
-    // Host local-secret scan fails (leak or incomplete scan)
-    const localLeak = await submitAfterDwell(
-      { approved: true },
-      {
-        scanOutboundForLocalSecrets: async () => ({
-          ok: false,
-          matchedSource: "API_KEY in .env",
-        }),
-      },
-    );
-    expect(localLeak.result.status).toBe("rejected");
-    expect(localLeak.publishCalls).toHaveLength(0);
-    expect(store.listAudit({ limit: 1 })[0]).toMatchObject({
-      action: "publish.secret_rejected",
-    });
   });
 
-  it("enforces checkout pin capture/verification across dwell and executes happy-path + existing-PR publishes", async () => {
+  it("enforces checkout pin capture/verification across dwell and forwards bound snapshot to publishChanges (S4, S5, S6)", async () => {
     const store = createTestStore();
 
-    // 1) verifyPins without computePins fails closed
-    const missingCompute = makeDeps(store, {
-      verifyPins: async () => ({ ok: true, driftedKey: null, reason: null }),
-    });
-    const missingComputeRes = await runShipPublish(
-      { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => 50_000 },
-      missingCompute.deps,
-    );
-    expect(missingComputeRes.status).toBe("rejected");
-    expect(missingCompute.publishCalls).toHaveLength(0);
-    expect(store.listAudit({ limit: 1 })[0]!.action).toBe("publish.pins_failed");
-
-    // 2) computePins error fails closed before requestInput
+    // 1) computePins error fails closed before requestInput
     const failedPinCapture = makeDeps(store, {
       computePins: async () => ({ ok: false, pins: {}, error: "hook_unreadable" }),
-      verifyPins: async () => ({ ok: true, driftedKey: null, reason: null }),
     });
     const failedPinRes = await runShipPublish(
       { hostId: "host_1", root: "/tmp/repo", threadId: "thr_1", nowMs: () => 60_000 },
@@ -905,7 +1162,7 @@ describe("runShipPublish orchestration & security invariants", () => {
     expect(failedPinCapture.publishCalls).toHaveLength(0);
     expect(store.listAudit({ limit: 1 })[0]!.action).toBe("publish.pins_failed");
 
-    // 3) Pin drift across interactive dwell aborts before publishChanges
+    // 2) Pin drift across interactive dwell aborts before publishChanges
     let clock = 200_000;
     const driftSetup = makeDeps(store, {
       computePins: async () => ({ ok: true, pins: { "git:config": "sha-before" }, error: null }),
@@ -930,7 +1187,7 @@ describe("runShipPublish orchestration & security invariants", () => {
     expect(driftSetup.publishCalls).toHaveLength(0);
     expect(store.listAudit({ limit: 1 })[0]!.action).toBe("publish.pin_drift");
 
-    // 4) Happy path after >= 3.5s dwell with edited title/body/commitMessage/draft, pins, and local scan
+    // 3) Happy path after >= 3.5s dwell verifies double local-secret scan, pin check, and bound publishChanges fields
     let okClock = 300_000;
     const verifiedPinsCalls: Array<Record<string, string>> = [];
     const scannedTexts: string[] = [];
@@ -969,16 +1226,20 @@ describe("runShipPublish orchestration & security invariants", () => {
       publish: { ok: true, prNumber: 99, prUrl: "https://github.com/acme/demo/pull/99" },
     });
     expect(verifiedPinsCalls).toEqual([{ "git:config": "pin-123" }]);
-    expect(scannedTexts[0]).toContain("ship: fix edge case");
-    expect(scannedTexts[0]).toContain("Edited PR title");
+    expect(scannedTexts).toHaveLength(2);
+    expect(scannedTexts[1]).toContain("ship: fix edge case");
+    expect(scannedTexts[1]).toContain("Edited PR title");
     expect(happySetup.publishCalls[0]).toEqual({
       root: "/tmp/repo",
       remote: "origin",
+      expectedRemoteUrl: "git@github.com:acme/demo.git",
       repoSlug: "acme/demo",
+      expectedCurrentBranch: "feat/demo",
       targetBranch: "feat/demo",
       createBranch: false,
       baseBranch: "main",
       filesToStage: ["src/index.ts"],
+      expectedFileFingerprints: { "src/index.ts": "sha256:src/index.ts" },
       commitMessage: "ship: fix edge case",
       prTitle: "Edited PR title",
       prBody: "## Summary\n\n- Edited PR body",
@@ -987,7 +1248,7 @@ describe("runShipPublish orchestration & security invariants", () => {
       expectedHeadSha: "a".repeat(40),
     });
 
-    // 5) Existing PR updates: createPr=false, backfills prNumber/prUrl, preserves isDraft, sanitizes title, and rejects secret titleHint
+    // 4) Existing PR updates: createPr=false, backfills prNumber/prUrl, preserves isDraft, sanitizes title, and rejects secret titleHint
     const existingSetup = makeDeps(store, {
       inspectPublishContext: async () =>
         baseContext({
@@ -1014,7 +1275,7 @@ describe("runShipPublish orchestration & security invariants", () => {
       },
     });
     const existingRes = await runShipPublish(
-      { hostId: "host_1", root: "/tmp/repo", confirm: true },
+      { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => 400_000 },
       existingSetup.deps,
     );
     expect(existingRes).toMatchObject({
@@ -1033,6 +1294,7 @@ describe("runShipPublish orchestration & security invariants", () => {
         root: "/tmp/repo",
         dryRun: true,
         titleHint: `Bad ${["AKIA", "IOSFODNN7EXAMPLE"].join("")}`,
+        nowMs: () => 500_000,
       },
       existingSetup.deps,
     );
