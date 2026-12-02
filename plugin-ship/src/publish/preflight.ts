@@ -8,6 +8,8 @@ export interface PreflightIssue {
   paths?: string[];
 }
 
+export type PublishPlanExistingPr = Omit<PullRequestSummary, "title">;
+
 export interface PublishPlan {
   repoSlug: string;
   remote: string;
@@ -19,7 +21,7 @@ export interface PublishPlan {
   filesToStage: string[];
   expectedFileFingerprints: Record<string, string>;
   isPrivate: boolean;
-  existingPr: PullRequestSummary | null;
+  existingPr: PublishPlanExistingPr | null;
   expectedHeadSha: string;
   aheadCount: number;
 }
@@ -36,12 +38,14 @@ export interface PreflightInput {
   inspection: CheckoutInspection;
   remoteName: string;
   remoteUrl: string;
+  pushUrlCount: number;
   repoMeta: RepoMeta | null;
   existingPr: PullRequestSummary | null;
   aheadCount: number;
   diffSecretFinding: { kind: string; line: number } | null;
   localSecretMatchSource: string | null;
   fileFingerprints: Readonly<Record<string, string>>;
+  directoryPaths: readonly string[];
   requestedBranch?: string;
   baseBranch?: string;
   includeFiles?: readonly string[];
@@ -49,15 +53,13 @@ export interface PreflightInput {
   allowPublicCommit?: boolean;
 }
 
-const MAX_REF_BYTES = 255;
 const REF_CTRL_RE = /[\x00-\x1F\x7F]/u;
 const REF_FORBIDDEN_CHARS_RE = /[~^:?*[\\]/u;
 const GIT_OID_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 const PUSH_PERMISSIONS = new Set(["admin", "maintain", "write"]);
 
 function hasValidGitRefName(name: string): boolean {
-  if (!name || Buffer.byteLength(name, "utf8") > MAX_REF_BYTES) return false;
-  if (name.startsWith("-") || name === "@") return false;
+  if (!name || name.startsWith("-") || name === "@") return false;
   if (REF_CTRL_RE.test(name) || /\p{White_Space}/u.test(name) || stripInvisible(name) !== name) return false;
   if (REF_FORBIDDEN_CHARS_RE.test(name)) return false;
   if (
@@ -72,6 +74,17 @@ function hasValidGitRefName(name: string): boolean {
   }
   const parts = name.split("/");
   return parts.every((p) => p.length > 0 && !p.startsWith(".") && !p.endsWith(".lock"));
+}
+
+function hasHttpCredentials(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!/^https?:\/\//iu.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.username !== "" || parsed.password !== "";
+  } catch {
+    return true;
+  }
 }
 
 /** Validate a Git branch name using Git-compatible ref rules without silent trimming. */
@@ -137,15 +150,19 @@ export function runPreflight(input: PreflightInput): PreflightResult {
   let verifiedPushUrl: string | null = null;
   let parsedPushRemote: ReturnType<typeof parseGitHubRemoteUrl> = null;
 
-  if (pushRemotes.length === 0) {
+  if (
+    !Number.isSafeInteger(input.pushUrlCount) ||
+    input.pushUrlCount <= 0 ||
+    (input.pushUrlCount === 1 && pushRemotes.length === 0)
+  ) {
     blockers.push({
       code: "non_github_remote",
-      message: `No push URL found for remote "${input.remoteName}".`,
+      message: `No supported GitHub.com push URL found for remote "${input.remoteName}".`,
     });
-  } else if (pushRemotes.length > 1) {
+  } else if (input.pushUrlCount > 1 || pushRemotes.length > 1) {
     blockers.push({
       code: "ambiguous_push_remote",
-      message: `Remote "${input.remoteName}" has multiple push URLs; refusing ambiguous push destination.`,
+      message: `Remote "${input.remoteName}" has multiple effective push URLs (${Math.max(input.pushUrlCount, pushRemotes.length)}); refusing ambiguous push destination.`,
     });
   } else {
     verifiedPushUrl = pushRemotes[0]!.url;
@@ -154,7 +171,7 @@ export function runPreflight(input: PreflightInput): PreflightResult {
     if (!parsedPushRemote || !parsedInputRemote) {
       blockers.push({
         code: "non_github_remote",
-        message: `Remote "${input.remoteName}" (${verifiedPushUrl}) is not a supported GitHub.com repository.`,
+        message: `Remote "${input.remoteName}" is not a supported GitHub.com repository.`,
       });
     } else if (
       verifiedPushUrl.trim() !== input.remoteUrl.trim() ||
@@ -162,7 +179,12 @@ export function runPreflight(input: PreflightInput): PreflightResult {
     ) {
       blockers.push({
         code: "remote_url_mismatch",
-        message: `Push remote "${input.remoteName}" (${verifiedPushUrl}) does not match inspected remote URL (${input.remoteUrl}).`,
+        message: `Push destination for remote "${input.remoteName}" (${parsedPushRemote.slug}) does not match the inspected remote URL for ${parsedInputRemote.slug}.`,
+      });
+    } else if (hasHttpCredentials(verifiedPushUrl)) {
+      blockers.push({
+        code: "non_github_remote",
+        message: `Push destination for remote "${input.remoteName}" (${parsedPushRemote.slug}) must not contain embedded HTTP(S) credentials.`,
       });
     } else if (!repoMeta) {
       blockers.push({
@@ -433,6 +455,36 @@ export function runPreflight(input: PreflightInput): PreflightResult {
     });
   }
 
+  const dirRawSet = new Set(input.directoryPaths.map((d) => d.replace(/\/+$/u, "")));
+  const dirNormSet = new Set(
+    input.directoryPaths.map((d) => normalizePathForCheck(d).replace(/\/+$/u, "")).filter(Boolean),
+  );
+  const allKnownPaths = [...inspection.changedFiles, ...inspection.submodules];
+  const allKnownNormPaths = allKnownPaths.map((p) => normalizePathForCheck(p));
+  const directoryPathsHit: string[] = [];
+
+  for (const file of filesToStage) {
+    const fileRawNoSlash = file.replace(/\/+$/u, "");
+    const fileNorm = normalizePathForCheck(file).replace(/\/+$/u, "");
+    const isExplicitDir =
+      dirRawSet.has(file) || dirRawSet.has(fileRawNoSlash) || (fileNorm !== "" && dirNormSet.has(fileNorm));
+    const hasDescendant =
+      (fileRawNoSlash !== "" && allKnownPaths.some((other) => other.startsWith(`${fileRawNoSlash}/`))) ||
+      (fileNorm !== "" && allKnownNormPaths.some((otherNorm) => otherNorm.startsWith(`${fileNorm}/`)));
+    const fp = Object.hasOwn(input.fileFingerprints, file) ? input.fileFingerprints[file] : undefined;
+    const hasDirFingerprint = typeof fp === "string" && /^(?:dir|directory)(?:$|:)/iu.test(fp);
+    if (isExplicitDir || hasDescendant || hasDirFingerprint) {
+      directoryPathsHit.push(file);
+    }
+  }
+  if (directoryPathsHit.length > 0) {
+    blockers.push({
+      code: "directory_path_selected",
+      message: `Refusing to stage path(s) that resolve to a directory: ${directoryPathsHit.join(", ")}`,
+      paths: directoryPathsHit,
+    });
+  }
+
   const secretDetails: string[] = [];
   if (input.diffSecretFinding) {
     secretDetails.push(`${input.diffSecretFinding.kind} (line ${input.diffSecretFinding.line})`);
@@ -467,6 +519,12 @@ export function runPreflight(input: PreflightInput): PreflightResult {
     return { ok: false, blockers, warnings, resolvedBaseBranch, plan: null };
   }
 
+  let safeExistingPr: PublishPlanExistingPr | null = null;
+  if (effectiveExistingPr !== null) {
+    const { title: _omittedTitle, ...rest } = effectiveExistingPr;
+    safeExistingPr = rest;
+  }
+
   return {
     ok: true,
     blockers: [],
@@ -483,7 +541,7 @@ export function runPreflight(input: PreflightInput): PreflightResult {
       filesToStage,
       expectedFileFingerprints,
       isPrivate: repoMeta.isPrivate,
-      existingPr: effectiveExistingPr,
+      existingPr: safeExistingPr,
       expectedHeadSha: inspection.headSha,
       aheadCount: input.aheadCount,
     },

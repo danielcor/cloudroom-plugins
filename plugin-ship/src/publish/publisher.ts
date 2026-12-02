@@ -17,6 +17,7 @@ export interface InspectPublishContextOutput {
   inspection: CheckoutInspection;
   remoteName: string;
   remoteUrl: string;
+  pushUrlCount: number;
   repoMeta: RepoMeta | null;
   existingPr: PullRequestSummary | null;
   inspectedBaseBranch: string;
@@ -26,6 +27,7 @@ export interface InspectPublishContextOutput {
   diffSecretFinding: { kind: string; line: number } | null;
   localSecretMatchSource: string | null;
   fileFingerprints: Record<string, string>;
+  directoryPaths: string[];
 }
 
 export interface PublishChangesInput {
@@ -258,12 +260,14 @@ export async function runShipPublish(
       inspection: context.inspection,
       remoteName: context.remoteName,
       remoteUrl: context.remoteUrl,
+      pushUrlCount: context.pushUrlCount,
       repoMeta: context.repoMeta,
       existingPr: context.existingPr,
       aheadCount: context.aheadCount,
       diffSecretFinding: context.diffSecretFinding,
       localSecretMatchSource: context.localSecretMatchSource,
       fileFingerprints: context.fileFingerprints,
+      directoryPaths: context.directoryPaths,
       requestedBranch: opts.requestedBranch,
       baseBranch: opts.baseBranch,
       includeFiles: opts.includeFiles,
@@ -364,7 +368,7 @@ export async function runShipPublish(
     if (opts.titleHint !== undefined && opts.titleHint.trim() !== "") {
       prTitle = opts.titleHint.trim();
     } else {
-      prTitle = sanitizeExistingPrTitle(plan.existingPr.title) || textSynth.title;
+      prTitle = sanitizeExistingPrTitle(ctx.existingPr?.title ?? "") || textSynth.title;
     }
   } else {
     prTitle = textSynth.title;
