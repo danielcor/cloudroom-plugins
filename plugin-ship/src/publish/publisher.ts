@@ -102,11 +102,17 @@ export interface InspectPublishContextOutput {
   trackedIndexPaths: string[];
   /** Strict UTF-8 pre-staged paths from `git diff --cached --no-renames --ignore-submodules=none --name-only -z`. */
   stagedFiles: string[];
-  /** Strict UTF-8 commit-delta paths computed in a disposable candidate index after staging approved paths. */
+  /**
+   * Strict UTF-8 commit-delta paths computed in a disposable candidate index after staging approved paths
+   * (preserving source index mtime across disposable copies so Git's racy-git smudge checks hold).
+   * All disposable-index inspection commands (`write-tree`, `ls-files`, `add`, `diff --cached`) MUST pass
+   * `-c core.splitIndex=false -c splitIndex.sharedIndexExpire=never` (and live `status` MUST use `--no-optional-locks`)
+   * so inspection never writes/expires `<gitDir>/sharedindex.*` or mutates live `<gitDir>/index`.
+   */
   candidateCommitPaths: string[];
   /** Git tree OID from `git write-tree` on the exact candidate index whose diff was scanned, or `null` when no commit delta exists. */
   candidateTreeOid: string | null;
-  /** Git tree OID (`git write-tree`) of the live index at inspection time (before candidate staging). */
+  /** Git tree OID (`git write-tree`) of a frozen disposable copy of the live index at inspection time (with split-index writes/expiry disabled). */
   indexTreeOid: string;
   /** True when any raw `-z` Git path output from status, index, or candidate diff contained invalid UTF-8 bytes. */
   hasInvalidUtf8Paths: boolean;
@@ -120,11 +126,16 @@ export interface PublishChangesInput {
   expectedCurrentBranch: string;
   /**
    * Checked-out target branch ref name. Host MUST NEVER stage onto live `<gitDir>/index` before acquiring
-   * `<gitDir>/index.lock`: verify the frozen live index equals `expectedIndexTreeOid`, stage `filesToStage` inside a
-   * disposable index copy written into `<gitDir>/index.lock`, execute the atomic `git update-ref` transaction
-   * (with direct-ref verification and, on `createBranch && files`, exclusive `<commonDir>/refs/heads/<expectedCurrentBranch>.lock`),
-   * atomically rename `<gitDir>/index.lock` onto `<gitDir>/index` only after `commit: ok` (keeping live `<gitDir>/index`
-   * untouched on any abort), and push unambiguously using `<targetOid>^{commit}:refs/heads/<targetBranch>`.
+   * `<gitDir>/index.lock`, and MUST refuse to start if a pending `<gitDir>/ship-publish-recovery.json` exists
+   * (failing closed without deleting it). All disposable-index Git commands MUST pass
+   * `-c core.splitIndex=false -c splitIndex.sharedIndexExpire=never` so split-index shared files backing the live
+   * index are never pruned or mutated on abort, and staged bytes copied into `<gitDir>/index.lock` MUST be flattened
+   * (`git -c core.splitIndex=false -c splitIndex.sharedIndexExpire=never update-index --no-split-index`) into a
+   * self-contained index. Execute the atomic `git update-ref` transaction (with `--no-recurse` direct-ref verification
+   * and, on `createBranch && files`, exclusive `<commonDir>/refs/heads/<expectedCurrentBranch>.lock`), persist
+   * `<gitDir>/ship-publish-recovery.json` atomically before `commit\0` when `filesToStage.length > 0`, retain both
+   * `<gitDir>/index.lock` and `<gitDir>/ship-publish-recovery.json` if `commit\0` or `rename(<gitDir>/index.lock, <gitDir>/index)`
+   * fails (reporting `unknown_outcome`), and push unambiguously using `<targetOid>^{commit}:refs/heads/<targetBranch>`.
    * When skipping push (`pushed: false`) on an existing PR with no commit delta, host MUST live-verify remote
    * `refs/heads/<targetBranch>` inside mutation and return the observed OID in `PublishChangesOutput.remoteHeadSha`
    * (pushing or failing with `git_push_failed` if drifted).
@@ -142,21 +153,25 @@ export interface PublishChangesInput {
   /**
    * Exact Git tree OID (`git write-tree`) bound from inspect -> preflight -> commit -> push, or `null`
    * when `expectedCommitPaths` is empty. When non-null, host MUST:
-   * 1. never stage onto live `<gitDir>/index` before locking; acquire `<gitDir>/index.lock` exclusively via
-   *    `O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW` (fail closed on `EEXIST`), copy `<gitDir>/index` (if present)
-   *    to a disposable `<tmpIndex>`, and verify `GIT_INDEX_FILE=<tmpIndex> git write-tree === expectedIndexTreeOid`
-   *    (aborting with `tree_oid_mismatch` and unlinking only our own lock without modifying live `<gitDir>/index` on drift),
-   * 2. when `filesToStage.length > 0`, stage `filesToStage` ONLY inside `<tmpIndex>`, verify
-   *    `GIT_INDEX_FILE=<tmpIndex> git diff --cached --no-renames --ignore-submodules=none --name-only -z <expectedHeadSha>`
-   *    decoded strictly as UTF-8 matches `expectedCommitPaths` (else `commit_delta_mismatch`) and
-   *    `GIT_INDEX_FILE=<tmpIndex> git write-tree === expectedTreeOid` (else `tree_oid_mismatch`), then write
-   *    `<tmpIndex>` into our held `<gitDir>/index.lock` fd (`fsync` + `close`, leaving live `<gitDir>/index` untouched until commit),
+   * 1. fail closed if `<gitDir>/ship-publish-recovery.json` exists (without deleting it); otherwise acquire
+   *    `<gitDir>/index.lock` exclusively via `O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW` (fail closed on `EEXIST`),
+   *    copy `<gitDir>/index` (if present) to a disposable `<tmpIndex>` while preserving floored source index timestamps
+   *    so Git's racy-git smudge checks remain intact across second boundaries, and verify via
+   *    `git -c core.splitIndex=false -c splitIndex.sharedIndexExpire=never write-tree` with `GIT_INDEX_FILE=<tmpIndex>`
+   *    that the frozen live index equals `expectedIndexTreeOid` (aborting with `tree_oid_mismatch` and unlinking only
+   *    our own lock without modifying live `<gitDir>/index` or `<gitDir>/sharedindex.*` on drift),
+   * 2. when `filesToStage.length > 0`, run all disposable-index commands (`ls-files`, `add`, `update-index`, `diff --cached`,
+   *    `write-tree`) against `<tmpIndex>` with `-c core.splitIndex=false -c splitIndex.sharedIndexExpire=never`, flatten via
+   *    `update-index --no-split-index` so live `<gitDir>/sharedindex.*` is untouched and the result is self-contained, verify
+   *    `diff --cached --no-renames --ignore-submodules=none --name-only -z <expectedHeadSha>` decoded strictly as UTF-8
+   *    matches `expectedCommitPaths` (else `commit_delta_mismatch`) and `write-tree === expectedTreeOid` (else `tree_oid_mismatch`),
+   *    then write `<tmpIndex>` into our held `<gitDir>/index.lock` fd (`fsync` + `close`, leaving live `<gitDir>/index` untouched),
    * 3. commit directly from `<expectedTreeOid>` with parent `<expectedHeadSha>` (`git commit-tree <expectedTreeOid> -p <expectedHeadSha>`)
    *    and verify `<verifiedCommitOid>^{tree} === expectedTreeOid` and parent `<expectedHeadSha>`,
    * 4. execute the atomic `git update-ref` transaction (`start\0` ... `prepare\0` ... `commit\0`/`abort\0`) while `<gitDir>/index.lock` is held:
    *    - when `createBranch === false` (`targetBranch === expectedCurrentBranch`): run `git update-ref --stdin -z`
    *      (`start\0update HEAD\0<verifiedCommitOid>\0<expectedHeadSha>\0prepare\0`); at `prepare: ok`, verify
-   *      `git symbolic-ref -q HEAD === refs/heads/<targetBranch>` AND verify `refs/heads/<targetBranch>` is a direct
+   *      `git symbolic-ref --no-recurse -q HEAD === refs/heads/<targetBranch>` AND verify `refs/heads/<targetBranch>` is a direct
    *      (non-symbolic) ref (`git symbolic-ref -q refs/heads/<targetBranch>` exits `1`, aborting with `branch_mismatch` otherwise), then `commit\0`,
    *    - when `createBranch === true` (`targetBranch !== expectedCurrentBranch`): verify `git rev-parse --show-ref-format`
    *      is `"files"` or `"reftable"` (fail closed otherwise) and run `git update-ref --no-deref --stdin -z`
@@ -167,15 +182,27 @@ export interface PublishChangesInput {
    *      (or global reftable lock) verify `refs/heads/<expectedCurrentBranch>` is a direct ref (`git symbolic-ref -q refs/heads/<expectedCurrentBranch>` exits `1`,
    *      else `abort\0` + `branch_mismatch`) AND `git rev-parse --verify refs/heads/<expectedCurrentBranch>^{commit} === expectedHeadSha`
    *      (else `abort\0` + `head_mismatch`), then `commit\0`,
-   * 5. only after `commit: ok` and exit 0, if `filesToStage.length > 0` atomically `rename` `<gitDir>/index.lock` onto `<gitDir>/index`
-   *    (otherwise unlink `<gitDir>/index.lock`) and release remaining locks in reverse order in `finally` (never leave mutated live index on abort), and
+   * 5. when `filesToStage.length > 0`, BEFORE dispatching `commit\0` on the prepared transaction, atomically persist
+   *    `<gitDir>/ship-publish-recovery.json` (temp file via `O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW` + `fsync` + `close` + `rename` + dir `fsync`)
+   *    containing `{ version: 1, createBranch, expectedCurrentBranch, targetBranch, expectedHeadSha, targetOid, expectedIndexTreeOid, expectedTargetTreeOid, preparedIndexSha256 }`;
+   *    once `commit\0` is dispatched, NEVER unlink `<gitDir>/index.lock` or `<gitDir>/ship-publish-recovery.json` in `finally` or error paths:
+   *    on uncertain commit or `rename(<gitDir>/index.lock, <gitDir>/index)` failure, retain both files and report `unknown_outcome`;
+   *    only after `commit: ok` (exit `0`) succeeds, atomically `rename` `<gitDir>/index.lock` onto `<gitDir>/index`, dir `fsync`, and only then
+   *    unlink `<gitDir>/ship-publish-recovery.json`.
+   *    Verified recovery from `<gitDir>/ship-publish-recovery.json` MUST validate non-symlink files, OID/SHA-256 bindings, and frozen index trees with
+   *    split-index writes/expiry disabled: (a) finish-install checks committed `HEAD`/branch refs and `expectedTargetTreeOid` under a `verify HEAD <targetOid>` lock,
+   *    cleans a stale journal if already installed, or verifies live `<gitDir>/index === expectedIndexTreeOid`, renames `index.lock` onto `index` under lock,
+   *    and unlinks the journal; (b) pre-push rollback verifies valid `index.lock` and live `<gitDir>/index === expectedIndexTreeOid`, CAS-rolls back committed `HEAD`
+   *    (`update HEAD <expectedHeadSha> <targetOid>` when `!createBranch`; resumable two-step `--no-deref` `symref-update HEAD` under dual branch locks + CAS `delete refs/heads/<targetBranch>`
+   *    when `createBranch`), or cleans up an uncommitted ref transaction under `verify HEAD <expectedHeadSha>` lock before unlinking `index.lock` + journal; and
+   *    (c) fails closed without deleting `index.lock` or mutating refs on any ref drift, symbolic branch, tampered `index.lock`, or unexpected live index tree, and
    * 6. push unambiguously using `<verifiedCommitOid>^{commit}:refs/heads/<targetBranch>`.
    */
   expectedTreeOid: string | null;
   /**
    * Exact Git tree OID (`git write-tree`) of the pre-stage live index captured at inspection time;
    * host MUST verify the frozen live index still equals `expectedIndexTreeOid` under `<gitDir>/index.lock`
-   * before staging in a disposable index or swapping `<gitDir>/index`.
+   * (with `-c core.splitIndex=false -c splitIndex.sharedIndexExpire=never`) before staging in a disposable index or swapping `<gitDir>/index`.
    */
   expectedIndexTreeOid: string;
   expectedFileFingerprints: Record<string, string>;
@@ -189,11 +216,12 @@ export interface PublishChangesInput {
   /**
    * Expected current HEAD OID (parent of any created commit, and exact commit OID pushed when not committing;
    * when `expectedCommitPaths` is empty, execute the same locked disposable-index verification against `expectedIndexTreeOid`
-   * (and if `filesToStage.length > 0`, stage into `<tmpIndex>` and verify resulting tree equals `<expectedHeadSha>^{tree}`),
-   * run the atomic `git update-ref` transaction with `verify HEAD\0<expectedHeadSha>\0` under `--stdin -z` when `!createBranch`
-   * or `create refs/heads/<targetBranch>\0<expectedHeadSha>\0` + `symref-update HEAD` under `--no-deref --stdin -z` when `createBranch`,
-   * verify direct target/source ref and `<expectedHeadSha>` under locks, atomically swap `<gitDir>/index.lock` onto `<gitDir>/index`
-   * only after `commit: ok` when `filesToStage.length > 0`, and push `<expectedHeadSha>^{commit}:refs/heads/<targetBranch>`).
+   * with `-c core.splitIndex=false -c splitIndex.sharedIndexExpire=never` (and if `filesToStage.length > 0`, stage into `<tmpIndex>`,
+   * flatten via `update-index --no-split-index`, persist `<gitDir>/ship-publish-recovery.json` before `commit\0`, retain `index.lock` + journal on partial failure,
+   * and verify resulting tree equals `<expectedHeadSha>^{tree}`), run the atomic `git update-ref` transaction with `verify HEAD\0<expectedHeadSha>\0` under `--stdin -z`
+   * when `!createBranch` or `create refs/heads/<targetBranch>\0<expectedHeadSha>\0` + `symref-update HEAD` under `--no-deref --stdin -z` when `createBranch`,
+   * verify `--no-recurse` direct target/source ref and `<expectedHeadSha>` under locks, atomically swap `<gitDir>/index.lock` onto `<gitDir>/index`
+   * only after `commit: ok` when `filesToStage.length > 0`, unlink the recovery journal only after rename succeeds, and push `<expectedHeadSha>^{commit}:refs/heads/<targetBranch>`).
    */
   expectedHeadSha: string;
 }
