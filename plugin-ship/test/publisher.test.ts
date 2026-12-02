@@ -795,6 +795,103 @@ describe("preflight validation & guardrails", () => {
     expect(dirToFileReplace.ok).toBe(true);
     expect(dirToFileReplace.plan?.filesToStage).toEqual(["foo", "foo/old.txt"]);
 
+    // S11: Replacing a tracked directory with a regular file without selecting all changed descendants
+    const dirToFileUnselectedDescendant = runPreflight(
+      basePreflightInput({
+        inspection: baseInspection({
+          changedFiles: ["foo", "foo/old.txt"],
+        }),
+        includeFiles: ["foo"],
+        directoryPaths: [],
+        fileFingerprints: { foo: "sha256:newfile", "foo/old.txt": "deleted" },
+      }),
+    );
+    expect(dirToFileUnselectedDescendant.ok).toBe(false);
+    expect(dirToFileUnselectedDescendant.blockers.map((b) => b.code)).toContain(
+      "unselected_replaced_descendants",
+    );
+
+    // S11: Selecting all replaced descendants including protected paths enforces never_edit_path without unselected_replaced_descendants
+    const dirToFileWithProtectedDescendantSelected = runPreflight(
+      basePreflightInput({
+        inspection: baseInspection({
+          changedFiles: ["foo", "foo/.github/workflows/ci.yml"],
+        }),
+        includeFiles: ["foo", "foo/.github/workflows/ci.yml"],
+        directoryPaths: [],
+        fileFingerprints: {
+          foo: "sha256:newfile",
+          "foo/.github/workflows/ci.yml": "deleted",
+        },
+      }),
+    );
+    expect(dirToFileWithProtectedDescendantSelected.ok).toBe(false);
+    expect(dirToFileWithProtectedDescendantSelected.blockers.map((b) => b.code)).toContain(
+      "never_edit_path",
+    );
+    expect(dirToFileWithProtectedDescendantSelected.blockers.map((b) => b.code)).not.toContain(
+      "unselected_replaced_descendants",
+    );
+
+    // S11: Replaced directory containing a submodule blocks when submodule is not selected
+    const dirToFileWithSubmodule = runPreflight(
+      basePreflightInput({
+        inspection: baseInspection({
+          changedFiles: ["foo"],
+          submodules: ["foo/sub"],
+        }),
+        includeFiles: ["foo"],
+        directoryPaths: [],
+        fileFingerprints: { foo: "sha256:newfile" },
+      }),
+    );
+    expect(dirToFileWithSubmodule.ok).toBe(false);
+    expect(dirToFileWithSubmodule.blockers.map((b) => b.code)).toContain(
+      "unselected_replaced_descendants",
+    );
+
+    // S11: Selecting all multi-level descendants when replacing a directory with a file succeeds
+    const dirToFileAllDescendantsSelected = runPreflight(
+      basePreflightInput({
+        inspection: baseInspection({
+          changedFiles: ["foo", "foo/old.txt", "foo/sub/deep.txt"],
+        }),
+        includeFiles: ["foo", "foo/old.txt", "foo/sub/deep.txt"],
+        directoryPaths: [],
+        fileFingerprints: {
+          foo: "sha256:newfile",
+          "foo/old.txt": "deleted",
+          "foo/sub/deep.txt": "deleted",
+        },
+      }),
+    );
+    expect(dirToFileAllDescendantsSelected.ok).toBe(true);
+    expect(dirToFileAllDescendantsSelected.plan?.filesToStage).toEqual([
+      "foo",
+      "foo/old.txt",
+      "foo/sub/deep.txt",
+    ]);
+
+    // S11: Partial descendant selection still blocks for remaining unselected descendants
+    const dirToFilePartialDescendantsSelected = runPreflight(
+      basePreflightInput({
+        inspection: baseInspection({
+          changedFiles: ["foo", "foo/old.txt", "foo/sub/deep.txt"],
+        }),
+        includeFiles: ["foo", "foo/old.txt"],
+        directoryPaths: [],
+        fileFingerprints: {
+          foo: "sha256:newfile",
+          "foo/old.txt": "deleted",
+          "foo/sub/deep.txt": "deleted",
+        },
+      }),
+    );
+    expect(dirToFilePartialDescendantsSelected.ok).toBe(false);
+    expect(dirToFilePartialDescendantsSelected.blockers.map((b) => b.code)).toContain(
+      "unselected_replaced_descendants",
+    );
+
     // S4: Missing, empty, or prototype-inherited fileFingerprints block preflight; only staged entries enter expectedFileFingerprints
     const missingFp = runPreflight(
       basePreflightInput({

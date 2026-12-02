@@ -490,6 +490,39 @@ export function runPreflight(input: PreflightInput): PreflightResult {
     });
   }
 
+  // S11: When a regular file replaces a tracked directory, `git add` silently
+  // removes tracked descendants from the index. Require every changed descendant
+  // or submodule under a selected non-directory path to be explicitly selected,
+  // fingerprinted, and safety-checked.
+  const dirHitSet = new Set(directoryPathsHit);
+  const nonDirSelectedFiles = new Set(filesToStage.filter((file) => !dirHitSet.has(file)));
+  if (nonDirSelectedFiles.size > 0) {
+    const unselectedReplacedDescendants: string[] = [];
+    const allKnownPaths = new Set([
+      ...input.inspection.changedFiles,
+      ...input.inspection.submodules,
+    ]);
+    for (const other of allKnownPaths) {
+      if (rawFileSet.has(other)) continue;
+      let slash = other.indexOf("/");
+      while (slash !== -1) {
+        const prefix = other.slice(0, slash);
+        if (prefix.length > 0 && nonDirSelectedFiles.has(prefix)) {
+          unselectedReplacedDescendants.push(other);
+          break;
+        }
+        slash = other.indexOf("/", slash + 1);
+      }
+    }
+    if (unselectedReplacedDescendants.length > 0) {
+      blockers.push({
+        code: "unselected_replaced_descendants",
+        message: `Selected file(s) replace a directory without selecting all descendants: ${unselectedReplacedDescendants.join(", ")}`,
+        paths: unselectedReplacedDescendants,
+      });
+    }
+  }
+
   const secretDetails: string[] = [];
   if (input.diffSecretFinding) {
     secretDetails.push(`${input.diffSecretFinding.kind} (line ${input.diffSecretFinding.line})`);
