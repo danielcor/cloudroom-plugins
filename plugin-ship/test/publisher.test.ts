@@ -1,3 +1,7 @@
+import { execFileSync } from "node:child_process";
+import { lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import type { PluginInteractionRequest } from "@get-bb/plugin-sdk";
@@ -22,12 +26,128 @@ import {
 } from "../src/publish/publisher.js";
 
 const openDbs: Database.Database[] = [];
+const tempDirs: string[] = [];
 
 afterEach(() => {
   for (const db of openDbs.splice(0)) {
     db.close();
   }
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
+
+function createTempGitRepo(): string {
+  const dir = mkdtempSync(join(tmpdir(), "ship-pub-test-"));
+  tempDirs.push(dir);
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: "Ship Test",
+    GIT_AUTHOR_EMAIL: "ship-test@example.com",
+    GIT_COMMITTER_NAME: "Ship Test",
+    GIT_COMMITTER_EMAIL: "ship-test@example.com",
+  };
+  execFileSync("git", ["init", "--initial-branch=main", dir], { env: gitEnv });
+  execFileSync("git", ["-C", dir, "config", "user.name", "Ship Test"], { env: gitEnv });
+  execFileSync("git", ["-C", dir, "config", "user.email", "ship-test@example.com"], { env: gitEnv });
+  execFileSync("git", ["-C", dir, "commit", "--allow-empty", "-m", "init"], { env: gitEnv });
+  return dir;
+}
+
+function writeRepoFile(repoDir: string, relPath: string, content: string): void {
+  const full = join(repoDir, relPath);
+  mkdirSync(dirname(full), { recursive: true });
+  writeFileSync(full, content, "utf8");
+}
+
+function inspectRealGitIndexAndStatus(dir: string): {
+  changedFiles: string[];
+  trackedIndexPaths: string[];
+  stagedFiles: string[];
+  directoryPaths: string[];
+  fileFingerprints: Record<string, string>;
+} {
+  const statusOut = execFileSync("git", ["-C", dir, "status", "--porcelain=v2", "-z", "-uall"], {
+    encoding: "utf8",
+  });
+  const tokens = statusOut.split("\0");
+  const changed = new Set<string>();
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]!;
+    if (!tok || tok.startsWith("# ")) continue;
+    if (tok.startsWith("? ")) {
+      const p = tok.slice(2);
+      if (p) changed.add(p);
+    } else if (tok.startsWith("1 ")) {
+      const p = tok.split(" ").slice(8).join(" ");
+      if (p) changed.add(p);
+    } else if (tok.startsWith("2 ")) {
+      const p = tok.split(" ").slice(9).join(" ");
+      if (p) changed.add(p);
+      i += 1; // skip NUL-terminated origPath
+    } else if (tok.startsWith("u ")) {
+      const p = tok.split(" ").slice(10).join(" ");
+      if (p) changed.add(p);
+    }
+  }
+
+  const trackedIndexPaths = execFileSync("git", ["-C", dir, "ls-files", "-z"], {
+    encoding: "utf8",
+  })
+    .split("\0")
+    .filter(Boolean);
+
+  const stagedFiles = execFileSync("git", ["-C", dir, "diff", "--cached", "--name-only", "-z"], {
+    encoding: "utf8",
+  })
+    .split("\0")
+    .filter(Boolean);
+
+  const changedFiles = [...changed];
+  const directoryPaths: string[] = [];
+  const fileFingerprints: Record<string, string> = {};
+  for (const p of changedFiles) {
+    let fp = "deleted";
+    try {
+      const st = lstatSync(join(dir, p));
+      if (st.isDirectory()) {
+        directoryPaths.push(p);
+        fp = `dir:${st.ino}`;
+      } else {
+        fp = `sha256:file:${p}`;
+      }
+    } catch {
+      fp = "deleted";
+    }
+    Object.defineProperty(fileFingerprints, p, {
+      value: fp,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+
+  return {
+    changedFiles,
+    trackedIndexPaths,
+    stagedFiles,
+    directoryPaths,
+    fileFingerprints,
+  };
+}
+
+function sanitizeUrlLikeHost(rawUrl: string): string {
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol === "ssh:" || parsed.protocol === "git+ssh:") {
+    parsed.password = "";
+  } else {
+    parsed.username = "";
+    parsed.password = "";
+  }
+  parsed.search = "";
+  parsed.hash = "";
+  return parsed.toString();
+}
 
 function createTestStore(): ShipStore {
   const db = new Database(":memory:");
@@ -107,7 +227,7 @@ function basePreflightInput(overrides: Partial<PreflightInput> = {}): PreflightI
   return {
     inspection,
     remoteName: "origin",
-    remoteUrl: "git@github.com:acme/demo.git",
+    rawPushRemoteUrl: "git@github.com:acme/demo.git",
     pushUrlCount: 1,
     repoMeta: baseRepoMeta(),
     existingPr: null,
@@ -116,6 +236,8 @@ function basePreflightInput(overrides: Partial<PreflightInput> = {}): PreflightI
     localSecretMatchSource: null,
     fileFingerprints: overrides.fileFingerprints ?? fingerprintsFor(inspection.changedFiles),
     directoryPaths: overrides.directoryPaths ?? [],
+    trackedIndexPaths: overrides.trackedIndexPaths ?? [],
+    stagedFiles: overrides.stagedFiles ?? [],
     ...overrides,
   };
 }
@@ -125,7 +247,7 @@ function baseContext(overrides: Partial<InspectPublishContextOutput> = {}): Insp
   return {
     inspection,
     remoteName: "origin",
-    remoteUrl: "git@github.com:acme/demo.git",
+    rawPushRemoteUrl: "git@github.com:acme/demo.git",
     pushUrlCount: 1,
     repoMeta: baseRepoMeta(),
     existingPr: null,
@@ -137,6 +259,8 @@ function baseContext(overrides: Partial<InspectPublishContextOutput> = {}): Insp
     localSecretMatchSource: null,
     fileFingerprints: overrides.fileFingerprints ?? fingerprintsFor(inspection.changedFiles),
     directoryPaths: overrides.directoryPaths ?? [],
+    trackedIndexPaths: overrides.trackedIndexPaths ?? [],
+    stagedFiles: overrides.stagedFiles ?? [],
     ...overrides,
   };
 }
@@ -393,7 +517,7 @@ describe("preflight validation & guardrails", () => {
         inspection: baseInspection({
           remotes: [{ name: "origin", url: "https://github.com/acme/public-repo.git", kind: "push" }],
         }),
-        remoteUrl: "https://github.com/acme/public-repo.git",
+        rawPushRemoteUrl: "https://github.com/acme/public-repo.git",
         repoMeta: baseRepoMeta({ slug: "acme/private-repo", name: "private-repo", isPrivate: true }),
       }),
     );
@@ -409,13 +533,13 @@ describe("preflight validation & guardrails", () => {
     expect(mismatchedOwnerName.ok).toBe(false);
     expect(mismatchedOwnerName.blockers.map((b) => b.code)).toContain("repo_meta_mismatch");
 
-    // Inspected push remote URL disagrees with remoteUrl
+    // Inspected push remote URL disagrees with rawPushRemoteUrl
     const urlMismatch = runPreflight(
       basePreflightInput({
         inspection: baseInspection({
           remotes: [{ name: "origin", url: "https://github.com/acme/other.git", kind: "push" }],
         }),
-        remoteUrl: "git@github.com:acme/demo.git",
+        rawPushRemoteUrl: "git@github.com:acme/demo.git",
       }),
     );
     expect(urlMismatch.ok).toBe(false);
@@ -452,26 +576,44 @@ describe("preflight validation & guardrails", () => {
       expect(zeroPush.blockers.map((b) => b.code)).toContain("non_github_remote");
     }
 
-    // S8: Credentialed remoteUrl or HTTPS push URL mismatch never leaks raw URLs or credentials in diagnostics
+    // S8 & F3: Credentialed rawPushRemoteUrl is rejected even when host inspection stripped userinfo, without leaking raw URLs/secrets
     const credMismatch = runPreflight(
       basePreflightInput({
         inspection: baseInspection({
           remotes: [{ name: "origin", url: "https://github.com/acme/demo.git", kind: "push" }],
         }),
-        remoteUrl: "https://alice:ghp_supersecret123@github.com/acme/demo.git",
+        rawPushRemoteUrl: "https://alice:ghp_supersecret123@github.com/acme/demo.git",
       }),
     );
     expect(credMismatch.ok).toBe(false);
-    expect(credMismatch.blockers.map((b) => b.code)).toContain("remote_url_mismatch");
+    expect(credMismatch.blockers.map((b) => b.code)).toContain("non_github_remote");
     expect(JSON.stringify(credMismatch)).not.toContain("ghp_supersecret123");
     expect(JSON.stringify(credMismatch)).not.toContain("https://");
+
+    for (const rawCredUrl of [
+      "https://alice:ghp_supersecret456@github.com:443/acme/demo.git",
+      "https://@github.com/acme/demo.git",
+    ]) {
+      const rawCredBlocked = runPreflight(
+        basePreflightInput({
+          inspection: baseInspection({
+            remotes: [{ name: "origin", url: sanitizeUrlLikeHost(rawCredUrl), kind: "push" }],
+          }),
+          rawPushRemoteUrl: rawCredUrl,
+        }),
+      );
+      expect(rawCredBlocked.ok).toBe(false);
+      expect(rawCredBlocked.blockers.map((b) => b.code)).toContain("non_github_remote");
+      expect(JSON.stringify(rawCredBlocked)).not.toContain("ghp_supersecret456");
+      expect(JSON.stringify(rawCredBlocked)).not.toContain("https://");
+    }
 
     const bothCreds = runPreflight(
       basePreflightInput({
         inspection: baseInspection({
           remotes: [{ name: "origin", url: "https://alice:ghp_supersecret456@github.com/acme/demo.git", kind: "push" }],
         }),
-        remoteUrl: "https://alice:ghp_supersecret456@github.com/acme/demo.git",
+        rawPushRemoteUrl: "https://alice:ghp_supersecret456@github.com/acme/demo.git",
       }),
     );
     expect(bothCreds.ok).toBe(false);
@@ -484,13 +626,67 @@ describe("preflight validation & guardrails", () => {
         inspection: baseInspection({
           remotes: [{ name: "origin", url: "https://alice:glpat_secret789@gitlab.com/acme/demo.git", kind: "push" }],
         }),
-        remoteUrl: "https://alice:glpat_secret789@gitlab.com/acme/demo.git",
+        rawPushRemoteUrl: "https://alice:glpat_secret789@gitlab.com/acme/demo.git",
       }),
     );
     expect(nonGhCreds.ok).toBe(false);
     expect(nonGhCreds.blockers.map((b) => b.code)).toContain("non_github_remote");
     expect(JSON.stringify(nonGhCreds)).not.toContain("glpat_secret789");
     expect(JSON.stringify(nonGhCreds)).not.toContain("https://");
+
+    // F3: Explicit default HTTPS :443 / SSH :22 ports match host-sanitized URLs while genuine transport/user/repo mismatches fail
+    const realPortRepo = createTempGitRepo();
+    execFileSync("git", ["-C", realPortRepo, "remote", "add", "origin", "https://github.com:443/acme/demo.git"]);
+    const rawFromGit = execFileSync("git", ["-C", realPortRepo, "remote", "get-url", "--push", "--all", "origin"], {
+      encoding: "utf8",
+    })
+      .trim()
+      .split("\n")
+      .filter(Boolean);
+    expect(rawFromGit).toEqual(["https://github.com:443/acme/demo.git"]);
+    const sanitizedForHost = sanitizeUrlLikeHost(rawFromGit[0]!);
+    expect(sanitizedForHost).toBe("https://github.com/acme/demo.git");
+
+    const httpsPortCanon = runPreflight(
+      basePreflightInput({
+        inspection: baseInspection({
+          remotes: [{ name: "origin", url: sanitizedForHost, kind: "push" }],
+        }),
+        rawPushRemoteUrl: rawFromGit[0]!,
+        pushUrlCount: rawFromGit.length,
+      }),
+    );
+    expect(httpsPortCanon.ok).toBe(true);
+    expect(httpsPortCanon.plan?.remoteUrl).toBe("https://github.com:443/acme/demo.git");
+
+    const sshPortCanon = runPreflight(
+      basePreflightInput({
+        inspection: baseInspection({
+          remotes: [{ name: "origin", url: "ssh://git@github.com/acme/demo.git", kind: "push" }],
+        }),
+        rawPushRemoteUrl: "ssh://git@github.com:22/acme/demo.git",
+      }),
+    );
+    expect(sshPortCanon.ok).toBe(true);
+    expect(sshPortCanon.plan?.remoteUrl).toBe("ssh://git@github.com:22/acme/demo.git");
+
+    for (const [inspectedUrl, rawUrl] of [
+      ["https://github.com/acme/demo.git", "http://github.com/acme/demo.git"],
+      ["https://github.com/acme/demo.git", "git@github.com:acme/demo.git"],
+      ["ssh://alice@github.com/acme/demo.git", "ssh://bob@github.com/acme/demo.git"],
+      ["https://github.com/acme/other.git", "https://github.com/acme/demo.git"],
+    ] as const) {
+      const destMismatch = runPreflight(
+        basePreflightInput({
+          inspection: baseInspection({
+            remotes: [{ name: "origin", url: inspectedUrl, kind: "push" }],
+          }),
+          rawPushRemoteUrl: rawUrl,
+        }),
+      );
+      expect(destMismatch.ok).toBe(false);
+      expect(destMismatch.blockers.map((b) => b.code)).toContain("remote_url_mismatch");
+    }
 
     // S10: SSH login name is allowed, while SSH URLs with embedded passwords are rejected without leaking raw URL/password
     for (const allowedSsh of [
@@ -502,7 +698,7 @@ describe("preflight validation & guardrails", () => {
           inspection: baseInspection({
             remotes: [{ name: "origin", url: allowedSsh, kind: "push" }],
           }),
-          remoteUrl: allowedSsh,
+          rawPushRemoteUrl: allowedSsh,
         }),
       );
       expect(sshOk.ok).toBe(true);
@@ -513,13 +709,14 @@ describe("preflight validation & guardrails", () => {
       ["ssh://git:ssh_secret_123@github.com/acme/demo.git", "ssh_secret_123"],
       ["ssh://:ssh_secret_456@github.com/acme/demo.git", "ssh_secret_456"],
       ["ssh://git:@github.com/acme/demo.git", "ssh://"],
+      ["ssh://git:ssh_secret_789@github.com:22/acme/demo.git", "ssh_secret_789"],
     ] as const) {
       const sshBad = runPreflight(
         basePreflightInput({
           inspection: baseInspection({
-            remotes: [{ name: "origin", url: sshWithPass, kind: "push" }],
+            remotes: [{ name: "origin", url: sanitizeUrlLikeHost(sshWithPass), kind: "push" }],
           }),
-          remoteUrl: sshWithPass,
+          rawPushRemoteUrl: sshWithPass,
         }),
       );
       expect(sshBad.ok).toBe(false);
@@ -542,7 +739,7 @@ describe("preflight validation & guardrails", () => {
     const rBadRemote = runPreflight(
       basePreflightInput({
         remoteName: "-bad remote",
-        remoteUrl: "git@gitlab.com:acme/demo.git",
+        rawPushRemoteUrl: "git@gitlab.com:acme/demo.git",
         repoMeta: null,
       }),
     );
@@ -891,6 +1088,143 @@ describe("preflight validation & guardrails", () => {
     expect(dirToFilePartialDescendantsSelected.blockers.map((b) => b.code)).toContain(
       "unselected_replaced_descendants",
     );
+
+    // F1 (real Git): assume-unchanged and skip-worktree hide tracked descendants from git status while D/F still blocks
+    for (const indexFlag of ["--assume-unchanged", "--skip-worktree"] as const) {
+      const repoDir = createTempGitRepo();
+      writeRepoFile(repoDir, "foo/old.txt", "tracked descendant\n");
+      execFileSync("git", ["-C", repoDir, "add", "foo/old.txt"]);
+      execFileSync("git", ["-C", repoDir, "commit", "-m", "track foo/old.txt"]);
+      execFileSync("git", ["-C", repoDir, "update-index", indexFlag, "foo/old.txt"]);
+      rmSync(join(repoDir, "foo"), { recursive: true, force: true });
+      writeRepoFile(repoDir, "foo", "regular file replacing dir\n");
+
+      const realState = inspectRealGitIndexAndStatus(repoDir);
+      expect(realState.changedFiles).toEqual(["foo"]);
+      expect(realState.trackedIndexPaths).toContain("foo/old.txt");
+
+      const dfBlocked = runPreflight(
+        basePreflightInput({
+          inspection: baseInspection({ changedFiles: realState.changedFiles }),
+          includeFiles: ["foo"],
+          directoryPaths: realState.directoryPaths,
+          trackedIndexPaths: realState.trackedIndexPaths,
+          stagedFiles: realState.stagedFiles,
+          fileFingerprints: realState.fileFingerprints,
+        }),
+      );
+      expect(dfBlocked.ok).toBe(false);
+      expect(dfBlocked.blockers.map((b) => b.code)).toContain("unselected_replaced_descendants");
+      expect(
+        dfBlocked.blockers.find((b) => b.code === "unselected_replaced_descendants")?.paths,
+      ).toContain("foo/old.txt");
+    }
+
+    // F1 (real Git): Reverse F/D direction blocks replacing tracked .gitattributes with .gitattributes/new.txt
+    for (const hideAttr of [false, true]) {
+      const repoDir = createTempGitRepo();
+      writeRepoFile(repoDir, ".gitattributes", "*.txt text\n");
+      execFileSync("git", ["-C", repoDir, "add", ".gitattributes"]);
+      execFileSync("git", ["-C", repoDir, "commit", "-m", "track .gitattributes"]);
+      if (hideAttr) {
+        execFileSync("git", ["-C", repoDir, "update-index", "--assume-unchanged", ".gitattributes"]);
+      }
+      rmSync(join(repoDir, ".gitattributes"), { force: true });
+      writeRepoFile(repoDir, ".gitattributes/new.txt", "nested file\n");
+
+      const realState = inspectRealGitIndexAndStatus(repoDir);
+      expect(realState.changedFiles).toContain(".gitattributes/new.txt");
+      expect(realState.trackedIndexPaths).toContain(".gitattributes");
+
+      const fdBlocked = runPreflight(
+        basePreflightInput({
+          inspection: baseInspection({ changedFiles: realState.changedFiles }),
+          includeFiles: [".gitattributes/new.txt"],
+          directoryPaths: realState.directoryPaths,
+          trackedIndexPaths: realState.trackedIndexPaths,
+          stagedFiles: realState.stagedFiles,
+          fileFingerprints: realState.fileFingerprints,
+        }),
+      );
+      expect(fdBlocked.ok).toBe(false);
+      expect(fdBlocked.blockers.map((b) => b.code)).toContain("unselected_replaced_ancestors");
+      expect(
+        fdBlocked.blockers.find((b) => b.code === "unselected_replaced_ancestors")?.paths,
+      ).toContain(".gitattributes");
+    }
+
+    // F1 (real Git): Pre-staged unrelated paths outside includeFiles block commit contamination
+    {
+      const repoDir = createTempGitRepo();
+      writeRepoFile(repoDir, "a.ts", "export const a = 1;\n");
+      writeRepoFile(repoDir, "b.ts", "export const b = 2;\n");
+      execFileSync("git", ["-C", repoDir, "add", "a.ts"]);
+
+      const realState = inspectRealGitIndexAndStatus(repoDir);
+      expect(realState.changedFiles).toEqual(expect.arrayContaining(["a.ts", "b.ts"]));
+      expect(realState.stagedFiles).toEqual(["a.ts"]);
+
+      const preStagedBlocked = runPreflight(
+        basePreflightInput({
+          inspection: baseInspection({ changedFiles: realState.changedFiles }),
+          includeFiles: ["b.ts"],
+          directoryPaths: realState.directoryPaths,
+          trackedIndexPaths: realState.trackedIndexPaths,
+          stagedFiles: realState.stagedFiles,
+          fileFingerprints: realState.fileFingerprints,
+        }),
+      );
+      expect(preStagedBlocked.ok).toBe(false);
+      expect(preStagedBlocked.blockers.map((b) => b.code)).toContain("unselected_staged_files");
+      expect(preStagedBlocked.blockers.find((b) => b.code === "unselected_staged_files")?.paths).toEqual([
+        "a.ts",
+      ]);
+
+      const bothSelected = runPreflight(
+        basePreflightInput({
+          inspection: baseInspection({ changedFiles: realState.changedFiles }),
+          includeFiles: ["a.ts", "b.ts"],
+          directoryPaths: realState.directoryPaths,
+          trackedIndexPaths: realState.trackedIndexPaths,
+          stagedFiles: realState.stagedFiles,
+          fileFingerprints: realState.fileFingerprints,
+        }),
+      );
+      expect(bothSelected.ok).toBe(true);
+      expect(bothSelected.plan?.expectedCommitPaths).toEqual(["a.ts", "b.ts"]);
+    }
+
+    // F1: Untracked dir foo + case-sensitive Foo vs foo/child.txt still allowed; missing index arrays fail closed
+    const untrackedDirFile = runPreflight(
+      basePreflightInput({
+        inspection: baseInspection({ changedFiles: ["foo/child.txt"] }),
+        includeFiles: ["foo/child.txt"],
+        directoryPaths: ["foo"],
+        trackedIndexPaths: [],
+        stagedFiles: [],
+      }),
+    );
+    expect(untrackedDirFile.ok).toBe(true);
+
+    const caseSensitiveBothTracked = runPreflight(
+      basePreflightInput({
+        inspection: baseInspection({ changedFiles: ["Foo", "foo/child.txt"] }),
+        includeFiles: ["Foo"],
+        directoryPaths: ["foo"],
+        trackedIndexPaths: ["Foo", "foo/child.txt"],
+        stagedFiles: [],
+      }),
+    );
+    expect(caseSensitiveBothTracked.ok).toBe(true);
+
+    const missingIndexState = runPreflight(
+      basePreflightInput({
+        trackedIndexPaths: null as unknown as string[],
+        stagedFiles: undefined as unknown as string[],
+      }),
+    );
+    expect(missingIndexState.ok).toBe(false);
+    expect(missingIndexState.blockers.map((b) => b.code)).toContain("index_state_unavailable");
 
     // S4: Missing, empty, or prototype-inherited fileFingerprints block preflight; only staged entries enter expectedFileFingerprints
     const missingFp = runPreflight(
@@ -1295,7 +1629,7 @@ describe("runShipPublish orchestration & security invariants", () => {
       },
     });
     const postEditRes = await runShipPublish(
-      { hostId: "host_1", root: "/tmp/repo", threadId: "thr_1", nowMs: () => clock },
+      { hostId: "host_1", root: "/tmp/repo", threadId: "thr_1", nowMs: () => clock, monotonicMs: () => clock },
       postEditLeak.deps,
     );
     expect(postEditRes.status).toBe("rejected");
@@ -1316,7 +1650,7 @@ describe("runShipPublish orchestration & security invariants", () => {
       },
     });
     const earlyRes = await runShipPublish(
-      { hostId: "host_1", root: "/tmp/repo", threadId: "thr_1", nowMs: () => clock },
+      { hostId: "host_1", root: "/tmp/repo", threadId: "thr_1", nowMs: () => clock, monotonicMs: () => clock },
       earlySetup.deps,
     );
     expect(earlyRes).toMatchObject({
@@ -1334,7 +1668,13 @@ describe("runShipPublish orchestration & security invariants", () => {
       },
     });
     const rollbackRes = await runShipPublish(
-      { hostId: "host_1", root: "/tmp/repo", threadId: "thr_1", nowMs: () => rollbackClock },
+      {
+        hostId: "host_1",
+        root: "/tmp/repo",
+        threadId: "thr_1",
+        nowMs: () => 25_000,
+        monotonicMs: () => rollbackClock,
+      },
       rollbackSetup.deps,
     );
     expect(rollbackRes.status).toBe("rejected");
@@ -1349,7 +1689,7 @@ describe("runShipPublish orchestration & security invariants", () => {
         },
       });
       const badMinRes = await runShipPublish(
-        { hostId: "host_1", root: "/tmp/repo", threadId: "thr_1", minDwellMs: badMin, nowMs: () => c },
+        { hostId: "host_1", root: "/tmp/repo", threadId: "thr_1", minDwellMs: badMin, nowMs: () => c, monotonicMs: () => c },
         badMinSetup.deps,
       );
       expect(badMinRes).toMatchObject({
@@ -1398,7 +1738,7 @@ describe("runShipPublish orchestration & security invariants", () => {
         },
       });
       const result = await runShipPublish(
-        { hostId: "host_1", root: "/tmp/repo", threadId: "thr_1", nowMs: () => c },
+        { hostId: "host_1", root: "/tmp/repo", threadId: "thr_1", nowMs: () => c, monotonicMs: () => c },
         setup.deps,
       );
       return { result, publishCalls: setup.publishCalls };
@@ -1473,7 +1813,7 @@ describe("runShipPublish orchestration & security invariants", () => {
       },
     });
     const driftRes = await runShipPublish(
-      { hostId: "host_1", root: "/tmp/repo", threadId: "thr_1", nowMs: () => clock },
+      { hostId: "host_1", root: "/tmp/repo", threadId: "thr_1", nowMs: () => clock, monotonicMs: () => clock },
       driftSetup.deps,
     );
     expect(driftRes).toMatchObject({
@@ -1487,8 +1827,9 @@ describe("runShipPublish orchestration & security invariants", () => {
     let okClock = 300_000;
     const verifiedPinsCalls: Array<Record<string, string>> = [];
     const scannedTexts: string[] = [];
+    const mutableCapturedPins: Record<string, string> = { "git:config": "pin-123" };
     const happySetup = makeDeps(store, {
-      computePins: async () => ({ ok: true, pins: { "git:config": "pin-123" }, error: null }),
+      computePins: async () => ({ ok: true, pins: mutableCapturedPins, error: null }),
       verifyPins: async ({ expectedPins }) => {
         verifiedPinsCalls.push(expectedPins);
         return { ok: true, driftedKey: null, reason: null };
@@ -1501,6 +1842,7 @@ describe("runShipPublish orchestration & security invariants", () => {
         const desc = await req.describeSubmission?.({ approved: true } as never);
         expect(desc?.title).toBe("Approved push to feat/demo");
         okClock += 3600;
+        mutableCapturedPins["git:config"] = "tampered-after-capture";
         return {
           outcome: "submitted",
           value: {
@@ -1514,7 +1856,7 @@ describe("runShipPublish orchestration & security invariants", () => {
       },
     });
     const happyRes = await runShipPublish(
-      { hostId: "host_1", root: "/tmp/repo", threadId: "thr_1", nowMs: () => okClock },
+      { hostId: "host_1", root: "/tmp/repo", threadId: "thr_1", nowMs: () => okClock, monotonicMs: () => okClock },
       happySetup.deps,
     );
     expect(happyRes).toMatchObject({
@@ -1535,7 +1877,9 @@ describe("runShipPublish orchestration & security invariants", () => {
       createBranch: false,
       baseBranch: "main",
       filesToStage: ["src/index.ts"],
+      expectedCommitPaths: ["src/index.ts"],
       expectedFileFingerprints: { "src/index.ts": "sha256:src/index.ts" },
+      expectedPins: { "git:config": "pin-123" },
       commitMessage: "ship: fix edge case",
       prTitle: "Edited PR title",
       prBody: "## Summary\n\n- Edited PR body",
@@ -1582,6 +1926,7 @@ describe("runShipPublish orchestration & security invariants", () => {
       createPr: false,
       draft: true,
       prTitle: "Existing TitleHere",
+      expectedPins: { "git:config": "pin-default" },
     });
 
     const badExistingHintRes = await runShipPublish(
@@ -1595,5 +1940,164 @@ describe("runShipPublish orchestration & security invariants", () => {
       existingSetup.deps,
     );
     expect(badExistingHintRes.status).toBe("rejected");
+
+    // 5) F2: Empty pins map fails closed with publish.pins_failed before requestInput/publishChanges
+    const emptyPinsSetup = makeDeps(store, {
+      computePins: async () => ({ ok: true, pins: {}, error: null }),
+    });
+    const emptyPinsRes = await runShipPublish(
+      { hostId: "host_1", root: "/tmp/repo", threadId: "thr_1", nowMs: () => 550_000 },
+      emptyPinsSetup.deps,
+    );
+    expect(emptyPinsRes.status).toBe("rejected");
+    expect(emptyPinsSetup.requests).toHaveLength(0);
+    expect(emptyPinsSetup.publishCalls).toHaveLength(0);
+    expect(store.listAudit({ limit: 1 })[0]!.action).toBe("publish.pins_failed");
+
+    // 6) F3 (orchestration): Explicit default HTTPS port :443 in raw remote passes inspection match and forwards raw URL to publishChanges
+    const rawPortUrl = "https://github.com:443/acme/demo.git";
+    const portForwardSetup = makeDeps(store, {
+      inspectPublishContext: async () =>
+        baseContext({
+          inspection: baseInspection({
+            remotes: [{ name: "origin", url: sanitizeUrlLikeHost(rawPortUrl), kind: "push" }],
+          }),
+          rawPushRemoteUrl: rawPortUrl,
+        }),
+    });
+    const portForwardRes = await runShipPublish(
+      { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => 575_000 },
+      portForwardSetup.deps,
+    );
+    expect(portForwardRes.status).toBe("published");
+    expect(portForwardSetup.publishCalls[0]?.expectedRemoteUrl).toBe(rawPortUrl);
+  });
+
+  it("records publish.unknown_outcome with sanitized errors on rejected publishChanges and enforces monotonic dwell (F4, F5)", async () => {
+    const store = createTestStore();
+
+    // F4: Rejected mutation records publish.unknown_outcome instead of losing terminal audit
+    const disconnectedSetup = makeDeps(store, {
+      publishChanges: async () => {
+        throw new Error("host RPC transport disconnected after push");
+      },
+    });
+    const unknownRes = await runShipPublish(
+      { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => 10_000 },
+      disconnectedSetup.deps,
+    );
+    expect(unknownRes).toMatchObject({
+      status: "unknown",
+      reason: "Publish outcome unknown after mutation interruption: host RPC transport disconnected after push",
+    });
+    expect(store.listAudit({ limit: 1 })[0]).toMatchObject({
+      action: "publish.unknown_outcome",
+      outcome: "unknown",
+      ts: 10_000,
+    });
+
+    // F4: Credentialed URLs and secret tokens in thrown error are redacted from both result and audit detail
+    const credErrSetup = makeDeps(store, {
+      publishChanges: async () => {
+        throw new Error("fatal: push to https://alice:pass_secret_99@github.com/acme/demo.git interrupted");
+      },
+    });
+    const credErrRes = await runShipPublish(
+      { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => 20_000 },
+      credErrSetup.deps,
+    );
+    expect(credErrRes.status).toBe("unknown");
+    expect(JSON.stringify(credErrRes)).not.toContain("pass_secret_99");
+    expect(JSON.stringify(credErrRes)).toContain("https://[redacted]@github.com/acme/demo.git");
+    const credAudit = store.listAudit({ limit: 1 })[0]!;
+    expect(credAudit.action).toBe("publish.unknown_outcome");
+    expect(credAudit.detailJson).not.toContain("pass_secret_99");
+
+    const awsKey = ["AKIA", "IOSFODNN7EXAMPLE"].join("");
+    const secretErrSetup = makeDeps(store, {
+      publishChanges: async () => {
+        throw new Error(`transport failed with ${awsKey}`);
+      },
+    });
+    const secretErrRes = await runShipPublish(
+      { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => 30_000 },
+      secretErrSetup.deps,
+    );
+    expect(secretErrRes).toMatchObject({
+      status: "unknown",
+      reason: "Publish outcome unknown after mutation interruption: error details redacted due to potential secret content",
+    });
+    const secretAudit = store.listAudit({ limit: 1 })[0]!;
+    expect(secretAudit.detailJson).not.toContain(awsKey);
+
+    // F5: Forward wall-clock jump does not satisfy dwell when monotonic clock barely advances
+    let wallClock = 40_000;
+    let monoClock = 1_000;
+    const wallJumpSetup = makeDeps(store, {
+      requestInput: async () => {
+        wallClock += 60_000;
+        monoClock += 100;
+        return { outcome: "submitted", value: { approved: true } };
+      },
+    });
+    const wallJumpRes = await runShipPublish(
+      {
+        hostId: "host_1",
+        root: "/tmp/repo",
+        threadId: "thr_1",
+        nowMs: () => wallClock,
+        monotonicMs: () => monoClock,
+      },
+      wallJumpSetup.deps,
+    );
+    expect(wallJumpRes).toMatchObject({
+      status: "rejected",
+      reason: "Confirmation submitted before 3.5s dwell period elapsed.",
+    });
+    expect(wallJumpSetup.publishCalls).toHaveLength(0);
+    expect(store.listAudit({ limit: 1 })[0]).toMatchObject({
+      action: "publish.dwell_rejected",
+      ts: 100_000,
+    });
+
+    // F5: Forward wall-clock jump using default monotonic clock (omitted monotonicMs) also fails dwell
+    let wallJumpDefaultClock = 200_000;
+    const defaultMonoSetup = makeDeps(store, {
+      requestInput: async () => {
+        wallJumpDefaultClock += 60_000;
+        return { outcome: "submitted", value: { approved: true } };
+      },
+    });
+    const defaultMonoRes = await runShipPublish(
+      {
+        hostId: "host_1",
+        root: "/tmp/repo",
+        threadId: "thr_1",
+        nowMs: () => wallJumpDefaultClock,
+      },
+      defaultMonoSetup.deps,
+    );
+    expect(defaultMonoRes.status).toBe("rejected");
+    expect(defaultMonoSetup.publishCalls).toHaveLength(0);
+    expect(store.listAudit({ limit: 1 })[0]!.action).toBe("publish.dwell_rejected");
+
+    // F5: Non-finite monotonic clock values reject safely without bypassing dwell
+    for (const badMono of [Number.NaN, Number.POSITIVE_INFINITY]) {
+      const badMonoSetup = makeDeps(store, {
+        requestInput: async () => ({ outcome: "submitted", value: { approved: true } }),
+      });
+      const badMonoRes = await runShipPublish(
+        {
+          hostId: "host_1",
+          root: "/tmp/repo",
+          threadId: "thr_1",
+          nowMs: () => 300_000,
+          monotonicMs: () => badMono,
+        },
+        badMonoSetup.deps,
+      );
+      expect(badMonoRes.status).toBe("rejected");
+      expect(badMonoSetup.publishCalls).toHaveLength(0);
+    }
   });
 });

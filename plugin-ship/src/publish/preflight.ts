@@ -17,12 +17,15 @@ export interface PublishPlanExistingPr {
 export interface PublishPlan {
   repoSlug: string;
   remote: string;
+  /** Verified raw effective push URL retained for publishChanges.expectedRemoteUrl. */
   remoteUrl: string;
   expectedCurrentBranch: string;
   targetBranch: string;
   createBranch: boolean;
   baseBranch: string;
   filesToStage: string[];
+  /** Exact relative path set permitted in the created commit delta. */
+  expectedCommitPaths: string[];
   expectedFileFingerprints: Record<string, string>;
   isPrivate: boolean;
   existingPr: PublishPlanExistingPr | null;
@@ -41,7 +44,8 @@ export interface PreflightResult {
 export interface PreflightInput {
   inspection: CheckoutInspection;
   remoteName: string;
-  remoteUrl: string;
+  /** Raw single effective push URL from `git remote get-url --push --all <remote>`, distinct from sanitized inspection.remotes. */
+  rawPushRemoteUrl: string;
   pushUrlCount: number;
   repoMeta: RepoMeta | null;
   existingPr: PullRequestSummary | null;
@@ -50,6 +54,10 @@ export interface PreflightInput {
   localSecretMatchSource: string | null;
   fileFingerprints: Readonly<Record<string, string>>;
   directoryPaths: readonly string[];
+  /** Exact paths from `git ls-files -z` (including assume-unchanged and skip-worktree entries). */
+  trackedIndexPaths: readonly string[];
+  /** Exact pre-staged paths from `git diff --cached --name-only -z`. */
+  stagedFiles: readonly string[];
   requestedBranch?: string;
   baseBranch?: string;
   includeFiles?: readonly string[];
@@ -83,6 +91,7 @@ function hasValidGitRefName(name: string): boolean {
 function hasDisallowedRemoteCredentials(rawUrl: string): boolean {
   const trimmed = rawUrl.trim();
   if (/^https?:\/\//iu.test(trimmed)) {
+    if (/^https?:\/\/[^/?#]*@/iu.test(trimmed)) return true;
     try {
       const parsed = new URL(trimmed);
       return parsed.username !== "" || parsed.password !== "";
@@ -100,6 +109,75 @@ function hasDisallowedRemoteCredentials(rawUrl: string): boolean {
     }
   }
   return false;
+}
+
+interface CanonicalGitHubDestination {
+  transport: "https" | "http" | "ssh" | "scp";
+  sshUser: string;
+  host: "github.com";
+  port: number;
+  slugLower: string;
+}
+
+function canonicalizeGitHubDestination(rawUrl: string): CanonicalGitHubDestination | null {
+  const trimmed = rawUrl.trim();
+  const parsedRemote = parseGitHubRemoteUrl(trimmed);
+  if (!parsedRemote) return null;
+
+  const scpMatch = /^(?:([A-Za-z0-9._-]+)@)?github\.com:/iu.exec(trimmed);
+  if (scpMatch) {
+    return {
+      transport: "scp",
+      sshUser: scpMatch[1] ?? "",
+      host: "github.com",
+      port: 22,
+      slugLower: parsedRemote.slug.toLowerCase(),
+    };
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "https:") {
+      return {
+        transport: "https",
+        sshUser: "",
+        host: "github.com",
+        port: parsed.port ? Number(parsed.port) : 443,
+        slugLower: parsedRemote.slug.toLowerCase(),
+      };
+    }
+    if (parsed.protocol === "http:") {
+      return {
+        transport: "http",
+        sshUser: "",
+        host: "github.com",
+        port: parsed.port ? Number(parsed.port) : 80,
+        slugLower: parsedRemote.slug.toLowerCase(),
+      };
+    }
+    if (parsed.protocol === "ssh:") {
+      return {
+        transport: "ssh",
+        sshUser: parsed.username,
+        host: "github.com",
+        port: parsed.port ? Number(parsed.port) : 22,
+        slugLower: parsedRemote.slug.toLowerCase(),
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function sameCanonicalDestination(a: CanonicalGitHubDestination, b: CanonicalGitHubDestination): boolean {
+  return (
+    a.transport === b.transport &&
+    a.sshUser === b.sshUser &&
+    a.host === b.host &&
+    a.port === b.port &&
+    a.slugLower === b.slugLower
+  );
 }
 
 /** Validate a Git branch name using Git-compatible ref rules without silent trimming. */
@@ -180,33 +258,37 @@ export function runPreflight(input: PreflightInput): PreflightResult {
       message: `Remote "${input.remoteName}" has multiple effective push URLs (${Math.max(input.pushUrlCount, pushRemotes.length)}); refusing ambiguous push destination.`,
     });
   } else {
-    verifiedPushUrl = pushRemotes[0]!.url;
-    parsedPushRemote = parseGitHubRemoteUrl(verifiedPushUrl);
-    const parsedInputRemote = parseGitHubRemoteUrl(input.remoteUrl);
-    if (!parsedPushRemote || !parsedInputRemote) {
+    const inspectionPushUrl = pushRemotes[0]!.url;
+    const rawPushUrl = input.rawPushRemoteUrl;
+    const rawNoSurroundingSpace = typeof rawPushUrl === "string" && rawPushUrl === rawPushUrl.trim();
+    const parsedRawRemote = rawNoSurroundingSpace ? parseGitHubRemoteUrl(rawPushUrl) : null;
+    const parsedInspectionRemote = parseGitHubRemoteUrl(inspectionPushUrl);
+    const canonRaw = rawNoSurroundingSpace ? canonicalizeGitHubDestination(rawPushUrl) : null;
+    const canonInspection = canonicalizeGitHubDestination(inspectionPushUrl);
+
+    if (!parsedRawRemote || !parsedInspectionRemote || !canonRaw || !canonInspection) {
       blockers.push({
         code: "non_github_remote",
         message: `Remote "${input.remoteName}" is not a supported GitHub.com repository.`,
       });
-    } else if (
-      verifiedPushUrl.trim() !== input.remoteUrl.trim() ||
-      parsedPushRemote.slug.toLowerCase() !== parsedInputRemote.slug.toLowerCase()
-    ) {
-      blockers.push({
-        code: "remote_url_mismatch",
-        message: `Push destination for remote "${input.remoteName}" (${parsedPushRemote.slug}) does not match the inspected remote URL for ${parsedInputRemote.slug}.`,
-      });
-    } else if (hasDisallowedRemoteCredentials(verifiedPushUrl)) {
+    } else if (hasDisallowedRemoteCredentials(rawPushUrl) || hasDisallowedRemoteCredentials(inspectionPushUrl)) {
       blockers.push({
         code: "non_github_remote",
-        message: `Push destination for remote "${input.remoteName}" (${parsedPushRemote.slug}) must not contain embedded credentials.`,
+        message: `Push destination for remote "${input.remoteName}" (${parsedRawRemote.slug}) must not contain embedded credentials.`,
+      });
+    } else if (!sameCanonicalDestination(canonRaw, canonInspection)) {
+      blockers.push({
+        code: "remote_url_mismatch",
+        message: `Push destination for remote "${input.remoteName}" (${parsedRawRemote.slug}) does not match the inspected remote destination for ${parsedInspectionRemote.slug}.`,
       });
     } else if (!repoMeta) {
       blockers.push({
         code: "repo_metadata_unavailable",
-        message: `GitHub repository metadata for "${parsedPushRemote.slug}" is missing.`,
+        message: `GitHub repository metadata for "${parsedRawRemote.slug}" is missing.`,
       });
     } else {
+      verifiedPushUrl = rawPushUrl;
+      parsedPushRemote = parsedRawRemote;
       const parsedMetaSlug = parseRepoSlug(repoMeta.slug);
       const parsedOwnerName = parseRepoSlug(`${repoMeta.owner}/${repoMeta.name}`);
       if (
@@ -490,36 +572,80 @@ export function runPreflight(input: PreflightInput): PreflightResult {
     });
   }
 
-  // S11: When a regular file replaces a tracked directory, `git add` silently
-  // removes tracked descendants from the index. Require every changed descendant
-  // or submodule under a selected non-directory path to be explicitly selected,
-  // fingerprinted, and safety-checked.
-  const dirHitSet = new Set(directoryPathsHit);
-  const nonDirSelectedFiles = new Set(filesToStage.filter((file) => !dirHitSet.has(file)));
-  if (nonDirSelectedFiles.size > 0) {
-    const unselectedReplacedDescendants: string[] = [];
-    const allKnownPaths = new Set([
-      ...input.inspection.changedFiles,
-      ...input.inspection.submodules,
-    ]);
-    for (const other of allKnownPaths) {
-      if (rawFileSet.has(other)) continue;
-      let slash = other.indexOf("/");
-      while (slash !== -1) {
-        const prefix = other.slice(0, slash);
-        if (prefix.length > 0 && nonDirSelectedFiles.has(prefix)) {
-          unselectedReplacedDescendants.push(other);
-          break;
+  // Bidirectional index conflict & pre-staged contamination guards:
+  // Staging a file must never implicitly remove unselected tracked descendants (D/F)
+  // or unselected tracked ancestors (F/D), nor commit unrelated pre-staged entries.
+  if (!Array.isArray(input.trackedIndexPaths) || !Array.isArray(input.stagedFiles)) {
+    blockers.push({
+      code: "index_state_unavailable",
+      message: "Git index state (trackedIndexPaths and stagedFiles) is required for publish preflight.",
+    });
+  } else {
+    const dirHitSet = new Set(directoryPathsHit);
+    const nonDirSelectedFiles = new Set(filesToStage.filter((file) => !dirHitSet.has(file)));
+    if (nonDirSelectedFiles.size > 0) {
+      const unselectedReplacedDescendants: string[] = [];
+      const allKnownPaths = new Set([
+        ...inspection.changedFiles,
+        ...inspection.submodules,
+        ...input.trackedIndexPaths,
+        ...input.stagedFiles,
+      ]);
+      for (const other of allKnownPaths) {
+        if (rawFileSet.has(other)) continue;
+        let slash = other.indexOf("/");
+        while (slash !== -1) {
+          const prefix = other.slice(0, slash);
+          if (prefix.length > 0 && nonDirSelectedFiles.has(prefix)) {
+            unselectedReplacedDescendants.push(other);
+            break;
+          }
+          slash = other.indexOf("/", slash + 1);
         }
-        slash = other.indexOf("/", slash + 1);
+      }
+      if (unselectedReplacedDescendants.length > 0) {
+        blockers.push({
+          code: "unselected_replaced_descendants",
+          message: `Selected file(s) replace a directory without selecting all descendants: ${unselectedReplacedDescendants.join(", ")}`,
+          paths: unselectedReplacedDescendants,
+        });
       }
     }
-    if (unselectedReplacedDescendants.length > 0) {
-      blockers.push({
-        code: "unselected_replaced_descendants",
-        message: `Selected file(s) replace a directory without selecting all descendants: ${unselectedReplacedDescendants.join(", ")}`,
-        paths: unselectedReplacedDescendants,
-      });
+
+    if (filesToStage.length > 0) {
+      const ancestorIndexPaths = new Set([
+        ...input.trackedIndexPaths,
+        ...input.stagedFiles,
+        ...inspection.submodules.map((s) => s.replace(/\/+$/u, "")),
+      ]);
+      const unselectedReplacedAncestors = new Set<string>();
+      for (const selected of filesToStage) {
+        let slash = selected.indexOf("/");
+        while (slash !== -1) {
+          const prefix = selected.slice(0, slash);
+          if (prefix.length > 0 && ancestorIndexPaths.has(prefix) && !rawFileSet.has(prefix)) {
+            unselectedReplacedAncestors.add(prefix);
+          }
+          slash = selected.indexOf("/", slash + 1);
+        }
+      }
+      if (unselectedReplacedAncestors.size > 0) {
+        const paths = [...unselectedReplacedAncestors];
+        blockers.push({
+          code: "unselected_replaced_ancestors",
+          message: `Selected path(s) would implicitly delete unselected tracked ancestor(s): ${paths.join(", ")}`,
+          paths,
+        });
+      }
+
+      const unselectedStagedFiles = [...new Set(input.stagedFiles.filter((p) => !rawFileSet.has(p)))];
+      if (unselectedStagedFiles.length > 0) {
+        blockers.push({
+          code: "unselected_staged_files",
+          message: `Git index contains pre-staged path(s) outside the approved selection: ${unselectedStagedFiles.join(", ")}`,
+          paths: unselectedStagedFiles,
+        });
+      }
     }
   }
 
@@ -580,6 +706,7 @@ export function runPreflight(input: PreflightInput): PreflightResult {
       createBranch,
       baseBranch: effectiveBase,
       filesToStage,
+      expectedCommitPaths: [...filesToStage],
       expectedFileFingerprints,
       isPrivate: repoMeta.isPrivate,
       existingPr: safeExistingPr,

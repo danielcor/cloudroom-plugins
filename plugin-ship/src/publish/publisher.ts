@@ -1,3 +1,4 @@
+import { performance } from "node:perf_hooks";
 import type { PluginInteractionRequest, PluginInteractionResult } from "@get-bb/plugin-sdk";
 import type { CheckoutInspection } from "../contract.js";
 import type { ShipStore } from "../db.js";
@@ -10,13 +11,16 @@ import { synthesizeCommitMessage, synthesizePrTexts } from "./pr-texts.js";
 
 export const CONFIRM_DWELL_MS = 3500;
 
+const defaultMonotonicMs = (): number => performance.now();
+
 const TITLE_CTRL_RE = /[\r\n\x00-\x1F\x7F\u2028\u2029]/u;
 const BODY_CTRL_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\u2028\u2029]/u;
 
 export interface InspectPublishContextOutput {
   inspection: CheckoutInspection;
   remoteName: string;
-  remoteUrl: string;
+  /** Raw single effective push URL from `git remote get-url --push --all <remote>`. */
+  rawPushRemoteUrl: string;
   pushUrlCount: number;
   repoMeta: RepoMeta | null;
   existingPr: PullRequestSummary | null;
@@ -28,6 +32,10 @@ export interface InspectPublishContextOutput {
   localSecretMatchSource: string | null;
   fileFingerprints: Record<string, string>;
   directoryPaths: string[];
+  /** Exact tracked paths from `git ls-files -z`. */
+  trackedIndexPaths: string[];
+  /** Exact pre-staged paths from `git diff --cached --name-only -z`. */
+  stagedFiles: string[];
 }
 
 export interface PublishChangesInput {
@@ -40,7 +48,11 @@ export interface PublishChangesInput {
   createBranch: boolean;
   baseBranch: string;
   filesToStage: string[];
+  /** Exact set of paths permitted in the created commit delta; host must abort on any extra or missing path. */
+  expectedCommitPaths: string[];
   expectedFileFingerprints: Record<string, string>;
+  /** Checkout tamper-detection pins captured prior to confirmation/mutation; host must re-verify inside mutation before using checkout state. */
+  expectedPins: Record<string, string>;
   commitMessage: string;
   prTitle: string;
   prBody: string;
@@ -125,7 +137,10 @@ export interface RunShipPublishOptions {
   allowPublicCommit?: boolean;
   includeFooter?: boolean;
   minDwellMs?: number;
+  /** Wall-clock time in ms used for audit timestamps (defaults to `Date.now`). */
   nowMs?: () => number;
+  /** Monotonic clock in ms for confirmation dwell timing (defaults to `performance.now()`). */
+  monotonicMs?: () => number;
 }
 
 export type ShipPublishResult =
@@ -149,6 +164,7 @@ export type ShipPublishResult =
     }
   | { status: "cancelled"; preflight: PreflightResult; reason: string }
   | { status: "rejected"; preflight: PreflightResult; reason: string }
+  | { status: "unknown"; preflight: PreflightResult; reason: string }
   | { status: "failed"; preflight: PreflightResult; publish: PublishChangesOutput }
   | { status: "published"; preflight: PreflightResult; publish: PublishChangesOutput };
 
@@ -225,11 +241,55 @@ function sanitizeExistingPrTitle(rawTitle: string): string {
     .trim();
 }
 
+function cloneStringRecord(src: Readonly<Record<string, string>>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const key of Object.keys(src)) {
+    Object.defineProperty(out, key, {
+      value: src[key]!,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return out;
+}
+
+function isValidPinsMap(pins: unknown): pins is Record<string, string> {
+  if (typeof pins !== "object" || pins === null || Array.isArray(pins)) return false;
+  const keys = Object.keys(pins);
+  if (keys.length === 0) return false;
+  for (const key of keys) {
+    if (key.length === 0 || key.includes("\0")) return false;
+    const val = (pins as Record<string, unknown>)[key];
+    if (typeof val !== "string" || val.length === 0 || val.includes("\0")) return false;
+  }
+  return true;
+}
+
+function sanitizeMutationError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  let scrubbed = stripInvisible(raw)
+    .replace(/[\r\n\x00-\x1F\x7F\u2028\u2029]+/gu, " ")
+    .replace(/\s+/gu, " ")
+    .trim()
+    .replace(/:\/\/[^/\s@]+@/gu, "://[redacted]@")
+    .replace(/\b[A-Za-z0-9._-]+:[^/\s@]+@/gu, "[redacted]@");
+  if (!scrubbed) return "transport interrupted";
+  if (findSecrets(scrubbed).length > 0) {
+    return "error details redacted due to potential secret content";
+  }
+  if (scrubbed.length > 300) {
+    scrubbed = `${scrubbed.slice(0, 297)}...`;
+  }
+  return scrubbed;
+}
+
 /**
  * Deterministic publish orchestrator: resolves base/target context, runs preflight
  * guardrails, synthesizes commit/PR text, enforces mandatory local-secret scans before
- * preview/card exposure and after edits, enforces interactive confirmation + dwell
- * timing, verifies checkout pins & file fingerprints, and records structured audit entries.
+ * preview/card exposure and after edits, enforces interactive confirmation + monotonic
+ * dwell timing, verifies checkout pins & file fingerprints, forwards pins/commit paths to
+ * mutation, and records structured audit entries including unknown transport outcomes.
  */
 export async function runShipPublish(
   opts: RunShipPublishOptions,
@@ -237,6 +297,7 @@ export async function runShipPublish(
 ): Promise<ShipPublishResult> {
   const actor = opts.threadId ? "thread" : "cli";
   const nowMs = opts.nowMs ?? Date.now;
+  const monotonicMs = opts.monotonicMs ?? defaultMonotonicMs;
   const minDwellMs =
     opts.minDwellMs !== undefined && Number.isFinite(opts.minDwellMs) && opts.minDwellMs >= 0
       ? opts.minDwellMs
@@ -259,7 +320,7 @@ export async function runShipPublish(
     runPreflight({
       inspection: context.inspection,
       remoteName: context.remoteName,
-      remoteUrl: context.remoteUrl,
+      rawPushRemoteUrl: context.rawPushRemoteUrl,
       pushUrlCount: context.pushUrlCount,
       repoMeta: context.repoMeta,
       existingPr: context.existingPr,
@@ -268,6 +329,8 @@ export async function runShipPublish(
       localSecretMatchSource: context.localSecretMatchSource,
       fileFingerprints: context.fileFingerprints,
       directoryPaths: context.directoryPaths,
+      trackedIndexPaths: context.trackedIndexPaths,
+      stagedFiles: context.stagedFiles,
       requestedBranch: opts.requestedBranch,
       baseBranch: opts.baseBranch,
       includeFiles: opts.includeFiles,
@@ -438,7 +501,7 @@ export async function runShipPublish(
 
   const capturePinSnapshot = async (): Promise<{ ok: true; snap: PinSnapshotOutput } | { ok: false; reason: string }> => {
     const snap = await deps.computePins({ root: opts.root });
-    if (!snap.ok) {
+    if (!snap.ok || !isValidPinsMap(snap.pins)) {
       const reason = snap.error || "Failed to capture checkout tamper-detection pins.";
       deps.store.appendAudit({
         ts: nowMs(),
@@ -449,7 +512,7 @@ export async function runShipPublish(
       });
       return { ok: false, reason };
     }
-    return { ok: true, snap };
+    return { ok: true, snap: { ...snap, pins: cloneStringRecord(snap.pins) } };
   };
 
   let pinSnap: PinSnapshotOutput;
@@ -461,7 +524,7 @@ export async function runShipPublish(
     }
     pinSnap = pinCapture.snap;
 
-    const requestedAtMs = nowMs();
+    const requestedAtMonotonicMs = monotonicMs();
     const payload: PublishConfirmPayload = {
       repoSlug: plan.repoSlug,
       isPrivate: plan.isPrivate,
@@ -524,15 +587,28 @@ export async function runShipPublish(
       return { status: "cancelled", preflight, reason: "user_declined" };
     }
 
-    const elapsedMs = nowMs() - requestedAtMs;
-    if (!Number.isFinite(elapsedMs) || elapsedMs < minDwellMs) {
+    const submittedAtMonotonicMs = monotonicMs();
+    const elapsedMs = submittedAtMonotonicMs - requestedAtMonotonicMs;
+    if (
+      !Number.isFinite(requestedAtMonotonicMs) ||
+      !Number.isFinite(submittedAtMonotonicMs) ||
+      !Number.isFinite(elapsedMs) ||
+      elapsedMs < minDwellMs
+    ) {
       const reason = `Confirmation submitted before ${(minDwellMs / 1000).toFixed(1)}s dwell period elapsed.`;
       deps.store.appendAudit({
         ts: nowMs(),
         actor,
         action: "publish.dwell_rejected",
         outcome: "rejected",
-        detail: { repo: plan.repoSlug, branch: plan.targetBranch, elapsedMs, minDwellMs },
+        detail: {
+          repo: plan.repoSlug,
+          branch: plan.targetBranch,
+          monotonicClockStartMs: Number.isFinite(requestedAtMonotonicMs) ? requestedAtMonotonicMs : null,
+          monotonicClockEndMs: Number.isFinite(submittedAtMonotonicMs) ? submittedAtMonotonicMs : null,
+          elapsedMs: Number.isFinite(elapsedMs) ? elapsedMs : null,
+          minDwellMs,
+        },
       });
       return { status: "rejected", preflight, reason };
     }
@@ -601,7 +677,8 @@ export async function runShipPublish(
     pinSnap = pinCapture.snap;
   }
 
-  const pinVerify = await deps.verifyPins({ root: opts.root, expectedPins: pinSnap.pins });
+  const expectedPins = cloneStringRecord(pinSnap.pins);
+  const pinVerify = await deps.verifyPins({ root: opts.root, expectedPins: cloneStringRecord(expectedPins) });
   if (!pinVerify.ok) {
     const reason = pinVerify.reason || `Checkout pin drift detected (${pinVerify.driftedKey ?? "unknown"}).`;
     deps.store.appendAudit({
@@ -619,24 +696,45 @@ export async function runShipPublish(
     return { status: "rejected", preflight, reason };
   }
 
-  const rawPublish = await deps.publishChanges({
-    root: opts.root,
-    remote: plan.remote,
-    expectedRemoteUrl: plan.remoteUrl,
-    repoSlug: plan.repoSlug,
-    expectedCurrentBranch: plan.expectedCurrentBranch,
-    targetBranch: plan.targetBranch,
-    createBranch: plan.createBranch,
-    baseBranch: plan.baseBranch,
-    filesToStage: plan.filesToStage,
-    expectedFileFingerprints: plan.expectedFileFingerprints,
-    commitMessage,
-    prTitle,
-    prBody,
-    draft,
-    createPr: plan.existingPr === null,
-    expectedHeadSha: plan.expectedHeadSha,
-  });
+  let rawPublish: PublishChangesOutput;
+  try {
+    rawPublish = await deps.publishChanges({
+      root: opts.root,
+      remote: plan.remote,
+      expectedRemoteUrl: plan.remoteUrl,
+      repoSlug: plan.repoSlug,
+      expectedCurrentBranch: plan.expectedCurrentBranch,
+      targetBranch: plan.targetBranch,
+      createBranch: plan.createBranch,
+      baseBranch: plan.baseBranch,
+      filesToStage: [...plan.filesToStage],
+      expectedCommitPaths: [...plan.expectedCommitPaths],
+      expectedFileFingerprints: cloneStringRecord(plan.expectedFileFingerprints),
+      expectedPins: cloneStringRecord(expectedPins),
+      commitMessage,
+      prTitle,
+      prBody,
+      draft,
+      createPr: plan.existingPr === null,
+      expectedHeadSha: plan.expectedHeadSha,
+    });
+  } catch (err) {
+    const sanitizedError = sanitizeMutationError(err);
+    const reason = `Publish outcome unknown after mutation interruption: ${sanitizedError}`;
+    deps.store.appendAudit({
+      ts: nowMs(),
+      actor,
+      action: "publish.unknown_outcome",
+      outcome: "unknown",
+      detail: {
+        repo: plan.repoSlug,
+        branch: plan.targetBranch,
+        expectedHeadSha: plan.expectedHeadSha,
+        error: sanitizedError,
+      },
+    });
+    return { status: "unknown", preflight, reason };
+  }
 
   const publish: PublishChangesOutput =
     rawPublish.ok && !rawPublish.prCreated && plan.existingPr
