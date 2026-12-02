@@ -1,13 +1,17 @@
 import { execFileSync, spawn } from "node:child_process";
 import {
+  closeSync,
+  constants as fsConstants,
   copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -108,7 +112,22 @@ function runFixtureGit(
 
 type AtomicRefTxResult =
   | { ok: true; decision: "commit" | "abort"; stdout: string; stderr: string }
-  | { ok: false; stage: "start" | "prepare" | "finalize"; stderr: string };
+  | { ok: false; stage: "unsupported_ref_format" | "start" | "prepare" | "lock" | "finalize"; stderr: string };
+
+function readFrozenIndexTree(repoDir: string, gitDir: string): string {
+  const tmpIdxDir = mkdtempSync(join(tmpdir(), "ship-frozen-idx-"));
+  tempDirs.push(tmpIdxDir);
+  const tmpIdxPath = join(tmpIdxDir, "index");
+  const liveIdxPath = join(gitDir, "index");
+  if (existsSync(liveIdxPath)) {
+    copyFileSync(liveIdxPath, tmpIdxPath);
+  }
+  return runFixtureGit(["-C", repoDir, "write-tree"], {
+    extraEnv: { GIT_INDEX_FILE: tmpIdxPath },
+  })
+    .toString("utf8")
+    .trim();
+}
 
 async function runAtomicLocalRefTransaction(opts: {
   repoDir: string;
@@ -117,8 +136,30 @@ async function runAtomicLocalRefTransaction(opts: {
   expectedCurrentBranch: string;
   targetOid: string;
   expectedHeadSha: string;
-  onPrepared: () => Promise<"commit" | "abort"> | "commit" | "abort";
+  onPrepared: (ctx: {
+    gitDir: string;
+    commonDir: string;
+    refFormat: "files" | "reftable";
+  }) => Promise<"commit" | "abort"> | "commit" | "abort";
 }): Promise<AtomicRefTxResult> {
+  const refFormat = runFixtureGit(["-C", opts.repoDir, "rev-parse", "--show-ref-format"])
+    .toString("utf8")
+    .trim();
+  if (refFormat !== "files" && refFormat !== "reftable") {
+    return {
+      ok: false,
+      stage: "unsupported_ref_format",
+      stderr: `Unsupported ref format: ${refFormat}`,
+    };
+  }
+
+  const gitDir = runFixtureGit(["-C", opts.repoDir, "rev-parse", "--path-format=absolute", "--git-dir"])
+    .toString("utf8")
+    .trim();
+  const commonDir = runFixtureGit(["-C", opts.repoDir, "rev-parse", "--path-format=absolute", "--git-common-dir"])
+    .toString("utf8")
+    .trim();
+
   const args = opts.createBranch
     ? [...SAFE_FIXTURE_GIT_ARGS, "-C", opts.repoDir, "update-ref", "--no-deref", "--stdin", "-z"]
     : [...SAFE_FIXTURE_GIT_ARGS, "-C", opts.repoDir, "update-ref", "--stdin", "-z"];
@@ -182,6 +223,18 @@ async function runAtomicLocalRefTransaction(opts: {
       listeners.add(check);
     });
 
+  const acquiredLocks: string[] = [];
+  const acquireExclusiveLock = (lockPath: string): void => {
+    mkdirSync(dirname(lockPath), { recursive: true });
+    const fd = openSync(
+      lockPath,
+      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW,
+      0o600,
+    );
+    closeSync(fd);
+    acquiredLocks.push(lockPath);
+  };
+
   try {
     child.stdin.write("start\0");
     if (!(await waitFor(() => stdout.includes("start: ok\n")))) {
@@ -198,7 +251,27 @@ async function runAtomicLocalRefTransaction(opts: {
       return { ok: false, stage: "prepare", stderr };
     }
 
-    const decision = await opts.onPrepared();
+    try {
+      acquireExclusiveLock(join(gitDir, "index.lock"));
+      if (opts.createBranch && refFormat === "files") {
+        acquireExclusiveLock(join(commonDir, "refs", "heads", `${opts.expectedCurrentBranch}.lock`));
+      }
+    } catch (err) {
+      try {
+        child.stdin.write("abort\0");
+        child.stdin.end();
+        await waitFor(() => closed, 2000);
+      } catch {
+        // Handled by finally cleanup
+      }
+      return {
+        ok: false,
+        stage: "lock",
+        stderr: err instanceof Error ? err.message : String(err),
+      };
+    }
+
+    const decision = await opts.onPrepared({ gitDir, commonDir, refFormat });
     child.stdin.write(`${decision}\0`);
     child.stdin.end();
 
@@ -213,13 +286,25 @@ async function runAtomicLocalRefTransaction(opts: {
       child.kill("SIGKILL");
       await waitFor(() => closed, 1000);
     }
+    for (const lp of acquiredLocks.reverse()) {
+      try {
+        unlinkSync(lp);
+      } catch {
+        // Ignore cleanup errors for already-unlinked temp locks
+      }
+    }
   }
 }
 
-function createTempGitRepo(): string {
+function createTempGitRepo(opts: { refFormat?: "files" | "reftable" } = {}): string {
   const dir = mkdtempSync(join(tmpdir(), "ship-pub-test-"));
   tempDirs.push(dir);
-  runFixtureGit(["init", "--initial-branch=main", dir]);
+  const initArgs = ["init", "--initial-branch=main"];
+  if (opts.refFormat) {
+    initArgs.push(`--ref-format=${opts.refFormat}`);
+  }
+  initArgs.push(dir);
+  runFixtureGit(initArgs);
   runFixtureGit(["-C", dir, "config", "user.name", "Ship Test"]);
   runFixtureGit(["-C", dir, "config", "user.email", "ship-test@example.com"]);
   runFixtureGit(["-C", dir, "commit", "--allow-empty", "-m", "init"]);
@@ -2155,9 +2240,14 @@ describe("preflight validation & guardrails", () => {
     ).toBe(true);
   });
 
-  it("executes atomic local ref/HEAD transactions and unambiguous push specs in real Git across intervening checkouts and tampered indexes (F1, F2 R10)", async () => {
-    const prepareCommitSetup = (opts: { branch: string; createNewBranch: boolean }) => {
-      const repoDir = createTempGitRepo();
+  it("executes atomic local ref/HEAD transactions and unambiguous push specs in real Git across intervening checkouts and tampered indexes (F1, F2 R10/R11)", async () => {
+    const prepareCommitSetup = (opts: {
+      branch: string;
+      createNewBranch: boolean;
+      refFormat?: "files" | "reftable";
+      packRefs?: boolean;
+    }) => {
+      const repoDir = createTempGitRepo({ refFormat: opts.refFormat });
       const bareDir = mkdtempSync(join(tmpdir(), "ship-bare-"));
       tempDirs.push(bareDir);
       runFixtureGit(["init", "--bare", bareDir]);
@@ -2167,6 +2257,9 @@ describe("preflight validation & guardrails", () => {
       runFixtureGit(["-C", repoDir, "commit", "-m", "initial commit"]);
       if (opts.createNewBranch) {
         runFixtureGit(["-C", repoDir, "checkout", "-b", opts.branch]);
+      }
+      if (opts.packRefs) {
+        runFixtureGit(["-C", repoDir, "pack-refs", "--all"]);
       }
       const headBefore = runFixtureGit(["-C", repoDir, "rev-parse", "HEAD"]).toString("utf8").trim();
 
@@ -2214,7 +2307,7 @@ describe("preflight validation & guardrails", () => {
       return { repoDir, bareDir, headBefore, plan, verifiedTree, verifiedCommitSha };
     };
 
-    // 1. Happy path (createBranch: false) + colliding `refs/heads/<oid>` branch + HEAD.lock exclusivity + no git read-tree
+    // 1. Happy path (createBranch: false) + colliding `refs/heads/<oid>` + HEAD.lock + index.lock blocking post-check `git add`
     {
       const { repoDir, bareDir, headBefore, plan, verifiedTree, verifiedCommitSha } = prepareCommitSetup({
         branch: "feat/demo",
@@ -2253,6 +2346,7 @@ describe("preflight validation & guardrails", () => {
       runFixtureGit(["-C", repoDir, "update-ref", `refs/heads/${verifiedCommitSha}`, tamperedCommitSha]);
 
       let sawConcurrentCheckoutFailure = false;
+      let sawPostCheckAddBlocked = false;
       const txRes = await runAtomicLocalRefTransaction({
         repoDir,
         createBranch: false,
@@ -2260,23 +2354,30 @@ describe("preflight validation & guardrails", () => {
         expectedCurrentBranch: plan.expectedCurrentBranch,
         targetOid: verifiedCommitSha,
         expectedHeadSha: headBefore,
-        onPrepared: () => {
+        onPrepared: ({ gitDir }) => {
           expect(() => runFixtureGit(["-C", repoDir, "checkout", "main"])).toThrow();
           sawConcurrentCheckoutFailure = true;
           const symref = runFixtureGit(["-C", repoDir, "symbolic-ref", "-q", "HEAD"]).toString("utf8").trim();
-          const treeNow = runFixtureGit(["-C", repoDir, "write-tree"]).toString("utf8").trim();
+          const treeNow = readFrozenIndexTree(repoDir, gitDir);
           expect(symref).toBe("refs/heads/feat/demo");
           expect(treeNow).toBe(verifiedTree);
+
+          // F1 (R11): Concurrent staging AFTER final tree comparison is blocked by exclusive index.lock
+          writeRepoFile(repoDir, "a.ts", "export const a = 'staged-after-check';\n");
+          expect(() => runFixtureGit(["-C", repoDir, "add", "a.ts"])).toThrow();
+          sawPostCheckAddBlocked = true;
           return "commit";
         },
       });
       expect(txRes).toMatchObject({ ok: true, decision: "commit" });
       expect(sawConcurrentCheckoutFailure).toBe(true);
+      expect(sawPostCheckAddBlocked).toBe(true);
       expect(runFixtureGit(["-C", repoDir, "rev-parse", "HEAD"]).toString("utf8").trim()).toBe(verifiedCommitSha);
       expect(runFixtureGit(["-C", repoDir, "rev-parse", "refs/heads/feat/demo"]).toString("utf8").trim()).toBe(
         verifiedCommitSha,
       );
       expect(runFixtureGit(["-C", repoDir, "diff", "--cached", "--name-only"]).toString("utf8").trim()).toBe("");
+      expect(runFixtureGit(["-C", repoDir, "write-tree"]).toString("utf8").trim()).toBe(verifiedTree);
 
       // Bare refspec IS hijacked by colliding `refs/heads/<oid>`, whereas `^{commit}` pushes the verified commit/tree
       runFixtureGit(["-C", repoDir, "push", bareDir, `${verifiedCommitSha}:refs/heads/collide-bare`]);
@@ -2364,8 +2465,8 @@ describe("preflight validation & guardrails", () => {
         expectedCurrentBranch: plan.expectedCurrentBranch,
         targetOid: verifiedCommitSha,
         expectedHeadSha: headBefore,
-        onPrepared: () => {
-          const treeNow = runFixtureGit(["-C", repoDir, "write-tree"]).toString("utf8").trim();
+        onPrepared: ({ gitDir }) => {
+          const treeNow = readFrozenIndexTree(repoDir, gitDir);
           expect(treeNow).toBe(tamperedTree);
           return treeNow === verifiedTree ? "commit" : "abort";
         },
@@ -2451,12 +2552,37 @@ describe("preflight validation & guardrails", () => {
       expect(() => runFixtureGit(["-C", repoDir, "rev-parse", "--verify", "refs/heads/ship/new-branch"])).toThrow();
     }
 
-    // 6. Happy path createBranch: true creates branch, switches HEAD atomically, preserves source branch, and pushes verified tree
-    {
+    // 6. F1/F2 (R11): createBranch: true across `files` (loose + packed) and `reftable` locks source ref against linked worktree + index against `git add` after checks
+    for (const backend of [
+      { refFormat: "files", packRefs: false },
+      { refFormat: "files", packRefs: true },
+      { refFormat: "reftable", packRefs: false },
+    ] as const) {
       const { repoDir, bareDir, headBefore, verifiedTree, verifiedCommitSha } = prepareCommitSetup({
         branch: "main",
         createNewBranch: false,
+        refFormat: backend.refFormat,
+        packRefs: backend.packRefs,
       });
+      const wtDir = mkdtempSync(join(tmpdir(), `ship-wt-${backend.refFormat}-`));
+      tempDirs.push(wtDir);
+      runFixtureGit(["-C", repoDir, "worktree", "add", "-q", "--detach", wtDir, headBefore]);
+      const otherCommit = runFixtureGit([
+        "-C",
+        wtDir,
+        "commit-tree",
+        `${headBefore}^{tree}`,
+        "-p",
+        headBefore,
+        "-m",
+        "concurrent linked worktree commit",
+      ])
+        .toString("utf8")
+        .trim();
+
+      let sawWorktreeAdvanceBlocked = false;
+      let sawPostCheckAddBlocked = false;
+      let sawCheckoutBlocked = false;
       const createOkTx = await runAtomicLocalRefTransaction({
         repoDir,
         createBranch: true,
@@ -2464,17 +2590,34 @@ describe("preflight validation & guardrails", () => {
         expectedCurrentBranch: "main",
         targetOid: verifiedCommitSha,
         expectedHeadSha: headBefore,
-        onPrepared: () => {
+        onPrepared: ({ gitDir, refFormat }) => {
+          expect(refFormat).toBe(backend.refFormat);
           const mainOid = runFixtureGit(["-C", repoDir, "rev-parse", "--verify", "refs/heads/main^{commit}"])
             .toString("utf8")
             .trim();
-          const treeNow = runFixtureGit(["-C", repoDir, "write-tree"]).toString("utf8").trim();
+          const treeNow = readFrozenIndexTree(repoDir, gitDir);
           expect(mainOid).toBe(headBefore);
           expect(treeNow).toBe(verifiedTree);
+
+          // Concurrent mutations AFTER final source-OID & index checks are all blocked while locks are held
+          expect(() =>
+            runFixtureGit(["-C", wtDir, "update-ref", "refs/heads/main", otherCommit, headBefore]),
+          ).toThrow();
+          sawWorktreeAdvanceBlocked = true;
+
+          writeRepoFile(repoDir, "a.ts", "export const a = 'staged-after-check';\n");
+          expect(() => runFixtureGit(["-C", repoDir, "add", "a.ts"])).toThrow();
+          sawPostCheckAddBlocked = true;
+
+          expect(() => runFixtureGit(["-C", repoDir, "checkout", "-b", "other"])).toThrow();
+          sawCheckoutBlocked = true;
           return "commit";
         },
       });
       expect(createOkTx).toMatchObject({ ok: true, decision: "commit" });
+      expect(sawWorktreeAdvanceBlocked).toBe(true);
+      expect(sawPostCheckAddBlocked).toBe(true);
+      expect(sawCheckoutBlocked).toBe(true);
       expect(runFixtureGit(["-C", repoDir, "symbolic-ref", "-q", "HEAD"]).toString("utf8").trim()).toBe(
         "refs/heads/ship/new-branch",
       );
@@ -2483,6 +2626,7 @@ describe("preflight validation & guardrails", () => {
       );
       expect(runFixtureGit(["-C", repoDir, "rev-parse", "refs/heads/main"]).toString("utf8").trim()).toBe(headBefore);
       expect(runFixtureGit(["-C", repoDir, "diff", "--cached", "--name-only"]).toString("utf8").trim()).toBe("");
+      expect(runFixtureGit(["-C", repoDir, "write-tree"]).toString("utf8").trim()).toBe(verifiedTree);
 
       runFixtureGit(["-C", repoDir, "push", bareDir, `${verifiedCommitSha}^{commit}:refs/heads/ship/new-branch`]);
       expect(
@@ -2694,9 +2838,9 @@ describe("runShipPublish orchestration & security invariants", () => {
         defaultPublishOutput({
           ok: false,
           branch: input.targetBranch,
-          headSha: null,
-          committed: false,
-          committedTreeOid: null,
+          headSha: "b".repeat(40),
+          committed: true,
+          committedTreeOid: input.expectedTreeOid,
           pushed: false,
           prNumber: null,
           prUrl: null,
@@ -4401,6 +4545,134 @@ describe("runShipPublish orchestration & security invariants", () => {
         prUrl: "https://github.com/acme/demo/pull/55",
         errorCode: "mutation_failed",
       });
+    }
+
+    // F3 (R11): Gate staging errors on filesToStage, commit errors on expectedCommitPaths, and push failures on required commit completion
+    {
+      const stageNoCommitCtx = baseContext({
+        inspection: baseInspection({ changedFiles: ["a.ts"] }),
+        aheadCount: 1,
+        stagedFiles: [],
+        candidateCommitPaths: [],
+        candidateTreeOid: null,
+        fileFingerprints: fingerprintsFor(["a.ts"]),
+      });
+      for (const allowedCode of ["git_stage_failed", "fingerprint_mismatch", "commit_delta_mismatch"] as const) {
+        const res = await runShipPublish(
+          { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => (clock += 500) },
+          makeDeps(store, {
+            inspectPublishContext: async () => stageNoCommitCtx,
+            publishChanges: async () =>
+              defaultPublishOutput({
+                ok: false,
+                headSha: null,
+                committed: false,
+                committedTreeOid: null,
+                pushed: false,
+                prCreated: false,
+                prNumber: null,
+                prUrl: null,
+                errorCode: allowedCode,
+              }),
+          }).deps,
+        );
+        expect(res.status).toBe("failed");
+        expect(store.listAudit({ limit: 1 })[0]!.action).toBe("publish.failed");
+      }
+
+      const stageNoCommitDisallowedCommitErr = await runShipPublish(
+        { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => (clock += 500) },
+        makeDeps(store, {
+          inspectPublishContext: async () => stageNoCommitCtx,
+          publishChanges: async () =>
+            defaultPublishOutput({
+              ok: false,
+              headSha: null,
+              committed: false,
+              committedTreeOid: null,
+              pushed: false,
+              prCreated: false,
+              prNumber: null,
+              prUrl: null,
+              errorCode: "git_commit_failed",
+            }),
+        }).deps,
+      );
+      expect(stageNoCommitDisallowedCommitErr.status).toBe("unknown");
+      expect(store.listAudit({ limit: 1 })[0]!.action).toBe("publish.unknown_outcome");
+
+      const noStageAheadCtx = baseContext({
+        inspection: baseInspection({ changedFiles: [] }),
+        aheadCount: 1,
+        stagedFiles: [],
+        candidateCommitPaths: [],
+        candidateTreeOid: null,
+        fileFingerprints: {},
+      });
+      for (const disallowedCode of ["git_stage_failed", "fingerprint_mismatch"] as const) {
+        const res = await runShipPublish(
+          { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => (clock += 500) },
+          makeDeps(store, {
+            inspectPublishContext: async () => noStageAheadCtx,
+            publishChanges: async () =>
+              defaultPublishOutput({
+                ok: false,
+                headSha: null,
+                committed: false,
+                committedTreeOid: null,
+                pushed: false,
+                prCreated: false,
+                prNumber: null,
+                prUrl: null,
+                errorCode: disallowedCode,
+              }),
+          }).deps,
+        );
+        expect(res.status).toBe("unknown");
+        expect(store.listAudit({ limit: 1 })[0]!.action).toBe("publish.unknown_outcome");
+      }
+
+      const aheadPushFailRes = await runShipPublish(
+        { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => (clock += 500) },
+        makeDeps(store, {
+          inspectPublishContext: async () => noStageAheadCtx,
+          publishChanges: async () =>
+            defaultPublishOutput({
+              ok: false,
+              headSha: "a".repeat(40),
+              committed: false,
+              committedTreeOid: null,
+              pushed: false,
+              remoteHeadSha: "c".repeat(40),
+              prCreated: false,
+              prNumber: null,
+              prUrl: null,
+              errorCode: "git_push_failed",
+            }),
+        }).deps,
+      );
+      expect(aheadPushFailRes.status).toBe("failed");
+      expect(store.listAudit({ limit: 1 })[0]!.action).toBe("publish.failed");
+
+      const commitRequiredPushFailMissingCommit = await runShipPublish(
+        { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => (clock += 500) },
+        makeDeps(store, {
+          publishChanges: async () =>
+            defaultPublishOutput({
+              ok: false,
+              headSha: null,
+              committed: false,
+              committedTreeOid: null,
+              pushed: false,
+              prCreated: false,
+              prNumber: null,
+              prUrl: null,
+              errorCode: "git_push_failed",
+            }),
+        }).deps,
+      );
+      expect(commitRequiredPushFailMissingCommit.status).toBe("unknown");
+      expect(store.listAudit({ limit: 1 })[0]!.action).toBe("publish.unknown_outcome");
     }
   });
 });

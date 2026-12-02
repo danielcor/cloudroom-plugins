@@ -118,12 +118,13 @@ export interface PublishChangesInput {
   expectedCurrentBranch: string;
   /**
    * Checked-out target branch ref name. Host MUST couple local branch creation/update, symbolic `HEAD`
-   * checks, and checkout index verification in an atomic `git update-ref` transaction (`--stdin -z` deref
-   * mode when `createBranch === false`; `--no-deref --stdin -z` with `symref-update` when `createBranch === true`,
-   * failing closed if Git lacks `symref-update`), then push unambiguously using
-   * `<targetOid>^{commit}:refs/heads/<targetBranch>`. When skipping push (`pushed: false`) on an existing PR
-   * with no commit delta, host MUST live-verify remote `refs/heads/<targetBranch>` inside mutation and return
-   * the observed OID in `PublishChangesOutput.remoteHeadSha` (pushing or failing with `git_push_failed` if drifted).
+   * checks, source-ref locking (for `createBranch`), and exclusive index locking (`index.lock`) around
+   * an atomic `git update-ref` transaction (`--stdin -z` deref mode when `createBranch === false`;
+   * `--no-deref --stdin -z` with `symref-update` when `createBranch === true`, failing closed if Git
+   * lacks `symref-update`), then push unambiguously using `<targetOid>^{commit}:refs/heads/<targetBranch>`.
+   * When skipping push (`pushed: false`) on an existing PR with no commit delta, host MUST live-verify remote
+   * `refs/heads/<targetBranch>` inside mutation and return the observed OID in `PublishChangesOutput.remoteHeadSha`
+   * (pushing or failing with `git_push_failed` if drifted).
    */
   targetBranch: string;
   createBranch: boolean;
@@ -140,21 +141,28 @@ export interface PublishChangesInput {
    * when `expectedCommitPaths` is empty. When non-null, host MUST:
    * 1. commit directly from `<expectedTreeOid>` with parent `<expectedHeadSha>` (`git commit-tree <expectedTreeOid> -p <expectedHeadSha>`)
    *    or verify `<commit>^{tree} === expectedTreeOid` and parent `<expectedHeadSha>` (aborting with `tree_oid_mismatch` otherwise),
-   * 2. execute an atomic `git update-ref` transaction (`start\0` ... `prepare\0`):
-   *    - when `createBranch === false` (`targetBranch === expectedCurrentBranch`): run `git update-ref --stdin -z`
-   *      (deref mode) with `update HEAD\0<verifiedCommitOid>\0<expectedHeadSha>\0`. At `prepare: ok`, Git atomically
-   *      holds `HEAD.lock` and `refs/heads/<currentBranch>.lock` and has CAS-verified `<expectedHeadSha>`. While both
-   *      locks are held, verify `git symbolic-ref -q HEAD` equals `refs/heads/<targetBranch>` (send `abort\0` and
-   *      abort with `branch_mismatch` on detached `HEAD` or branch switch) and `git write-tree === expectedTreeOid`
-   *      (send `abort\0` and abort with `tree_oid_mismatch` on drift, never running `git read-tree`) before `commit\0`,
-   *    - when `createBranch === true` (`targetBranch !== expectedCurrentBranch`): run `git update-ref --no-deref --stdin -z`
-   *      (fail closed if Git lacks `symref-update`; never fall back to non-atomic `git symbolic-ref`) with
-   *      `create refs/heads/<targetBranch>\0<verifiedCommitOid>\0` and
-   *      `symref-update HEAD\0refs/heads/<targetBranch>\0ref\0refs/heads/<expectedCurrentBranch>\0`. At `prepare: ok`,
-   *      Git holds `HEAD.lock` and `refs/heads/<targetBranch>.lock` and has verified `HEAD === ref: refs/heads/<expectedCurrentBranch>`
-   *      and non-existence of `<targetBranch>`. While locks are held, verify
-   *      `git rev-parse --verify refs/heads/<expectedCurrentBranch>^{commit} === expectedHeadSha` (else `abort\0` + `head_mismatch`)
-   *      and `git write-tree === expectedTreeOid` (else `abort\0` + `tree_oid_mismatch`, never `git read-tree`) before `commit\0`, and
+   * 2. execute an atomic `git update-ref` transaction (`start\0` ... `prepare\0` ... `commit\0`/`abort\0`) with exclusive lock protection:
+   *    - when `createBranch === false` (`targetBranch === expectedCurrentBranch`):
+   *      a. start `git update-ref --stdin -z` (`start\0update HEAD\0<verifiedCommitOid>\0<expectedHeadSha>\0prepare\0`); at `prepare: ok`,
+   *         Git holds `HEAD.lock` and branch lock (or the global reftable lock) and has CAS-verified `<expectedHeadSha>`,
+   *      b. acquire `<gitDir>/index.lock` exclusively via `O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW` (fail closed without touching
+   *         existing locks on `EEXIST`; unlink only our own lock in `finally` after transaction completion),
+   *      c. while all locks are held, verify `git symbolic-ref -q HEAD === refs/heads/<targetBranch>` (else `abort\0` + `branch_mismatch`)
+   *         and copy `<gitDir>/index` (if present) to a disposable temp file to verify `GIT_INDEX_FILE=<tmpCopy> git write-tree === expectedTreeOid`
+   *         (else `abort\0` + `tree_oid_mismatch`, never `git read-tree`),
+   *      d. send `commit\0`, wait for `commit: ok\n` and exit 0, then release `<gitDir>/index.lock` in `finally`,
+   *    - when `createBranch === true` (`targetBranch !== expectedCurrentBranch`):
+   *      a. detect ref format via `git rev-parse --show-ref-format`; fail closed unless `"files"` or `"reftable"`,
+   *      b. start `git update-ref --no-deref --stdin -z` (fail closed if Git lacks `symref-update`; never fall back to non-atomic `git symbolic-ref`)
+   *         with `start\0create refs/heads/<targetBranch>\0<verifiedCommitOid>\0symref-update HEAD\0refs/heads/<targetBranch>\0ref\0refs/heads/<expectedCurrentBranch>\0prepare\0`;
+   *         at `prepare: ok`, Git holds `HEAD.lock` + `refs/heads/<targetBranch>.lock` (on `files`) or the global reftable lock (on `reftable`),
+   *      c. acquire `<gitDir>/index.lock` exclusively (`O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW`; fail closed on `EEXIST`), and when ref format
+   *         is `"files"` also acquire `<commonDir>/refs/heads/<expectedCurrentBranch>.lock` exclusively (`O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW`,
+   *         creating parent directories if packed; fail closed on `EEXIST`),
+   *      d. while all locks are held, verify `git rev-parse --verify refs/heads/<expectedCurrentBranch>^{commit} === expectedHeadSha`
+   *         (else `abort\0` + `head_mismatch`) and verify `GIT_INDEX_FILE=<tmpCopy> git write-tree === expectedTreeOid` (else `abort\0` + `tree_oid_mismatch`,
+   *         never `git read-tree`),
+   *      e. send `commit\0`, wait for `commit: ok\n` and exit 0, then release acquired locks in reverse order in `finally`, and
    * 3. push unambiguously using `<verifiedCommitOid>^{commit}:refs/heads/<targetBranch>`.
    */
   expectedTreeOid: string | null;
@@ -168,10 +176,10 @@ export interface PublishChangesInput {
   createPr: boolean;
   /**
    * Expected current HEAD OID (parent of any created commit, and exact commit OID pushed when not committing;
-   * when `expectedCommitPaths` is empty, execute the same atomic `git update-ref` transaction with
-   * `verify HEAD\0<expectedHeadSha>\0` under `--stdin -z` when `!createBranch`, or
-   * `create refs/heads/<targetBranch>\0<expectedHeadSha>\0` + `symref-update HEAD` under `--no-deref --stdin -z`
-   * when `createBranch`, verify symbolic `HEAD` / source branch OID and `git write-tree === <expectedHeadSha>^{tree}`
+   * when `expectedCommitPaths` is empty, execute the same atomic `git update-ref` transaction and exclusive
+   * `index.lock` / source-ref lock protocol using `verify HEAD\0<expectedHeadSha>\0` under `--stdin -z` when `!createBranch`,
+   * or `create refs/heads/<targetBranch>\0<expectedHeadSha>\0` + `symref-update HEAD` under `--no-deref --stdin -z`
+   * when `createBranch`, verify symbolic `HEAD` / source branch OID and frozen-index `git write-tree === <expectedHeadSha>^{tree}`
    * while locks are held before `commit\0`, never run `git read-tree`, and push `<expectedHeadSha>^{commit}:refs/heads/<targetBranch>`).
    */
   expectedHeadSha: string;
@@ -560,6 +568,7 @@ function validateAndProjectPublishOutput(raw: unknown, plan: PublishPlan): Valid
     return { kind: "malformed" };
   }
 
+  const expectsStage = plan.filesToStage.length > 0;
   const expectsCommit = plan.expectedCommitPaths.length > 0;
   const expectsCreatePr = plan.existingPr === null;
   const remoteTipVerifiedAtMutation =
@@ -659,12 +668,10 @@ function validateAndProjectPublishOutput(raw: unknown, plan: PublishPlan): Valid
     if (props.committed || props.pushed || props.prCreated) {
       return { kind: "malformed" };
     }
-    if (
-      (errorCode === "git_stage_failed" ||
-        errorCode === "git_commit_failed" ||
-        errorCode === "commit_delta_mismatch") &&
-      !expectsCommit
-    ) {
+    if ((errorCode === "git_stage_failed" || errorCode === "fingerprint_mismatch") && !expectsStage) {
+      return { kind: "malformed" };
+    }
+    if (errorCode === "git_commit_failed" && !expectsCommit) {
       return { kind: "malformed" };
     }
     if (
@@ -677,7 +684,7 @@ function validateAndProjectPublishOutput(raw: unknown, plan: PublishPlan): Valid
       return { kind: "malformed" };
     }
   } else if (errorPhase === "push") {
-    if (props.pushed || props.prCreated) {
+    if (props.pushed || props.prCreated || (expectsCommit && !props.committed)) {
       return { kind: "malformed" };
     }
   } else if (errorPhase === "pr_create") {
