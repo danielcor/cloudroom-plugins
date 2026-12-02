@@ -6,7 +6,14 @@ import type { PullRequestSummary, RepoMeta } from "../github/client.js";
 import { stripInvisible } from "../safety/never-edit.js";
 import { MAX_OUTBOUND_CHARS, validateCommitMessage } from "../safety/outbound-text.js";
 import { findSecrets } from "../safety/secrets.js";
-import { runPreflight, type PreflightIssue, type PreflightResult, type PublishPlan } from "./preflight.js";
+import {
+  buildCanonicalPrUrl,
+  runPreflight,
+  validateAndCanonicalizePrUrl,
+  type PreflightIssue,
+  type PreflightResult,
+  type PublishPlan,
+} from "./preflight.js";
 import { synthesizeCommitMessage, synthesizePrTexts } from "./pr-texts.js";
 
 export const CONFIRM_DWELL_MS = 3500;
@@ -95,6 +102,7 @@ export interface PublishChangesInput {
   expectedRemoteUrl: string;
   repoSlug: string;
   expectedCurrentBranch: string;
+  /** Checked-out target branch ref name. Host MUST push verified commit OID directly (`<verifiedCommitOid>:refs/heads/<targetBranch>`). */
   targetBranch: string;
   createBranch: boolean;
   baseBranch: string;
@@ -106,8 +114,12 @@ export interface PublishChangesInput {
    */
   expectedCommitPaths: string[];
   /**
-   * Exact Git tree OID (`git write-tree`) required before committing, or `null` when
-   * `expectedCommitPaths` is empty; host must abort with `tree_oid_mismatch` if staging yields another tree.
+   * Exact Git tree OID (`git write-tree`) bound from inspect → preflight → commit → push, or `null`
+   * when `expectedCommitPaths` is empty. When non-null, host MUST either commit directly from this
+   * verified tree (`git commit-tree <expectedTreeOid> -p <expectedHeadSha>`) or verify the created
+   * commit's exact tree (`git rev-parse <commit>^{tree} === expectedTreeOid`) and parent (`expectedHeadSha`)
+   * before pushing (aborting with `tree_oid_mismatch` otherwise), and push that exact commit OID
+   * (`<verifiedCommitOid>:refs/heads/<targetBranch>`).
    */
   expectedTreeOid: string | null;
   expectedFileFingerprints: Record<string, string>;
@@ -118,6 +130,7 @@ export interface PublishChangesInput {
   prBody: string;
   draft: boolean;
   createPr: boolean;
+  /** Expected current HEAD OID (parent of any created commit, and exact commit OID pushed when not committing). */
   expectedHeadSha: string;
 }
 
@@ -126,6 +139,8 @@ export interface PublishChangesOutput {
   branch: string;
   headSha: string | null;
   committed: boolean;
+  /** Verified tree OID (`<headSha>^{tree}`) of the created commit, or `null` when no commit was created or on failure. */
+  committedTreeOid: string | null;
   pushed: boolean;
   prNumber: number | null;
   prUrl: string | null;
@@ -336,52 +351,41 @@ function resolveAllowedErrorCode(candidate: unknown, fallback: PublishErrorCode)
   return fallback;
 }
 
-function classifyThrownMutationError(err: unknown): PublishErrorCode {
-  if (typeof err === "object" && err !== null) {
-    const code = (err as { code?: unknown }).code;
-    if (typeof code === "string") {
-      if (Object.hasOwn(PUBLISH_ERROR_MESSAGES, code)) {
-        return code as PublishErrorCode;
-      }
-      if (code === "ETIMEDOUT" || code === "ABORT_ERR") {
-        return "timeout";
-      }
-      if (code === "ECONNRESET" || code === "EPIPE" || code === "ERR_IPC_CHANNEL_CLOSED") {
-        return "transport_disconnected";
-      }
-    }
+function readOwnDataProperty(
+  obj: object,
+  key: string,
+): { ok: true; present: boolean; value: unknown } | { ok: false } {
+  const desc = Object.getOwnPropertyDescriptor(obj, key);
+  if (!desc) {
+    return { ok: true, present: false, value: undefined };
   }
-  return "unknown_outcome";
+  if (desc.get !== undefined || desc.set !== undefined || !("value" in desc)) {
+    return { ok: false };
+  }
+  return { ok: true, present: true, value: desc.value };
 }
 
-function isValidRepoPrUrl(url: string, repoSlug: string, expectedPrNumber: number | null): boolean {
-  if (!url || url !== url.trim() || TITLE_CTRL_RE.test(url) || stripInvisible(url) !== url) {
-    return false;
-  }
-  let parsed: URL;
+function classifyThrownMutationError(err: unknown): PublishErrorCode {
   try {
-    parsed = new URL(url);
+    if (typeof err === "object" && err !== null) {
+      const codeField = readOwnDataProperty(err, "code");
+      if (codeField.ok && codeField.present && typeof codeField.value === "string") {
+        const code = codeField.value;
+        if (Object.hasOwn(PUBLISH_ERROR_MESSAGES, code)) {
+          return code as PublishErrorCode;
+        }
+        if (code === "ETIMEDOUT" || code === "ABORT_ERR") {
+          return "timeout";
+        }
+        if (code === "ECONNRESET" || code === "EPIPE" || code === "ERR_IPC_CHANNEL_CLOSED") {
+          return "transport_disconnected";
+        }
+      }
+    }
   } catch {
-    return false;
+    return "unknown_outcome";
   }
-  if (
-    parsed.protocol !== "https:" ||
-    parsed.hostname.toLowerCase() !== "github.com" ||
-    parsed.port !== "" ||
-    parsed.username !== "" ||
-    parsed.password !== "" ||
-    parsed.search !== "" ||
-    parsed.hash !== ""
-  ) {
-    return false;
-  }
-  const m = /^\/([^/]+)\/([^/]+)\/pull\/([1-9][0-9]*)$/u.exec(parsed.pathname);
-  if (!m) return false;
-  if (`${m[1]}/${m[2]}`.toLowerCase() !== repoSlug.toLowerCase()) return false;
-  const parsedPrNum = Number(m[3]);
-  if (!Number.isSafeInteger(parsedPrNum) || parsedPrNum <= 0) return false;
-  if (expectedPrNumber !== null && parsedPrNum !== expectedPrNumber) return false;
-  return true;
+  return "unknown_outcome";
 }
 
 type ValidatedPublishProjection =
@@ -393,75 +397,156 @@ function validateAndProjectPublishOutput(raw: unknown, plan: PublishPlan): Valid
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     return { kind: "malformed" };
   }
-  const obj = raw as Record<string, unknown>;
+
+  const requiredKeys = [
+    "ok",
+    "branch",
+    "headSha",
+    "committed",
+    "committedTreeOid",
+    "pushed",
+    "prNumber",
+    "prUrl",
+    "prCreated",
+    "error",
+  ] as const;
+
+  const props: Record<string, unknown> = Object.create(null);
+  for (const key of requiredKeys) {
+    const field = readOwnDataProperty(raw, key);
+    if (!field.ok || !field.present) {
+      return { kind: "malformed" };
+    }
+    props[key] = field.value;
+  }
+
+  const errorCodeField = readOwnDataProperty(raw, "errorCode");
+  if (!errorCodeField.ok) {
+    return { kind: "malformed" };
+  }
+  const rawErrorCode = errorCodeField.present ? errorCodeField.value : undefined;
+
   if (
-    typeof obj.ok !== "boolean" ||
-    typeof obj.committed !== "boolean" ||
-    typeof obj.pushed !== "boolean" ||
-    typeof obj.prCreated !== "boolean"
+    typeof props.ok !== "boolean" ||
+    typeof props.committed !== "boolean" ||
+    typeof props.pushed !== "boolean" ||
+    typeof props.prCreated !== "boolean"
   ) {
     return { kind: "malformed" };
   }
-  if (typeof obj.branch !== "string") {
+  if (typeof props.branch !== "string") {
     return { kind: "malformed" };
   }
-  const branchValid = obj.ok
-    ? obj.branch === plan.targetBranch
-    : obj.branch === plan.targetBranch || obj.branch === plan.expectedCurrentBranch;
+  const branchValid = props.ok
+    ? props.branch === plan.targetBranch
+    : props.branch === plan.targetBranch || props.branch === plan.expectedCurrentBranch;
   if (!branchValid) {
     return { kind: "malformed" };
   }
 
   let headSha: string | null = null;
-  if (obj.headSha === null) {
-    if (obj.ok) return { kind: "malformed" };
-  } else if (
-    typeof obj.headSha === "string" &&
-    GIT_OID_RE.test(obj.headSha) &&
-    obj.headSha.length === plan.expectedHeadSha.length
-  ) {
-    headSha = obj.headSha;
-  } else {
-    return { kind: "malformed" };
+  if (props.headSha !== null) {
+    if (
+      typeof props.headSha === "string" &&
+      GIT_OID_RE.test(props.headSha) &&
+      props.headSha.length === plan.expectedHeadSha.length
+    ) {
+      headSha = props.headSha;
+    } else {
+      return { kind: "malformed" };
+    }
+  }
+
+  let committedTreeOid: string | null = null;
+  if (props.committedTreeOid !== null) {
+    if (
+      typeof props.committedTreeOid === "string" &&
+      GIT_OID_RE.test(props.committedTreeOid) &&
+      props.committedTreeOid.length === plan.expectedHeadSha.length
+    ) {
+      committedTreeOid = props.committedTreeOid;
+    } else {
+      return { kind: "malformed" };
+    }
   }
 
   let rawPrNumber: number | null = null;
-  if (obj.prNumber !== null) {
-    if (typeof obj.prNumber === "number" && Number.isSafeInteger(obj.prNumber) && obj.prNumber > 0) {
-      rawPrNumber = obj.prNumber;
+  if (props.prNumber !== null) {
+    if (typeof props.prNumber === "number" && Number.isSafeInteger(props.prNumber) && props.prNumber > 0) {
+      rawPrNumber = props.prNumber;
     } else {
       return { kind: "malformed" };
     }
   }
 
-  let rawPrUrl: string | null = null;
-  if (obj.prUrl !== null) {
-    if (typeof obj.prUrl === "string" && isValidRepoPrUrl(obj.prUrl, plan.repoSlug, rawPrNumber)) {
-      rawPrUrl = obj.prUrl;
+  let canonicalPrUrl: string | null = null;
+  if (props.prUrl !== null) {
+    const validatedUrl = validateAndCanonicalizePrUrl(props.prUrl, plan.repoSlug, rawPrNumber);
+    if (!validatedUrl.ok) {
+      return { kind: "malformed" };
+    }
+    canonicalPrUrl = validatedUrl.canonicalUrl;
+  }
+
+  if (props.error !== null && typeof props.error !== "string") {
+    return { kind: "malformed" };
+  }
+  if (rawErrorCode !== undefined && rawErrorCode !== null && typeof rawErrorCode !== "string") {
+    return { kind: "malformed" };
+  }
+
+  if (props.ok) {
+    if (rawErrorCode !== undefined && rawErrorCode !== null) {
+      return { kind: "malformed" };
+    }
+
+    const expectsCommit = plan.expectedCommitPaths.length > 0;
+    const expectsPush = expectsCommit || plan.aheadCount > 0 || plan.createBranch;
+    const expectsCreatePr = plan.existingPr === null;
+
+    if (expectsCommit) {
+      if (
+        !props.committed ||
+        headSha === null ||
+        headSha === plan.expectedHeadSha ||
+        committedTreeOid === null ||
+        committedTreeOid !== plan.expectedTreeOid
+      ) {
+        return { kind: "malformed" };
+      }
     } else {
-      return { kind: "malformed" };
+      if (props.committed || headSha !== plan.expectedHeadSha || committedTreeOid !== null) {
+        return { kind: "malformed" };
+      }
     }
-  }
 
-  if (obj.error !== null && typeof obj.error !== "string") {
-    return { kind: "malformed" };
-  }
-  if (obj.errorCode !== undefined && obj.errorCode !== null && typeof obj.errorCode !== "string") {
-    return { kind: "malformed" };
-  }
+    if (expectsPush && !props.pushed) {
+      return { kind: "malformed" };
+    }
 
-  if (obj.ok) {
-    if (obj.errorCode !== undefined && obj.errorCode !== null) {
-      return { kind: "malformed" };
+    let prNumber: number | null;
+    let prUrl: string | null;
+    if (expectsCreatePr) {
+      if (!props.prCreated || rawPrNumber === null || canonicalPrUrl === null) {
+        return { kind: "malformed" };
+      }
+      prNumber = rawPrNumber;
+      prUrl = buildCanonicalPrUrl(plan.repoSlug, rawPrNumber);
+    } else {
+      if (props.prCreated) {
+        return { kind: "malformed" };
+      }
+      const existingPrNumber = plan.existingPr!.number;
+      if (rawPrNumber !== null && rawPrNumber !== existingPrNumber) {
+        return { kind: "malformed" };
+      }
+      if (props.prUrl !== null && !validateAndCanonicalizePrUrl(props.prUrl, plan.repoSlug, existingPrNumber).ok) {
+        return { kind: "malformed" };
+      }
+      prNumber = existingPrNumber;
+      prUrl = buildCanonicalPrUrl(plan.repoSlug, existingPrNumber);
     }
-    const prNumber = rawPrNumber ?? (!obj.prCreated && plan.existingPr ? plan.existingPr.number : null);
-    const prUrl = rawPrUrl ?? (!obj.prCreated && plan.existingPr ? plan.existingPr.url : null);
-    if (obj.prCreated && (prNumber === null || prUrl === null)) {
-      return { kind: "malformed" };
-    }
-    if (prUrl !== null && !isValidRepoPrUrl(prUrl, plan.repoSlug, prNumber)) {
-      return { kind: "malformed" };
-    }
+
     return {
       kind: "terminal",
       errorCode: null,
@@ -469,18 +554,19 @@ function validateAndProjectPublishOutput(raw: unknown, plan: PublishPlan): Valid
         ok: true,
         branch: plan.targetBranch,
         headSha,
-        committed: obj.committed,
-        pushed: obj.pushed,
+        committed: props.committed,
+        committedTreeOid,
+        pushed: props.pushed,
         prNumber,
         prUrl,
-        prCreated: obj.prCreated,
+        prCreated: props.prCreated,
         errorCode: null,
         error: null,
       },
     };
   }
 
-  const errorCode = resolveAllowedErrorCode(obj.errorCode, "mutation_failed");
+  const errorCode = resolveAllowedErrorCode(rawErrorCode, "mutation_failed");
   if (UNKNOWN_OUTCOME_ERROR_CODES.has(errorCode)) {
     return { kind: "unknown", errorCode };
   }
@@ -489,13 +575,14 @@ function validateAndProjectPublishOutput(raw: unknown, plan: PublishPlan): Valid
     errorCode,
     publish: {
       ok: false,
-      branch: obj.branch,
+      branch: props.branch,
       headSha,
-      committed: obj.committed,
-      pushed: obj.pushed,
+      committed: props.committed,
+      committedTreeOid,
+      pushed: props.pushed,
       prNumber: rawPrNumber,
-      prUrl: rawPrUrl,
-      prCreated: obj.prCreated,
+      prUrl: canonicalPrUrl,
+      prCreated: props.prCreated,
       errorCode,
       error: PUBLISH_ERROR_MESSAGES[errorCode],
     },
@@ -964,7 +1051,12 @@ export async function runShipPublish(
     return recordUnknownOutcome(classifyThrownMutationError(err));
   }
 
-  const projected = validateAndProjectPublishOutput(rawPublish, plan);
+  let projected: ValidatedPublishProjection;
+  try {
+    projected = validateAndProjectPublishOutput(rawPublish, plan);
+  } catch {
+    return recordUnknownOutcome("unknown_outcome");
+  }
   if (projected.kind === "malformed") {
     return recordUnknownOutcome("unknown_outcome");
   }

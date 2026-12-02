@@ -49,7 +49,10 @@ export interface PublishPlanExistingPr {
 export interface PublishPlan {
   repoSlug: string;
   remote: string;
-  /** Verified raw effective push URL retained for publishChanges.expectedRemoteUrl. */
+  /**
+   * Verified raw effective push URL strictly reserved for `PublishChangesInput.expectedRemoteUrl`;
+   * never display in previews or audit logs.
+   */
   remoteUrl: string;
   expectedCurrentBranch: string;
   targetBranch: string;
@@ -163,8 +166,85 @@ interface CanonicalGitHubDestination {
   slugLower: string;
 }
 
+/** Build the canonical HTTPS GitHub pull request URL from validated repo slug and PR number. */
+export function buildCanonicalPrUrl(repoSlug: string, prNumber: number): string {
+  return `https://github.com/${repoSlug}/pull/${prNumber}`;
+}
+
+/**
+ * Validate a GitHub PR URL strictly on the raw string without dot-segment or query
+ * normalization, and return its canonical URL constructed from `repoSlug` + `prNumber`.
+ */
+export function validateAndCanonicalizePrUrl(
+  url: unknown,
+  repoSlug: string,
+  expectedPrNumber: number | null,
+): { ok: true; prNumber: number; canonicalUrl: string } | { ok: false } {
+  if (typeof url !== "string" || !url || url !== url.trim()) {
+    return { ok: false };
+  }
+  if (REF_CTRL_RE.test(url) || stripInvisible(url) !== url) {
+    return { ok: false };
+  }
+  if (/[\\?%#]/u.test(url)) {
+    return { ok: false };
+  }
+  const match = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/([1-9][0-9]*)$/iu.exec(url);
+  if (!match) {
+    return { ok: false };
+  }
+  const owner = match[1]!;
+  const name = match[2]!;
+  if (owner === "." || owner === ".." || name === "." || name === "..") {
+    return { ok: false };
+  }
+  if (`${owner}/${name}`.toLowerCase() !== repoSlug.toLowerCase()) {
+    return { ok: false };
+  }
+  const prNumber = Number(match[3]);
+  if (!Number.isSafeInteger(prNumber) || prNumber <= 0) {
+    return { ok: false };
+  }
+  if (expectedPrNumber !== null && prNumber !== expectedPrNumber) {
+    return { ok: false };
+  }
+  return {
+    ok: true,
+    prNumber,
+    canonicalUrl: buildCanonicalPrUrl(repoSlug, prNumber),
+  };
+}
+
+function hasCleanRawRemotePath(trimmed: string): boolean {
+  if (!trimmed || REF_CTRL_RE.test(trimmed) || /\s/u.test(trimmed) || stripInvisible(trimmed) !== trimmed) {
+    return false;
+  }
+  if (/[\\?%#]/u.test(trimmed)) {
+    return false;
+  }
+  if (!/^(?:https?|ssh):\/\//iu.test(trimmed)) {
+    const scpMatch = /^(?:[A-Za-z0-9._-]+@)?github\.com:([^/\\?#\s]+)\/([^/\\?#\s]+?)\/?$/iu.exec(trimmed);
+    if (!scpMatch) return false;
+    return scpMatch[1] !== "." && scpMatch[1] !== ".." && scpMatch[2] !== "." && scpMatch[2] !== "..";
+  }
+  const urlMatch = /^(?:https?|ssh):\/\/[^/?#\\]+(\/[^?#\\]*)$/iu.exec(trimmed);
+  if (!urlMatch) return false;
+  const rawPath = urlMatch[1]!;
+  const pathMatch = /^\/([^/]+)\/([^/]+)\/?$/u.exec(rawPath);
+  if (!pathMatch) return false;
+  if (pathMatch[1] === "." || pathMatch[1] === ".." || pathMatch[2] === "." || pathMatch[2] === "..") {
+    return false;
+  }
+  try {
+    return new URL(trimmed).pathname === rawPath;
+  } catch {
+    return false;
+  }
+}
+
 function canonicalizeGitHubDestination(rawUrl: string): CanonicalGitHubDestination | null {
   const trimmed = rawUrl.trim();
+  if (!hasCleanRawRemotePath(trimmed)) return null;
   const parsedRemote = parseGitHubRemoteUrl(trimmed);
   if (!parsedRemote) return null;
 
@@ -518,6 +598,20 @@ export function runPreflight(input: PreflightInput): PreflightResult {
     });
   }
 
+  if (effectiveExistingPr && repoMeta) {
+    if (
+      !Number.isSafeInteger(effectiveExistingPr.number) ||
+      effectiveExistingPr.number <= 0 ||
+      typeof effectiveExistingPr.isDraft !== "boolean" ||
+      !validateAndCanonicalizePrUrl(effectiveExistingPr.url, repoMeta.slug, effectiveExistingPr.number).ok
+    ) {
+      blockers.push({
+        code: "invalid_existing_pr",
+        message: "Existing pull request metadata contains an invalid number or URL.",
+      });
+    }
+  }
+
   const invalidPaths = filesToStage.filter((f) => !isSafeRelativeFilePath(f));
   if (invalidPaths.length > 0) {
     blockers.push({
@@ -795,7 +889,7 @@ export function runPreflight(input: PreflightInput): PreflightResult {
     effectiveExistingPr !== null
       ? {
           number: effectiveExistingPr.number,
-          url: effectiveExistingPr.url,
+          url: buildCanonicalPrUrl(repoMeta.slug, effectiveExistingPr.number),
           isDraft: effectiveExistingPr.isDraft,
         }
       : null;
