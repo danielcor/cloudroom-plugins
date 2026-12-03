@@ -13,9 +13,11 @@ import {
   mkdirSync,
   mkdtempSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   unlinkSync,
   writeSync,
 } from "node:fs";
@@ -43,9 +45,7 @@ export const PUBLISH_RECOVERY_FILENAME = "ship-publish-recovery.json";
 const ABANDONED_LOCK_SENTINEL_PREFIX = "SHIP_ABANDONED_INDEX_LOCK_V1:";
 const ABANDONED_REF_LOCK_SENTINEL_PREFIX = "SHIP_ABANDONED_REF_LOCK_V1:";
 const MAX_OWNED_REF_LOCKS = 16;
-const MAX_UNPREPARED_REF_LOCK_BYTES = 512;
-const MAX_UNPREPARED_REFTABLE_LOCK_BYTES = 1024 * 1024;
-const UNPREPARED_REF_LOCK_CONTENT_RE = /^(?:ref: refs\/[^\0\r\n]+|[0-9a-f]{40}|[0-9a-f]{64})\r?\n$/u;
+const MAX_REFTABLE_LOCK_BYTES = 1024 * 1024;
 const REFTABLE_TABLES_LIST_CONTENT_RE =
   /^(?:0x[0-9a-f]+-0x[0-9a-f]+-[0-9a-f]+\.ref\n)*(?:0(?:x[0-9a-f-]*(?:\.r?e?f?)?)?)?$/u;
 export const DISPOSABLE_INDEX_GIT_ARGS = [
@@ -62,6 +62,7 @@ export const DURABLE_GIT_FSYNC_ARGS = [
 ] as const;
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/u;
+const EMPTY_FILE_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const REF_TX_TIMEOUT_MS = 20_000;
 const GIT_MUTATION_TIMEOUT_MS = 60_000;
 
@@ -97,16 +98,16 @@ export type GitTxLockTarget =
 
 export interface OwnedGitTxLockEntry {
   target: GitTxLockTarget;
-  dev?: number;
-  ino?: number;
-  sha256?: string;
+  dev: number;
+  ino: number;
+  sha256: string;
 }
 
 export interface PublishGitTxLocksRecord {
   version: 1;
   pid: number;
   procStartTime?: string;
-  prepared: boolean;
+  prepared: true;
   locks: OwnedGitTxLockEntry[];
 }
 
@@ -119,8 +120,9 @@ export interface PublishRecoveryRecord {
   targetOid: string;
   expectedIndexTreeOid: string;
   expectedTargetTreeOid: string;
-  preparedIndexSha256: string;
-  preparedIndexMtimeSec: number;
+  hasPreparedIndex: boolean;
+  preparedIndexSha256?: string;
+  preparedIndexMtimeSec?: number;
 }
 
 export type DirFsyncFn = (dirPath: string) => void;
@@ -749,14 +751,21 @@ type InteractiveTxResult =
       stderr: string;
     };
 
+function readHeadSymrefTargetNoFollow(gitDir: string): string | null {
+  const raw = readRegularUtf8FileNoFollow(join(gitDir, "HEAD"));
+  if (raw === null) return null;
+  const line = raw.replace(/\r?\n$/u, "");
+  return line.startsWith("ref: ") ? line.slice(5).trim() : null;
+}
+
 async function runInteractiveUpdateRef(opts: {
   repoDir: string;
   gitDir: string;
   commonDir: string;
   refFormat: "files" | "reftable";
   dirFsync: DirFsyncFn;
+  lockHead: boolean;
   lockBranches: readonly string[];
-  noDeref: boolean;
   durable: boolean;
   commands: string;
   envs: EffectiveGitEnvs;
@@ -767,18 +776,15 @@ async function runInteractiveUpdateRef(opts: {
     return { ok: false, stage: "start", stdout: "", stderr: verErr.stderr };
   }
 
-  const candidateTargets: GitTxLockTarget[] =
+  const uniqueBranches = [...new Set(opts.lockBranches)].filter((b) => isValidGitBranchName(b));
+  const branchRefSet = new Set(uniqueBranches.map((b) => `refs/heads/${b}`));
+  const reftableTargets: GitTxLockTarget[] =
     opts.refFormat === "reftable"
       ? [
           { kind: "reftable", scope: "common" },
           ...(opts.gitDir !== opts.commonDir ? [{ kind: "reftable" as const, scope: "worktree" as const }] : []),
         ]
-      : [
-          { kind: "head" },
-          ...[...new Set(opts.lockBranches)]
-            .filter((b) => isValidGitBranchName(b))
-            .map((branch): GitTxLockTarget => ({ kind: "branch", branch })),
-        ];
+      : [];
 
   const gitTxLocksPath = join(opts.gitDir, PUBLISH_GIT_TX_LOCKS_FILENAME);
   if (pathEntryExistsNoFollow(gitTxLocksPath)) {
@@ -793,19 +799,13 @@ async function runInteractiveUpdateRef(opts: {
     }
   }
 
-  // Snapshot only lock targets that do not already exist BEFORE spawning git update-ref
-  // so any pre-existing foreign lock on disk is never claimed or removed.
-  const unclaimedTargets = candidateTargets.filter(
-    (target) => !pathEntryExistsNoFollow(resolveGitTxLockPath(opts.gitDir, opts.commonDir, target)),
-  );
-
   const refTxArgs = [
     ...SAFE_GIT_FLAGS,
     ...(opts.durable ? DURABLE_GIT_FSYNC_ARGS : []),
     "-C",
     opts.repoDir,
     "update-ref",
-    ...(opts.noDeref ? ["--no-deref"] : []),
+    "--no-deref",
     "--stdin",
     "-z",
   ];
@@ -937,69 +937,121 @@ async function runInteractiveUpdateRef(opts: {
 
     const childPid = child.pid;
     const procStartTime = childPid !== undefined ? readProcStartTimeTicks(childPid) : undefined;
-    if (childPid !== undefined && unclaimedTargets.length > 0) {
-      const initialRecord: PublishGitTxLocksRecord = {
-        version: 1,
-        pid: childPid,
-        ...(procStartTime !== undefined ? { procStartTime } : {}),
-        prepared: false,
-        locks: unclaimedTargets.map((target) => ({ target })),
-      };
-      try {
-        writeFileAtomically(
-          gitTxLocksPath,
-          opts.gitDir,
-          Buffer.from(`${JSON.stringify(initialRecord)}\n`, "utf8"),
-          opts.dirFsync,
-        );
-        gitTxRecordWritten = true;
-      } catch (err) {
-        await abortAndClose();
-        return {
-          ok: false,
-          stage: "dir_sync_failed",
-          stdout,
-          stderr: err instanceof Error ? err.message : String(err),
-        };
-      }
-    }
+    const headBeforePrepare =
+      opts.refFormat === "files" && !opts.lockHead
+        ? readHeadSymrefTargetNoFollow(opts.gitDir)
+        : null;
 
     if (!writeStdin(`${opts.commands}prepare\0`) || !(await waitFor(() => stdout.includes("prepare: ok\n")))) {
       return { ok: false, stage: "prepare", stdout, stderr };
     }
 
-    if (childPid !== undefined && unclaimedTargets.length > 0) {
-      const preparedEntries: OwnedGitTxLockEntry[] = [];
-      for (const target of unclaimedTargets) {
-        const lockPath = resolveGitTxLockPath(opts.gitDir, opts.commonDir, target);
-        const statInfo = readRegularFileStatAndSha256NoFollow(lockPath);
-        if (statInfo !== null) {
-          preparedEntries.push({ target, dev: statInfo.dev, ino: statInfo.ino, sha256: statInfo.sha256 });
-        }
-      }
-      const preparedRecord: PublishGitTxLocksRecord = {
-        version: 1,
-        pid: childPid,
-        ...(procStartTime !== undefined ? { procStartTime } : {}),
-        prepared: true,
-        locks: preparedEntries,
-      };
-      try {
-        writeFileAtomically(
-          gitTxLocksPath,
-          opts.gitDir,
-          Buffer.from(`${JSON.stringify(preparedRecord)}\n`, "utf8"),
-          opts.dirFsync,
-        );
-        gitTxRecordWritten = true;
-      } catch (err) {
+    let implicitHeadLockedByGit = false;
+    if (opts.refFormat === "files" && !opts.lockHead) {
+      const headAfterPrepare = readHeadSymrefTargetNoFollow(opts.gitDir);
+      if (headAfterPrepare !== headBeforePrepare) {
         await abortAndClose();
         return {
           ok: false,
-          stage: "dir_sync_failed",
+          stage: "ref_drift",
           stdout,
-          stderr: err instanceof Error ? err.message : String(err),
+          stderr: "HEAD changed concurrently during ref transaction prepare.",
         };
+      }
+      implicitHeadLockedByGit = headAfterPrepare !== null && branchRefSet.has(headAfterPrepare);
+    }
+
+    const effectiveTargets: GitTxLockTarget[] =
+      opts.refFormat === "reftable"
+        ? reftableTargets
+        : [
+            ...(opts.lockHead || implicitHeadLockedByGit ? [{ kind: "head" as const }] : []),
+            ...uniqueBranches.map((branch): GitTxLockTarget => ({ kind: "branch", branch })),
+          ];
+
+    if (effectiveTargets.length > 0) {
+      if (childPid === undefined) {
+        await abortAndClose();
+        return { ok: false, stage: "finalize", stdout, stderr: stderr || "Missing git update-ref process id." };
+      }
+      const preparedEntries: OwnedGitTxLockEntry[] = [];
+      for (const target of effectiveTargets) {
+        const lockPath = resolveGitTxLockPath(opts.gitDir, opts.commonDir, target);
+        const statInfo = readRegularFileStatAndSha256NoFollow(lockPath);
+        if (statInfo === null) {
+          if (opts.refFormat === "files" || (target.kind === "reftable" && target.scope === "common")) {
+            await abortAndClose();
+            return {
+              ok: false,
+              stage: "finalize",
+              stdout,
+              stderr: stderr || `Expected Git transaction lock missing after prepare: ${lockPath}`,
+            };
+          }
+          continue;
+        }
+        if (target.kind === "head" && !opts.lockHead && statInfo.sha256 !== EMPTY_FILE_SHA256) {
+          await abortAndClose();
+          return {
+            ok: false,
+            stage: "finalize",
+            stdout,
+            stderr: stderr || `Implicit HEAD.lock had unexpected content after prepare: ${lockPath}`,
+          };
+        }
+        if (target.kind === "reftable") {
+          const heldByChild = doesProcessHoldOpenFileInode(childPid, statInfo.dev, statInfo.ino);
+          if (heldByChild === false) {
+            await abortAndClose();
+            return {
+              ok: false,
+              stage: "finalize",
+              stdout,
+              stderr: stderr || `Git update-ref process does not hold open reftable lock: ${lockPath}`,
+            };
+          }
+        }
+        preparedEntries.push({ target, dev: statInfo.dev, ino: statInfo.ino, sha256: statInfo.sha256 });
+      }
+      if (
+        closed ||
+        childExited ||
+        hasPendingSigkill(childPid) ||
+        !isTrackedProcessAlive(childPid, procStartTime)
+      ) {
+        await abortAndClose();
+        return {
+          ok: false,
+          stage: "finalize",
+          stdout,
+          stderr: stderr || "git update-ref exited before lock ownership verification.",
+        };
+      }
+      if (preparedEntries.length > 0) {
+        const preparedRecord: PublishGitTxLocksRecord = {
+          version: 1,
+          pid: childPid,
+          ...(procStartTime !== undefined ? { procStartTime } : {}),
+          prepared: true,
+          locks: preparedEntries,
+        };
+        try {
+          writeFileAtomically(
+            gitTxLocksPath,
+            opts.gitDir,
+            Buffer.from(`${JSON.stringify(preparedRecord)}\n`, "utf8"),
+            opts.dirFsync,
+          );
+          gitTxRecordWritten = true;
+        } catch (err) {
+          await abortAndClose();
+          return {
+            ok: false,
+            stage: "dir_sync_failed",
+            stdout,
+            stderr: err instanceof Error ? err.message : String(err),
+          };
+        }
       }
     }
 
@@ -1161,6 +1213,7 @@ export function parseAndValidateRecoveryRecord(
     return { ok: false, reason: "invalid_record", stderr: "Recovery record is not a plain object." };
   }
   const obj = parsed as Record<string, unknown>;
+  const hasPreparedIndex = obj.hasPreparedIndex === undefined ? true : obj.hasPreparedIndex;
   if (
     obj.version !== 1 ||
     typeof obj.createBranch !== "boolean" ||
@@ -1176,12 +1229,19 @@ export function parseAndValidateRecoveryRecord(
     !OID_RE.test(obj.expectedIndexTreeOid) ||
     typeof obj.expectedTargetTreeOid !== "string" ||
     !OID_RE.test(obj.expectedTargetTreeOid) ||
-    typeof obj.preparedIndexSha256 !== "string" ||
-    !SHA256_HEX_RE.test(obj.preparedIndexSha256) ||
-    typeof obj.preparedIndexMtimeSec !== "number" ||
-    !Number.isSafeInteger(obj.preparedIndexMtimeSec) ||
-    obj.preparedIndexMtimeSec < 0
+    typeof hasPreparedIndex !== "boolean"
   ) {
+    return { ok: false, reason: "invalid_record", stderr: "Recovery record failed schema validation." };
+  }
+  if (hasPreparedIndex) {
+    if (
+      typeof obj.preparedIndexSha256 !== "string" ||
+      !SHA256_HEX_RE.test(obj.preparedIndexSha256) ||
+      !isSafeNonNegInt(obj.preparedIndexMtimeSec)
+    ) {
+      return { ok: false, reason: "invalid_record", stderr: "Recovery record failed schema validation." };
+    }
+  } else if (obj.preparedIndexSha256 !== undefined || obj.preparedIndexMtimeSec !== undefined) {
     return { ok: false, reason: "invalid_record", stderr: "Recovery record failed schema validation." };
   }
   const oidLen = obj.expectedHeadSha.length;
@@ -1206,8 +1266,13 @@ export function parseAndValidateRecoveryRecord(
       targetOid: obj.targetOid,
       expectedIndexTreeOid: obj.expectedIndexTreeOid,
       expectedTargetTreeOid: obj.expectedTargetTreeOid,
-      preparedIndexSha256: obj.preparedIndexSha256,
-      preparedIndexMtimeSec: obj.preparedIndexMtimeSec,
+      hasPreparedIndex,
+      ...(hasPreparedIndex
+        ? {
+            preparedIndexSha256: obj.preparedIndexSha256 as string,
+            preparedIndexMtimeSec: obj.preparedIndexMtimeSec as number,
+          }
+        : {}),
     },
   };
 }
@@ -1529,6 +1594,25 @@ function readRegularFileStatAndSha256NoFollow(
   }
 }
 
+function doesProcessHoldOpenFileInode(pid: number, dev: number, ino: number): boolean | null {
+  if (process.platform !== "linux" || !Number.isSafeInteger(pid) || pid <= 0) return null;
+  let fdNames: string[];
+  try {
+    fdNames = readdirSync(`/proc/${pid}/fd`);
+  } catch {
+    return null;
+  }
+  for (const name of fdNames) {
+    try {
+      const st = statSync(`/proc/${pid}/fd/${name}`);
+      if (st.dev === dev && st.ino === ino) return true;
+    } catch {
+      // Ignore transient vanished fd entries.
+    }
+  }
+  return false;
+}
+
 function resolveGitTxLockPath(gitDir: string, commonDir: string, target: GitTxLockTarget): string {
   if (target.kind === "head") return join(gitDir, "HEAD.lock");
   if (target.kind === "branch") return join(commonDir, "refs", "heads", `${target.branch}.lock`);
@@ -1579,7 +1663,7 @@ export function parseAndValidateGitTxLocksRecord(
     !isSafeNonNegInt(obj.pid) ||
     obj.pid <= 0 ||
     (obj.procStartTime !== undefined && (typeof obj.procStartTime !== "string" || !/^\d+$/u.test(obj.procStartTime))) ||
-    typeof obj.prepared !== "boolean" ||
+    obj.prepared !== true ||
     !Array.isArray(obj.locks) ||
     obj.locks.length > MAX_OWNED_REF_LOCKS
   ) {
@@ -1606,32 +1690,20 @@ export function parseAndValidateGitTxLocksRecord(
       return { ok: false, reason: "invalid_record", stderr: "Duplicate target in git-tx-locks record." };
     }
     seenKeys.add(dedupeKey);
-    const hasDev = entry.dev !== undefined;
-    const hasIno = entry.ino !== undefined;
-    const hasSha = entry.sha256 !== undefined;
-    if (hasDev || hasIno || hasSha) {
-      if (
-        !hasDev ||
-        !hasIno ||
-        !hasSha ||
-        !isSafeNonNegInt(entry.dev) ||
-        !isSafeNonNegInt(entry.ino) ||
-        typeof entry.sha256 !== "string" ||
-        !SHA256_HEX_RE.test(entry.sha256)
-      ) {
-        return { ok: false, reason: "invalid_record", stderr: "Git-tx-lock stat metadata failed validation." };
-      }
-      locks.push({
-        target,
-        dev: entry.dev,
-        ino: entry.ino,
-        sha256: entry.sha256,
-      });
-    } else if (obj.prepared) {
-      return { ok: false, reason: "invalid_record", stderr: "Prepared git-tx-lock entry missing stat metadata." };
-    } else {
-      locks.push({ target });
+    if (
+      !isSafeNonNegInt(entry.dev) ||
+      !isSafeNonNegInt(entry.ino) ||
+      typeof entry.sha256 !== "string" ||
+      !SHA256_HEX_RE.test(entry.sha256)
+    ) {
+      return { ok: false, reason: "invalid_record", stderr: "Git-tx-lock stat metadata failed validation." };
     }
+    locks.push({
+      target,
+      dev: entry.dev,
+      ino: entry.ino,
+      sha256: entry.sha256,
+    });
   }
   return {
     ok: true,
@@ -1639,63 +1711,28 @@ export function parseAndValidateGitTxLocksRecord(
       version: 1,
       pid: obj.pid,
       ...(typeof obj.procStartTime === "string" ? { procStartTime: obj.procStartTime } : {}),
-      prepared: obj.prepared,
+      prepared: true,
       locks,
     },
   };
 }
 
-function doesUnpreparedGitTxLockLookValid(lockPath: string, target: GitTxLockTarget): boolean {
-  let fd: number | null = null;
-  try {
-    fd = openSync(lockPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | (fsConstants.O_NONBLOCK ?? 0));
-    const st = fstatSync(fd);
-    if (!st.isFile()) return false;
-    if (target.kind === "reftable") {
-      if (st.size < 0 || st.size > MAX_UNPREPARED_REFTABLE_LOCK_BYTES) return false;
-      const bytes = readFileSync(fd);
-      return bytes.length === 0 || REFTABLE_TABLES_LIST_CONTENT_RE.test(bytes.toString("utf8"));
-    }
-    if (st.size < 0 || st.size > MAX_UNPREPARED_REF_LOCK_BYTES) return false;
-    const bytes = readFileSync(fd);
-    if (bytes.length === 0) return true;
-    return UNPREPARED_REF_LOCK_CONTENT_RE.test(bytes.toString("utf8"));
-  } catch {
-    return false;
-  } finally {
-    if (fd !== null) {
-      try {
-        closeSync(fd);
-      } catch {
-        // Ignore cleanup close error.
-      }
-    }
-  }
-}
-
 function doesOwnedGitTxLockMatchEntry(
   lockPath: string,
   entry: OwnedGitTxLockEntry,
-  prepared: boolean,
 ): boolean {
-  if (prepared) {
-    if (entry.dev === undefined || entry.ino === undefined || entry.sha256 === undefined) {
-      return false;
+  return doesRegularFileMatchStat(lockPath, (st, bytes) => {
+    if (st.dev !== entry.dev || st.ino !== entry.ino) return false;
+    if (entry.target.kind === "reftable") {
+      if (st.size < 0 || st.size > MAX_REFTABLE_LOCK_BYTES) return false;
+      return (
+        createHash("sha256").update(bytes).digest("hex") === entry.sha256 ||
+        bytes.length === 0 ||
+        REFTABLE_TABLES_LIST_CONTENT_RE.test(bytes.toString("utf8"))
+      );
     }
-    return doesRegularFileMatchStat(lockPath, (st, bytes) => {
-      if (st.dev !== entry.dev || st.ino !== entry.ino) return false;
-      if (entry.target.kind === "reftable") {
-        if (st.size < 0 || st.size > MAX_UNPREPARED_REFTABLE_LOCK_BYTES) return false;
-        return (
-          createHash("sha256").update(bytes).digest("hex") === entry.sha256 ||
-          bytes.length === 0 ||
-          REFTABLE_TABLES_LIST_CONTENT_RE.test(bytes.toString("utf8"))
-        );
-      }
-      return createHash("sha256").update(bytes).digest("hex") === entry.sha256;
-    });
-  }
-  return doesUnpreparedGitTxLockLookValid(lockPath, entry.target);
+    return createHash("sha256").update(bytes).digest("hex") === entry.sha256;
+  });
 }
 
 function cleanupAbandonedGitTxLocks(
@@ -1723,7 +1760,7 @@ function cleanupAbandonedGitTxLocks(
 
   for (const entry of record.locks) {
     const lockPath = resolveGitTxLockPath(gitDir, commonDir, entry.target);
-    if (pathEntryExistsNoFollow(lockPath) && !doesOwnedGitTxLockMatchEntry(lockPath, entry, record.prepared)) {
+    if (pathEntryExistsNoFollow(lockPath) && !doesOwnedGitTxLockMatchEntry(lockPath, entry)) {
       return {
         ok: false,
         reason: "lock_failed",
@@ -2043,30 +2080,47 @@ async function recoverPendingPublishLocked(
   if (!parsed.ok) return parsed;
   const record = parsed.record;
 
+  let ownerRecord: PublishLockOwnerRecord | null = null;
+  if (!record.hasPreparedIndex && pathEntryExistsNoFollow(ownerPath)) {
+    const parsedOwner = parseAndValidateLockOwnerRecord(ownerPath);
+    if (!parsedOwner.ok) {
+      return { ok: false, reason: parsedOwner.reason, stderr: parsedOwner.stderr };
+    }
+    ownerRecord = parsedOwner.record;
+  }
+
   const liveIndexPath = join(gitDir, "index");
   const indexLockPresent = pathEntryExistsNoFollow(indexLockPath);
   if (indexLockPresent) {
-    const lockSha256 = sha256FileNoFollow(indexLockPath);
-    if (lockSha256 !== record.preparedIndexSha256) {
+    if (record.hasPreparedIndex) {
+      const lockSha256 = sha256FileNoFollow(indexLockPath);
+      if (lockSha256 !== record.preparedIndexSha256) {
+        return {
+          ok: false,
+          reason: "invalid_index_lock",
+          stderr: "Pending index.lock SHA-256 did not match recovery record (or is not a regular file).",
+        };
+      }
+      const lockTreeRes = await readFrozenIndexFileTree(
+        repoDir,
+        gitDir,
+        commonDir,
+        record.targetOid,
+        indexLockPath,
+        envs,
+      );
+      if (!lockTreeRes.ok || lockTreeRes.treeOid !== record.expectedTargetTreeOid) {
+        return {
+          ok: false,
+          reason: "invalid_index_lock",
+          stderr: `Pending index.lock tree ${lockTreeRes.ok ? lockTreeRes.treeOid : lockTreeRes.stderr} did not match expected ${record.expectedTargetTreeOid}.`,
+        };
+      }
+    } else if (ownerRecord === null || !doesIndexLockMatchOwner(indexLockPath, ownerRecord)) {
       return {
         ok: false,
         reason: "invalid_index_lock",
-        stderr: "Pending index.lock SHA-256 did not match recovery record (or is not a regular file).",
-      };
-    }
-    const lockTreeRes = await readFrozenIndexFileTree(
-      repoDir,
-      gitDir,
-      commonDir,
-      record.targetOid,
-      indexLockPath,
-      envs,
-    );
-    if (!lockTreeRes.ok || lockTreeRes.treeOid !== record.expectedTargetTreeOid) {
-      return {
-        ok: false,
-        reason: "invalid_index_lock",
-        stderr: `Pending index.lock tree ${lockTreeRes.ok ? lockTreeRes.treeOid : lockTreeRes.stderr} did not match expected ${record.expectedTargetTreeOid}.`,
+        stderr: "Pending sentinel index.lock did not match publish lock owner record.",
       };
     }
   }
@@ -2167,42 +2221,76 @@ async function recoverPendingPublishLocked(
       return { ok: false, reason: "ref_drift", stderr: "Repository refs drifted from committed recovery state." };
     }
 
-    if (!indexLockPresent) {
-      if (liveIndexTree !== record.expectedTargetTreeOid) {
+    if (!record.hasPreparedIndex || !indexLockPresent) {
+      const expectedFinishLiveTree = record.hasPreparedIndex
+        ? record.expectedTargetTreeOid
+        : record.expectedIndexTreeOid;
+      if (liveIndexTree !== expectedFinishLiveTree) {
         return {
           ok: false,
-          reason: "invalid_index_lock",
-          stderr: "Pending index.lock is missing and live index does not match target tree.",
+          reason: record.hasPreparedIndex ? "invalid_index_lock" : "index_drift",
+          stderr: record.hasPreparedIndex
+            ? "Pending index.lock is missing and live index does not match target tree."
+            : `Live index tree ${liveIndexTree} drifted from expected tree ${expectedFinishLiveTree}.`,
         };
       }
-      const verifyInstalled = await runInteractiveUpdateRef({
-        repoDir,
-        gitDir,
-        commonDir,
-        refFormat,
-        dirFsync,
-        lockBranches: [record.targetBranch],
-        noDeref: false,
-        durable: false,
-        commands: `verify HEAD\0${record.targetOid}\0`,
-        envs,
-        onPrepared: async () => {
-          if (!(await checkCommittedState())) {
-            return { action: "abort", abortStage: "ref_drift", abortStderr: "Refs drifted before stale journal cleanup." };
+      const acquiredLocks: string[] = [];
+      try {
+        const verifyInstalled = await runInteractiveUpdateRef({
+          repoDir,
+          gitDir,
+          commonDir,
+          refFormat,
+          dirFsync,
+          lockHead: false,
+          lockBranches: [record.targetBranch],
+          durable: false,
+          commands: `verify refs/heads/${record.targetBranch}\0${record.targetOid}\0`,
+          envs,
+          onPrepared: async () => {
+            if (record.createBranch && refFormat === "files") {
+              const lockRes = acquireOwnedRefLocks(gitDir, commonDir, [record.expectedCurrentBranch], dirFsync);
+              acquiredLocks.push(...lockRes.lockPaths);
+              if (!lockRes.ok) {
+                return { action: "abort", abortStage: "lock", abortStderr: lockRes.stderr };
+              }
+            }
+            if (!(await checkCommittedState())) {
+              return { action: "abort", abortStage: "ref_drift", abortStderr: "Refs drifted before stale journal cleanup." };
+            }
+            const lockedTree = await readLiveIndexTree(record.targetOid);
+            if (!lockedTree.ok || lockedTree.treeOid !== expectedFinishLiveTree) {
+              return {
+                action: "abort",
+                abortStage: "index_drift",
+                abortStderr: "Live index drifted before stale journal cleanup.",
+              };
+            }
+            if (!record.hasPreparedIndex && pathEntryExistsNoFollow(indexLockPath)) {
+              if (ownerRecord === null || !doesIndexLockMatchOwner(indexLockPath, ownerRecord)) {
+                return {
+                  action: "abort",
+                  abortStage: "invalid_index_lock",
+                  abortStderr: "Pending sentinel index.lock drifted before journal cleanup.",
+                };
+              }
+            }
+            return { action: "commit" };
+          },
+        });
+        if (!verifyInstalled.ok) {
+          return { ok: false, reason: mapTxStageToRecoveryReason(verifyInstalled.stage), stderr: verifyInstalled.stderr };
+        }
+        if (acquiredLocks.length > 0) {
+          const refRel = releaseOwnedRefLocks(gitDir, acquiredLocks.splice(0), dirFsync);
+          if (!refRel.ok) {
+            return { ok: false, reason: "dir_sync_failed", stderr: refRel.stderr };
           }
-          const lockedTree = await readLiveIndexTree(record.targetOid);
-          if (!lockedTree.ok || lockedTree.treeOid !== record.expectedTargetTreeOid) {
-            return {
-              action: "abort",
-              abortStage: "index_drift",
-              abortStderr: "Live index drifted before stale journal cleanup.",
-            };
-          }
-          return { action: "commit" };
-        },
-      });
-      if (!verifyInstalled.ok) {
-        return { ok: false, reason: mapTxStageToRecoveryReason(verifyInstalled.stage), stderr: verifyInstalled.stderr };
+        }
+      } finally {
+        if (acquiredLocks.length > 0) {
+          releaseOwnedRefLocks(gitDir, acquiredLocks.splice(0), dirFsync);
+        }
       }
       try {
         fsyncRefBackendDirs(
@@ -2213,6 +2301,10 @@ async function recoverPendingPublishLocked(
           dirFsync,
           fileFsync,
         );
+        if (!record.hasPreparedIndex && pathEntryExistsNoFollow(indexLockPath)) {
+          unlinkSync(indexLockPath);
+          dirFsync(gitDir);
+        }
         unlinkSync(recoveryPath);
         if (pathEntryExistsNoFollow(ownerPath)) unlinkSync(ownerPath);
         dirFsync(gitDir);
@@ -2247,10 +2339,10 @@ async function recoverPendingPublishLocked(
           commonDir,
           refFormat,
           dirFsync,
+          lockHead: false,
           lockBranches: [record.targetBranch],
-          noDeref: false,
           durable: false,
-          commands: `verify HEAD\0${record.targetOid}\0`,
+          commands: `verify refs/heads/${record.targetBranch}\0${record.targetOid}\0`,
           envs,
           onPrepared: async () => {
             if (record.createBranch && refFormat === "files") {
@@ -2295,8 +2387,8 @@ async function recoverPendingPublishLocked(
                   // floored mtime onto index.lock right before rename for TOCTOU & racy-git safety.
                   verifyAndRestoreIndexLockMtimeNoFollow(
                     indexLockPath,
-                    record.preparedIndexSha256,
-                    record.preparedIndexMtimeSec,
+                    record.preparedIndexSha256!,
+                    record.preparedIndexMtimeSec!,
                   );
                   renameSync(indexLockPath, liveIndexPath);
                   renameSucceeded = true;
@@ -2363,8 +2455,9 @@ async function recoverPendingPublishLocked(
     }
   }
 
-  // mode === "rollback": clean stale post-unlink journal safely, otherwise require intact index.lock + live pre-stage index.
-  if (!indexLockPresent) {
+  // mode === "rollback": clean stale post-unlink journal safely when prepared index is gone,
+  // otherwise validate live pre-stage index and remaining index.lock (prepared or sentinel).
+  if (record.hasPreparedIndex && !indexLockPresent) {
     const isUncommitted = await checkUncommittedState();
     const isHeadRestored = !isUncommitted && (await checkRollbackHeadRestored());
     const isNoCommitAtHead =
@@ -2381,10 +2474,10 @@ async function recoverPendingPublishLocked(
         commonDir,
         refFormat,
         dirFsync,
+        lockHead: false,
         lockBranches: [record.expectedCurrentBranch],
-        noDeref: false,
         durable: false,
-        commands: `verify HEAD\0${record.expectedHeadSha}\0`,
+        commands: `verify refs/heads/${record.expectedCurrentBranch}\0${record.expectedHeadSha}\0`,
         envs,
         onPrepared: async () => {
           const stillValid = isUncommitted
@@ -2462,20 +2555,30 @@ async function recoverPendingPublishLocked(
     if (!lockedLiveTree.ok || lockedLiveTree.treeOid !== record.expectedIndexTreeOid) {
       return { action: "abort", abortStage: "index_drift", abortStderr: "Live index drifted under rollback lock." };
     }
-    const lockedLockTree = await readFrozenIndexFileTree(
-      repoDir,
-      gitDir,
-      commonDir,
-      record.expectedHeadSha,
-      indexLockPath,
-      envs,
-    );
-    if (
-      sha256FileNoFollow(indexLockPath) !== record.preparedIndexSha256 ||
-      !lockedLockTree.ok ||
-      lockedLockTree.treeOid !== record.expectedTargetTreeOid
-    ) {
-      return { action: "abort", abortStage: "invalid_index_lock", abortStderr: "Pending index.lock drifted under lock." };
+    if (record.hasPreparedIndex) {
+      const lockedLockTree = await readFrozenIndexFileTree(
+        repoDir,
+        gitDir,
+        commonDir,
+        record.expectedHeadSha,
+        indexLockPath,
+        envs,
+      );
+      if (
+        sha256FileNoFollow(indexLockPath) !== record.preparedIndexSha256 ||
+        !lockedLockTree.ok ||
+        lockedLockTree.treeOid !== record.expectedTargetTreeOid
+      ) {
+        return { action: "abort", abortStage: "invalid_index_lock", abortStderr: "Pending index.lock drifted under lock." };
+      }
+    } else if (pathEntryExistsNoFollow(indexLockPath)) {
+      if (ownerRecord === null || !doesIndexLockMatchOwner(indexLockPath, ownerRecord)) {
+        return {
+          action: "abort",
+          abortStage: "invalid_index_lock",
+          abortStderr: "Pending sentinel index.lock drifted under lock.",
+        };
+      }
     }
     return null;
   };
@@ -2492,8 +2595,10 @@ async function recoverPendingPublishLocked(
         dirFsync,
         fileFsync,
       );
-      unlinkSync(indexLockPath);
-      dirFsync(gitDir);
+      if (pathEntryExistsNoFollow(indexLockPath)) {
+        unlinkSync(indexLockPath);
+        dirFsync(gitDir);
+      }
       unlinkSync(recoveryPath);
       if (pathEntryExistsNoFollow(ownerPath)) unlinkSync(ownerPath);
       dirFsync(gitDir);
@@ -2507,19 +2612,67 @@ async function recoverPendingPublishLocked(
     }
   };
 
+  const runTxWithShipRefLocks = async (
+    txOpts: {
+      lockHead: boolean;
+      lockBranches: readonly string[];
+      durable: boolean;
+      commands: string;
+    },
+    shipBranches: readonly string[],
+    onPreparedLocked: () => Promise<InteractiveTxPrepareOutcome>,
+  ): Promise<PublishRecoveryResult | null> => {
+    const acquiredLocks: string[] = [];
+    try {
+      const res = await runInteractiveUpdateRef({
+        repoDir,
+        gitDir,
+        commonDir,
+        refFormat,
+        dirFsync,
+        lockHead: txOpts.lockHead,
+        lockBranches: txOpts.lockBranches,
+        durable: txOpts.durable,
+        commands: txOpts.commands,
+        envs,
+        onPrepared: async () => {
+          if (refFormat === "files" && shipBranches.length > 0) {
+            const lockRes = acquireOwnedRefLocks(gitDir, commonDir, shipBranches, dirFsync);
+            acquiredLocks.push(...lockRes.lockPaths);
+            if (!lockRes.ok) {
+              return { action: "abort", abortStage: "lock", abortStderr: lockRes.stderr };
+            }
+          }
+          return onPreparedLocked();
+        },
+      });
+      if (!res.ok) {
+        return { ok: false, reason: mapTxStageToRecoveryReason(res.stage), stderr: res.stderr };
+      }
+      if (acquiredLocks.length > 0) {
+        const refRel = releaseOwnedRefLocks(gitDir, acquiredLocks.splice(0), dirFsync);
+        if (!refRel.ok) {
+          return { ok: false, reason: "dir_sync_failed", stderr: refRel.stderr };
+        }
+      }
+      return null;
+    } finally {
+      if (acquiredLocks.length > 0) {
+        releaseOwnedRefLocks(gitDir, acquiredLocks.splice(0), dirFsync);
+      }
+    }
+  };
+
   if (await checkUncommittedState()) {
-    const cleanTx = await runInteractiveUpdateRef({
-      repoDir,
-      gitDir,
-      commonDir,
-      refFormat,
-      dirFsync,
-      lockBranches: [record.expectedCurrentBranch],
-      noDeref: false,
-      durable: false,
-      commands: `verify HEAD\0${record.expectedHeadSha}\0`,
-      envs,
-      onPrepared: async () => {
+    const cleanErr = await runTxWithShipRefLocks(
+      {
+        lockHead: false,
+        lockBranches: [record.expectedCurrentBranch],
+        durable: false,
+        commands: `verify refs/heads/${record.expectedCurrentBranch}\0${record.expectedHeadSha}\0`,
+      },
+      [],
+      async () => {
         if (!(await checkUncommittedState())) {
           return {
             action: "abort",
@@ -2531,10 +2684,8 @@ async function recoverPendingPublishLocked(
         if (idxErr) return idxErr;
         return { action: "commit" };
       },
-    });
-    if (!cleanTx.ok) {
-      return { ok: false, reason: mapTxStageToRecoveryReason(cleanTx.stage), stderr: cleanTx.stderr };
-    }
+    );
+    if (cleanErr) return cleanErr;
     const cleanFiles = cleanupLockAndJournalAfterRollback();
     if (!cleanFiles.ok) return cleanFiles;
     return { ok: true, action: "cleaned_uncommitted", headSha: record.expectedHeadSha };
@@ -2546,20 +2697,17 @@ async function recoverPendingPublishLocked(
     }
     const rbCmds =
       record.targetOid !== record.expectedHeadSha
-        ? `update HEAD\0${record.expectedHeadSha}\0${record.targetOid}\0`
-        : `verify HEAD\0${record.expectedHeadSha}\0`;
-    const rbTx = await runInteractiveUpdateRef({
-      repoDir,
-      gitDir,
-      commonDir,
-      refFormat,
-      dirFsync,
-      lockBranches: [record.targetBranch],
-      noDeref: false,
-      durable: true,
-      commands: rbCmds,
-      envs,
-      onPrepared: async () => {
+        ? `update refs/heads/${record.targetBranch}\0${record.expectedHeadSha}\0${record.targetOid}\0`
+        : `verify refs/heads/${record.targetBranch}\0${record.expectedHeadSha}\0`;
+    const rbErr = await runTxWithShipRefLocks(
+      {
+        lockHead: false,
+        lockBranches: [record.targetBranch],
+        durable: true,
+        commands: rbCmds,
+      },
+      [],
+      async () => {
         if (!(await checkCommittedState())) {
           return {
             action: "abort",
@@ -2571,10 +2719,8 @@ async function recoverPendingPublishLocked(
         if (idxErr) return idxErr;
         return { action: "commit" };
       },
-    });
-    if (!rbTx.ok) {
-      return { ok: false, reason: mapTxStageToRecoveryReason(rbTx.stage), stderr: rbTx.stderr };
-    }
+    );
+    if (rbErr) return rbErr;
     const cleanFiles = cleanupLockAndJournalAfterRollback();
     if (!cleanFiles.ok) return cleanFiles;
     return { ok: true, action: "rolled_back", headSha: record.expectedHeadSha };
@@ -2588,56 +2734,31 @@ async function recoverPendingPublishLocked(
   }
 
   if (committed || partialHeadOnly) {
-    const acquiredLocks: string[] = [];
-    try {
-      const restoreHeadTx = await runInteractiveUpdateRef({
-        repoDir,
-        gitDir,
-        commonDir,
-        refFormat,
-        dirFsync,
+    const restoreErr = await runTxWithShipRefLocks(
+      {
+        lockHead: true,
         lockBranches: [],
-        noDeref: true,
         durable: true,
         commands: `symref-update HEAD\0refs/heads/${record.expectedCurrentBranch}\0ref\0refs/heads/${record.targetBranch}\0`,
-        envs,
-        onPrepared: async () => {
-          if (refFormat === "files") {
-            const lockRes = acquireOwnedRefLocks(gitDir, commonDir, [record.expectedCurrentBranch, record.targetBranch], dirFsync);
-            acquiredLocks.push(...lockRes.lockPaths);
-            if (!lockRes.ok) {
-              return { action: "abort", abortStage: "lock", abortStderr: lockRes.stderr };
-            }
-          }
-          const expectedOk = committed
-            ? await checkCommittedState()
-            : await checkPartialCreateBranchHeadOnly();
-          if (!expectedOk) {
-            return {
-              action: "abort",
-              abortStage: "ref_drift",
-              abortStderr: "Refs drifted under createBranch rollback HEAD-restore lock.",
-            };
-          }
-          const idxErr = await verifyIndexPreconditionsLocked();
-          if (idxErr) return idxErr;
-          return { action: "commit" };
-        },
-      });
-      if (!restoreHeadTx.ok) {
-        return { ok: false, reason: mapTxStageToRecoveryReason(restoreHeadTx.stage), stderr: restoreHeadTx.stderr };
-      }
-      if (acquiredLocks.length > 0) {
-        const refRel = releaseOwnedRefLocks(gitDir, acquiredLocks.splice(0), dirFsync);
-        if (!refRel.ok) {
-          return { ok: false, reason: "dir_sync_failed", stderr: refRel.stderr };
+      },
+      [record.expectedCurrentBranch, record.targetBranch],
+      async () => {
+        const expectedOk = committed
+          ? await checkCommittedState()
+          : await checkPartialCreateBranchHeadOnly();
+        if (!expectedOk) {
+          return {
+            action: "abort",
+            abortStage: "ref_drift",
+            abortStderr: "Refs drifted under createBranch rollback HEAD-restore lock.",
+          };
         }
-      }
-    } finally {
-      if (acquiredLocks.length > 0) {
-        releaseOwnedRefLocks(gitDir, acquiredLocks.splice(0), dirFsync);
-      }
-    }
+        const idxErr = await verifyIndexPreconditionsLocked();
+        if (idxErr) return idxErr;
+        return { action: "commit" };
+      },
+    );
+    if (restoreErr) return restoreErr;
     try {
       opts.onAfterRollbackHeadRestore?.();
     } catch (err) {
@@ -2648,18 +2769,15 @@ async function recoverPendingPublishLocked(
       };
     }
   } else {
-    const resumeVerifyTx = await runInteractiveUpdateRef({
-      repoDir,
-      gitDir,
-      commonDir,
-      refFormat,
-      dirFsync,
-      lockBranches: [record.expectedCurrentBranch],
-      noDeref: false,
-      durable: false,
-      commands: `verify HEAD\0${record.expectedHeadSha}\0`,
-      envs,
-      onPrepared: async () => {
+    const resumeErr = await runTxWithShipRefLocks(
+      {
+        lockHead: false,
+        lockBranches: [record.expectedCurrentBranch],
+        durable: false,
+        commands: `verify refs/heads/${record.expectedCurrentBranch}\0${record.expectedHeadSha}\0`,
+      },
+      [],
+      async () => {
         if (!(await checkRollbackHeadRestored())) {
           return {
             action: "abort",
@@ -2671,10 +2789,8 @@ async function recoverPendingPublishLocked(
         if (idxErr) return idxErr;
         return { action: "commit" };
       },
-    });
-    if (!resumeVerifyTx.ok) {
-      return { ok: false, reason: mapTxStageToRecoveryReason(resumeVerifyTx.stage), stderr: resumeVerifyTx.stderr };
-    }
+    );
+    if (resumeErr) return resumeErr;
   }
 
   const cleanFiles = cleanupLockAndJournalAfterRollback();
@@ -3179,12 +3295,11 @@ export async function runAtomicLockedPublishTransaction(opts: {
       ? `create refs/heads/${opts.targetBranch}\0${targetOid}\0` +
         `symref-update HEAD\0refs/heads/${opts.targetBranch}\0ref\0refs/heads/${opts.expectedCurrentBranch}\0`
       : opts.expectedTreeOid !== null
-        ? `update HEAD\0${targetOid}\0${opts.expectedHeadSha}\0`
-        : `verify HEAD\0${opts.expectedHeadSha}\0`;
+        ? `update refs/heads/${opts.targetBranch}\0${targetOid}\0${opts.expectedHeadSha}\0`
+        : `verify refs/heads/${opts.targetBranch}\0${opts.expectedHeadSha}\0`;
 
-    const txBranches = [opts.targetBranch];
-
-    let intendedCommitWithPreparedIndex = false;
+    const needsRecoveryJournal = hasPreparedIndex || opts.createBranch || opts.expectedTreeOid !== null;
+    let intendedCommitWithJournal = false;
     let journalSyncError: string | null = null;
     let observedHeadSha: string | null = null;
     let txRes: InteractiveTxResult;
@@ -3195,8 +3310,8 @@ export async function runAtomicLockedPublishTransaction(opts: {
         commonDir,
         refFormat,
         dirFsync,
-        lockBranches: txBranches,
-        noDeref: opts.createBranch,
+        lockHead: opts.createBranch,
+        lockBranches: [opts.targetBranch],
         durable: true,
         commands: txCommands,
         envs,
@@ -3261,7 +3376,7 @@ export async function runAtomicLockedPublishTransaction(opts: {
           return {
             action: "commit",
             beforeCommit: () => {
-              if (!hasPreparedIndex) return;
+              if (!needsRecoveryJournal) return;
               const record: PublishRecoveryRecord = {
                 version: 1,
                 createBranch: opts.createBranch,
@@ -3271,8 +3386,13 @@ export async function runAtomicLockedPublishTransaction(opts: {
                 targetOid,
                 expectedIndexTreeOid: opts.expectedIndexTreeOid,
                 expectedTargetTreeOid: expectedTargetTree,
-                preparedIndexSha256,
-                preparedIndexMtimeSec,
+                hasPreparedIndex,
+                ...(hasPreparedIndex
+                  ? {
+                      preparedIndexSha256,
+                      preparedIndexMtimeSec,
+                    }
+                  : {}),
               };
               try {
                 writeFileAtomically(recoveryPath, gitDir, Buffer.from(`${JSON.stringify(record)}\n`, "utf8"), dirFsync);
@@ -3287,10 +3407,10 @@ export async function runAtomicLockedPublishTransaction(opts: {
                 }
                 throw err;
               }
-              // Once commit\0 is dispatched with a prepared index, retain index.lock, owner, & journal on error.
+              // Once commit\0 is dispatched with a journal, retain index.lock, owner, & journal on error.
               indexLockUnlinkArmed = false;
               ownerUnlinkArmed = false;
-              intendedCommitWithPreparedIndex = true;
+              intendedCommitWithJournal = true;
             },
           };
         },
@@ -3307,7 +3427,7 @@ export async function runAtomicLockedPublishTransaction(opts: {
     }
 
     if (!txRes.ok) {
-      if (txRes.stage === "dir_sync_failed" && !intendedCommitWithPreparedIndex) {
+      if (txRes.stage === "dir_sync_failed" && !intendedCommitWithJournal) {
         return {
           ok: false,
           stage: "journal_sync",
@@ -3331,7 +3451,7 @@ export async function runAtomicLockedPublishTransaction(opts: {
       return {
         ok: false,
         stage: "finalize",
-        ...(intendedCommitWithPreparedIndex ? { targetOid, recoveryPending: true } : {}),
+        ...(intendedCommitWithJournal ? { targetOid, recoveryPending: true } : {}),
         stderr: txRes.stderr,
       };
     }
@@ -3347,7 +3467,7 @@ export async function runAtomicLockedPublishTransaction(opts: {
           ok: false,
           stage: "index_install",
           targetOid,
-          ...(hasPreparedIndex ? { recoveryPending: true } : {}),
+          ...(intendedCommitWithJournal ? { recoveryPending: true } : {}),
           stderr: refRelease.stderr,
         };
       }
@@ -3367,7 +3487,7 @@ export async function runAtomicLockedPublishTransaction(opts: {
         ok: false,
         stage: "index_install",
         targetOid,
-        ...(hasPreparedIndex ? { recoveryPending: true } : {}),
+        ...(intendedCommitWithJournal ? { recoveryPending: true } : {}),
         stderr: err instanceof Error ? err.message : String(err),
       };
     }
@@ -3412,6 +3532,33 @@ export async function runAtomicLockedPublishTransaction(opts: {
           targetOid,
           recoveryPending: true,
           stderr: installRes.stderr,
+        };
+      }
+    } else if (intendedCommitWithJournal) {
+      try {
+        if (pathEntryExistsNoFollow(indexLockPath)) {
+          if (!doesIndexLockMatchOwner(indexLockPath, initialOwnerRecord)) {
+            return {
+              ok: false,
+              stage: "index_install",
+              targetOid,
+              recoveryPending: true,
+              stderr: "Pending sentinel index.lock did not match Ship publish owner record.",
+            };
+          }
+          unlinkSync(indexLockPath);
+          dirFsync(gitDir);
+        }
+        if (pathEntryExistsNoFollow(recoveryPath)) unlinkSync(recoveryPath);
+        if (pathEntryExistsNoFollow(ownerPath)) unlinkSync(ownerPath);
+        dirFsync(gitDir);
+      } catch (err) {
+        return {
+          ok: false,
+          stage: "index_install",
+          targetOid,
+          recoveryPending: true,
+          stderr: err instanceof Error ? err.message : String(err),
         };
       }
     }
