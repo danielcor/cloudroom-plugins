@@ -75,10 +75,10 @@ export interface FileFingerprintResult {
 }
 
 const S_IFMT_BIGINT = BigInt(fsConstants.S_IFMT);
-const EXEC_BITS_BIGINT = 0o111n;
+const OWNER_EXEC_BIT_BIGINT = 0o100n;
 
 function hasExecBit(mode: bigint): boolean {
-  return (mode & EXEC_BITS_BIGINT) !== 0n;
+  return (mode & OWNER_EXEC_BIT_BIGINT) !== 0n;
 }
 
 function matchesOpenedLeafIdentity(candidate: BigIntStats, opened: BigIntStats): boolean {

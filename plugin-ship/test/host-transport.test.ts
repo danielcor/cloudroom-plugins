@@ -363,33 +363,37 @@ describe("host transport validation, anchored fingerprinting, and strict fingerp
           },
         });
 
-        // Executable-bit drift during revalidation (0644 -> 0755 and 0755 -> 0644) fails closed with error:DIR_DRIFT
+        // Owner executable-bit rules (Git tracks S_IXUSR / 0o100): 0654 -> file:0, 0754 -> file:1, and mode transitions fail closed
         const chmodTarget = join(realdirPath, "chmod-drift.sh");
         await writeFile(chmodTarget, "#!/bin/sh\necho hi\n", "utf8");
-        await chmod(chmodTarget, 0o644);
+        await chmod(chmodTarget, 0o654);
+        expect((await computeFileFingerprint(repoDir, "realdir/chmod-drift.sh")).fingerprint).toMatch(
+          /^file:0:[0-9a-f]{64}$/u,
+        );
         chmodFh = await open(chmodTarget, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
-        const nonExecStat = await chmodFh.stat({ bigint: true });
-        await chmod(chmodTarget, 0o755);
-        expect(await verifyLiveLeafMatchesOpenedLinux(anchoredRealdir, "chmod-drift.sh", chmodFh, nonExecStat)).toEqual({
-          ok: false,
-          result: {
-            fingerprint: "error:DIR_DRIFT",
-            isDirectory: false,
-            isHardlink: false,
-            unreadableError: true,
-          },
-        });
-        const execStat = await chmodFh.stat({ bigint: true });
-        await chmod(chmodTarget, 0o644);
-        expect(await verifyLiveLeafMatchesOpenedLinux(anchoredRealdir, "chmod-drift.sh", chmodFh, execStat)).toEqual({
-          ok: false,
-          result: {
-            fingerprint: "error:DIR_DRIFT",
-            isDirectory: false,
-            isHardlink: false,
-            unreadableError: true,
-          },
-        });
+        for (const [fromMode, toMode] of [
+          [0o654, 0o754],
+          [0o754, 0o654],
+          [0o644, 0o755],
+          [0o755, 0o644],
+        ] as const) {
+          await chmod(chmodTarget, fromMode);
+          const beforeStat = await chmodFh.stat({ bigint: true });
+          await chmod(chmodTarget, toMode);
+          expect(await verifyLiveLeafMatchesOpenedLinux(anchoredRealdir, "chmod-drift.sh", chmodFh, beforeStat)).toEqual({
+            ok: false,
+            result: {
+              fingerprint: "error:DIR_DRIFT",
+              isDirectory: false,
+              isHardlink: false,
+              unreadableError: true,
+            },
+          });
+        }
+        await chmod(chmodTarget, 0o754);
+        expect((await computeFileFingerprint(repoDir, "realdir/chmod-drift.sh")).fingerprint).toMatch(
+          /^file:1:[0-9a-f]{64}$/u,
+        );
       } finally {
         if (chmodFh) await chmodFh.close().catch(() => undefined);
         if (spoofFh) await spoofFh.close().catch(() => undefined);
