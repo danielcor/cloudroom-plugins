@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import {
+  copyFile,
   lstat,
   mkdir,
   mkdtemp,
@@ -8,6 +9,7 @@ import {
   realpath,
   rm,
   symlink,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -32,7 +34,7 @@ const MAX_GITLINK_RECORD_BYTES = 65_536;
 const MAX_GITLINK_RECORDS = 50_000;
 const GIT_TIMEOUT_MS = 20_000;
 const GITLINK_PREFIX = Buffer.from("160000 ");
-const OID_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
+export const OID_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 const SUPPORTED_REMOTE_HELPERS = new Set(["http", "https", "ftp", "ftps", "ssh", "git", "file"]);
 const ALLOWED_URL_PROTOCOLS = new Set([
   "http:",
@@ -71,21 +73,33 @@ const STRIP_HOST_GIT_ENV_KEYS = new Set([
 ]);
 const GIT_CONFIG_INDEXED_RE = /^GIT_CONFIG_(?:KEY|VALUE)_/u;
 
-const stripGitOutputLineDelimiter = (s: string): string =>
+export const stripGitOutputLineDelimiter = (s: string): string =>
   process.platform === "win32" ? s.replace(/\r?\n$/u, "") : s.endsWith("\n") ? s.slice(0, -1) : s;
 
 const stripGitfileLineEndings = (s: string): string => s.replace(/[\r\n]+$/u, "");
 
-interface EffectiveGitEnvs {
+export interface EffectiveGitEnvs {
   childEnv: NodeJS.ProcessEnv;
   execGitEnv: NodeJS.ProcessEnv;
+}
+
+export interface ScratchGitDirOptions {
+  copyIndexPreservingMtime?: boolean;
+  indexSourcePath?: string;
+  tempObjectDir?: string;
+}
+
+export interface ScratchGitDirHandle {
+  scratchDir: string;
+  scratchEnv: NodeJS.ProcessEnv;
+  cleanup: () => Promise<void>;
 }
 
 function shouldStripGitEnvKey(key: string): boolean {
   return STRIP_HOST_GIT_ENV_KEYS.has(key) || GIT_CONFIG_INDEXED_RE.test(key) || key.startsWith("GIT_TRACE");
 }
 
-function buildEffectiveGitEnvs(callerEnv?: NodeJS.ProcessEnv): EffectiveGitEnvs {
+export function buildEffectiveGitEnvs(callerEnv?: NodeJS.ProcessEnv): EffectiveGitEnvs {
   const base: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(process.env)) {
     if (v === undefined || shouldStripGitEnvKey(k)) continue;
@@ -115,7 +129,7 @@ function buildEffectiveGitEnvs(callerEnv?: NodeJS.ProcessEnv): EffectiveGitEnvs 
   return { childEnv, execGitEnv };
 }
 
-async function assertSupportedGitVersion(cwd: string, envs: EffectiveGitEnvs): Promise<ExecResult | null> {
+export async function assertSupportedGitVersion(cwd: string, envs: EffectiveGitEnvs): Promise<ExecResult | null> {
   const versionRes = await defaultGitExec(cwd, ["--version"], { env: envs.execGitEnv });
   if (versionRes.errorCode !== undefined || versionRes.code !== 0) {
     return { ...versionRes, stdout: "" };
@@ -149,18 +163,27 @@ async function runSafeReadOnlyGit(
   });
 }
 
+function formatAlternateObjectDir(realObjDir: string): string {
+  if (/[:\\"]/u.test(realObjDir)) {
+    return `"${realObjDir.replace(/([\\"])/gu, "\\$1")}"`;
+  }
+  return realObjDir;
+}
+
 /**
- * Execute `git status` against a freshly created scratch `GIT_DIR` whose immutable `config`
- * contains only allowlisted format keys (zero filters, diff drivers, includes, or fsmonitor),
- * preventing concurrent branch switches or `.git/config` writes from enabling callbacks.
+ * Create a callback-free scratch `GIT_DIR` whose immutable `config` contains only
+ * allowlisted format keys (zero filters, diff drivers, includes, hooks, or fsmonitor),
+ * optionally isolating object writes to a temporary `GIT_OBJECT_DIRECTORY` and
+ * copying the index while preserving its floored whole-second mtime.
  */
-async function runStatusInScratchGitDir(
+export async function createScratchGitDir(
   repoRoot: string,
   gitDir: string,
   commonDir: string,
   headSha: string | null,
   envs: EffectiveGitEnvs,
-): Promise<ExecResult> {
+  opts: ScratchGitDirOptions = {},
+): Promise<ScratchGitDirHandle> {
   const cfgRes = await defaultGitExec(repoRoot, ["config", "--null", "--list"], { env: envs.execGitEnv });
   if (cfgRes.errorCode !== undefined || cfgRes.code !== 0) {
     throw new Error("git config audit failed inside checkout");
@@ -175,13 +198,20 @@ async function runStatusInScratchGitDir(
   }
 
   const isSha256 = safeCfg.get("extensions.objectformat")?.toLowerCase() === "sha256" || headSha?.length === 64;
-  const scratch = await mkdtemp(join(tmpdir(), "ship-host-status-"));
+  const scratchDir = await mkdtemp(join(tmpdir(), "ship-host-status-"));
   const scratchEnv: NodeJS.ProcessEnv = {
     ...envs.childEnv,
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: "/dev/null",
     GIT_CONFIG_SYSTEM: "/dev/null",
+    ...(opts.tempObjectDir
+      ? {
+          GIT_OBJECT_DIRECTORY: opts.tempObjectDir,
+          GIT_ALTERNATE_OBJECT_DIRECTORIES: formatAlternateObjectDir(join(commonDir, "objects")),
+        }
+      : {}),
   };
+
   try {
     const coreLines = [`[core]`, `\trepositoryformatversion = ${isSha256 ? "1" : "0"}`];
     const valueEntries: Array<[string, string]> = [];
@@ -196,57 +226,109 @@ async function runStatusInScratchGitDir(
     if (isSha256) {
       coreLines.push(`[extensions]`, `\tobjectformat = sha256`);
     }
-    const scratchConfig = join(scratch, "config");
+    const scratchConfig = join(scratchDir, "config");
     await writeFile(scratchConfig, `${coreLines.join("\n")}\n`, "utf8");
     for (const [key, val] of valueEntries) {
       const setRes = await runProcess(
         "git",
         ["config", "--file", scratchConfig, "--replace-all", "--", key, val],
-        { cwd: scratch, env: scratchEnv, timeoutMs: GIT_TIMEOUT_MS },
+        { cwd: scratchDir, env: scratchEnv, timeoutMs: GIT_TIMEOUT_MS },
       );
       if (setRes.errorCode !== undefined || setRes.code !== 0) {
         throw new Error(`git config scratch write failed for ${key}`);
       }
     }
     await writeFile(
-      join(scratch, "HEAD"),
+      join(scratchDir, "HEAD"),
       headSha !== null ? `${headSha}\n` : "ref: refs/heads/__ship_unborn__\n",
       "utf8",
     );
-    await mkdir(join(scratch, "refs"));
-    await symlink(join(commonDir, "objects"), join(scratch, "objects"));
+    await mkdir(join(scratchDir, "refs"));
+    await symlink(opts.tempObjectDir ?? join(commonDir, "objects"), join(scratchDir, "objects"));
 
-    const indexSrc = join(gitDir, "index");
-    if (await lstat(indexSrc).then(() => true, () => false)) {
-      await symlink(indexSrc, join(scratch, "index"));
+    const indexSrc = opts.indexSourcePath ?? join(gitDir, "index");
+    let indexStat: Awaited<ReturnType<typeof lstat>> | null = null;
+    try {
+      indexStat = await lstat(indexSrc);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw err;
+      }
     }
-    const gitDirEntries = await readdir(gitDir).catch(() => [] as string[]);
-    for (const entry of gitDirEntries) {
-      if (entry.startsWith("sharedindex.")) {
-        await symlink(join(gitDir, entry), join(scratch, entry));
+    if (indexStat !== null) {
+      if (opts.copyIndexPreservingMtime) {
+        if (indexStat.isSymbolicLink() || !indexStat.isFile()) {
+          throw new Error(`Refusing non-regular index path: ${indexSrc}`);
+        }
+        const destIdx = join(scratchDir, "index");
+        await copyFile(indexSrc, destIdx);
+        // Floor mtime to whole seconds of the source index so same-second, same-size edits remain racy after copy.
+        await utimes(destIdx, indexStat.atimeMs / 1000, Math.floor(indexStat.mtimeMs / 1000));
+      } else {
+        await symlink(indexSrc, join(scratchDir, "index"));
       }
     }
 
-    await mkdir(join(scratch, "info"));
+    const gitDirEntries = await readdir(gitDir).catch(() => [] as string[]);
+    for (const entry of gitDirEntries) {
+      if (entry.startsWith("sharedindex.")) {
+        const sharedPath = join(gitDir, entry);
+        const sharedSt = await lstat(sharedPath).catch(() => null);
+        if (sharedSt && !sharedSt.isSymbolicLink() && sharedSt.isFile()) {
+          const destShared = join(scratchDir, entry);
+          await copyFile(sharedPath, destShared);
+          await utimes(destShared, sharedSt.atimeMs / 1000, Math.floor(sharedSt.mtimeMs / 1000));
+        }
+      }
+    }
+
+    await mkdir(join(scratchDir, "info"));
     const excludeSrc = join(commonDir, "info", "exclude");
     if (await lstat(excludeSrc).then(() => true, () => false)) {
-      await symlink(excludeSrc, join(scratch, "info", "exclude"));
+      await symlink(excludeSrc, join(scratchDir, "info", "exclude"));
     }
     const sparseSrc = join(gitDir, "info", "sparse-checkout");
     if (await lstat(sparseSrc).then(() => true, () => false)) {
-      await symlink(sparseSrc, join(scratch, "info", "sparse-checkout"));
+      await symlink(sparseSrc, join(scratchDir, "info", "sparse-checkout"));
     }
     const attrSrc = join(commonDir, "info", "attributes");
     if (await lstat(attrSrc).then(() => true, () => false)) {
-      await symlink(attrSrc, join(scratch, "info", "attributes"));
+      await symlink(attrSrc, join(scratchDir, "info", "attributes"));
     }
 
+    return {
+      scratchDir,
+      scratchEnv,
+      cleanup: async () => {
+        await rm(scratchDir, { recursive: true, force: true });
+      },
+    };
+  } catch (err) {
+    await rm(scratchDir, { recursive: true, force: true });
+    throw err;
+  }
+}
+
+/**
+ * Execute `git status` against a freshly created scratch `GIT_DIR` whose immutable `config`
+ * contains only allowlisted format keys (zero filters, diff drivers, includes, or fsmonitor),
+ * preventing concurrent branch switches or `.git/config` writes from enabling callbacks.
+ */
+async function runStatusInScratchGitDir(
+  repoRoot: string,
+  gitDir: string,
+  commonDir: string,
+  headSha: string | null,
+  envs: EffectiveGitEnvs,
+): Promise<ExecResult> {
+  const scratch = await createScratchGitDir(repoRoot, gitDir, commonDir, headSha, envs);
+  try {
     return await runProcess(
       "git",
       [
         ...SAFE_GIT_FLAGS,
         "--git-dir",
-        scratch,
+        scratch.scratchDir,
         "--work-tree",
         repoRoot,
         "status",
@@ -258,12 +340,12 @@ async function runStatusInScratchGitDir(
       ],
       {
         cwd: repoRoot,
-        env: scratchEnv,
+        env: scratch.scratchEnv,
         timeoutMs: GIT_TIMEOUT_MS,
       },
     );
   } finally {
-    await rm(scratch, { recursive: true, force: true });
+    await scratch.cleanup();
   }
 }
 
@@ -591,7 +673,7 @@ async function validatePlainDirTarget(
   return { ok: true, dir: cur };
 }
 
-async function checkWorktreeDotGit(worktreeRoot: string): Promise<string | null> {
+export async function checkWorktreeDotGit(worktreeRoot: string): Promise<string | null> {
   const dotGitPath = join(worktreeRoot, ".git");
   try {
     const st = await lstat(dotGitPath);
