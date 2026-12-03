@@ -43,34 +43,28 @@ export function hasDisallowedUrlCredentials(rawUrl: string): boolean {
   return false;
 }
 
-/** Validate that a relative checkout path stays strictly inside the repository root without traversal or NULs. */
-export function isSafeCheckoutRelPath(rel: string): boolean {
-  if (!rel || rel.includes("\0") || /[\r\n]/u.test(rel)) return false;
-  if (rel.startsWith("/") || rel.startsWith("\\") || rel.endsWith("/") || rel.endsWith("\\") || /^[A-Za-z]:/u.test(rel)) {
-    return false;
+function parseRelativeSegments(rel: string, opts: { allowTrailingDirMarker?: boolean } = {}): string[] | null {
+  if (!rel || rel.includes("\0") || /[\r\n]/u.test(rel) || rel.includes("\\") || /^[A-Za-z]:/u.test(rel)) {
+    return null;
   }
-  const rawSegs = rel.split(/[\\/]/u);
-  if (rawSegs.some((seg) => seg === "" || seg === "." || seg === "..")) return false;
-  const norm = normalizePathForCheck(rel);
-  return norm !== "" && norm !== "." && norm !== ".." && !norm.startsWith("../");
-}
-
-function parseRelativeSegments(rel: string): string[] | null {
-  const cleanRel = rel.replace(/\/+$/u, "");
-  if (
-    !cleanRel ||
-    cleanRel.includes("\0") ||
-    cleanRel.startsWith("/") ||
-    cleanRel.includes("\\") ||
-    /^[A-Za-z]:/u.test(cleanRel)
-  ) {
+  const cleanRel = opts.allowTrailingDirMarker && rel.endsWith("/") ? rel.slice(0, -1) : rel;
+  if (!cleanRel || cleanRel.startsWith("/") || cleanRel.endsWith("/")) {
     return null;
   }
   const segs = cleanRel.split("/");
   if (segs.some((seg) => seg === "" || seg === "." || seg === "..")) {
     return null;
   }
+  const norm = normalizePathForCheck(cleanRel, false);
+  if (norm === "" || norm === "." || norm === ".." || norm.startsWith("../")) {
+    return null;
+  }
   return segs;
+}
+
+/** Validate that a relative checkout path stays strictly inside the repository root without traversal or NULs. */
+export function isSafeCheckoutRelPath(rel: string): boolean {
+  return parseRelativeSegments(rel, { allowTrailingDirMarker: false }) !== null;
 }
 
 export interface FileFingerprintResult {
@@ -81,11 +75,45 @@ export interface FileFingerprintResult {
 }
 
 type AnchoredParentWalkResult =
-  | { kind: "ok"; parentHandle: Awaited<ReturnType<typeof open>> }
+  | { kind: "ok"; parentHandle: Awaited<ReturnType<typeof open>>; expectedParentPath: string }
   | { kind: "missing_parent" }
   | { kind: "non_dir_parent" }
   | { kind: "symlink_parent" }
+  | { kind: "dir_drift" }
   | { kind: "error"; code: string };
+
+function joinCanonicalPosixPath(cleanTopRoot: string, segs: readonly string[]): string {
+  if (segs.length === 0) return cleanTopRoot;
+  return cleanTopRoot === "/" ? `/${segs.join("/")}` : `${cleanTopRoot}/${segs.join("/")}`;
+}
+
+async function verifyFdPathMatches(
+  fd: number,
+  expectedPath: string,
+): Promise<"ok" | "drift" | { error: string }> {
+  try {
+    const actualBuf = await readlink(`/proc/self/fd/${fd}`, { encoding: "buffer" });
+    return actualBuf.equals(Buffer.from(expectedPath, "utf8")) ? "ok" : "drift";
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    return { error: code ?? "ERR" };
+  }
+}
+
+async function verifyExpectedFdPaths(
+  checks: ReadonlyArray<readonly [fd: number, expectedPath: string]>,
+): Promise<FileFingerprintResult | null> {
+  for (const [fd, expectedPath] of checks) {
+    const check = await verifyFdPathMatches(fd, expectedPath);
+    if (check === "drift") {
+      return { fingerprint: "error:DIR_DRIFT", isDirectory: false, isHardlink: false, unreadableError: true };
+    }
+    if (check !== "ok") {
+      return { fingerprint: `error:${check.error}`, isDirectory: false, isHardlink: false, unreadableError: true };
+    }
+  }
+  return null;
+}
 
 async function openAnchoredRootDirLinux(topRoot: string): Promise<AnchoredParentWalkResult> {
   if (!topRoot.startsWith("/") || topRoot.includes("\0")) {
@@ -130,19 +158,17 @@ async function openAnchoredRootDirLinux(topRoot: string): Promise<AnchoredParent
     }
   }
 
-  try {
-    const resolvedRoot = await readlink(`/proc/self/fd/${curDir.fd}`);
-    if (resolvedRoot !== cleanTopRoot) {
-      await curDir.close().catch(() => undefined);
-      return { kind: "symlink_parent" };
-    }
-  } catch (err) {
+  const rootCheck = await verifyFdPathMatches(curDir.fd, cleanTopRoot);
+  if (rootCheck === "drift") {
     await curDir.close().catch(() => undefined);
-    const code = (err as NodeJS.ErrnoException).code;
-    return { kind: "error", code: code ?? "ERR" };
+    return { kind: "symlink_parent" };
+  }
+  if (rootCheck !== "ok") {
+    await curDir.close().catch(() => undefined);
+    return { kind: "error", code: rootCheck.error };
   }
 
-  return { kind: "ok", parentHandle: curDir };
+  return { kind: "ok", parentHandle: curDir, expectedParentPath: cleanTopRoot };
 }
 
 async function walkAnchoredParentDirsLinux(
@@ -155,7 +181,9 @@ async function walkAnchoredParentDirsLinux(
   }
   let curDir = rootOpen.parentHandle;
 
-  for (const seg of parentSegs) {
+  for (let i = 0; i < parentSegs.length; i += 1) {
+    const seg = parentSegs[i]!;
+    const expectedCurPath = joinCanonicalPosixPath(rootOpen.expectedParentPath, parentSegs.slice(0, i));
     const segPath = `/proc/self/fd/${curDir.fd}/${seg}`;
     try {
       const nextDir = await open(segPath, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
@@ -164,25 +192,55 @@ async function walkAnchoredParentDirsLinux(
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === "ENOTDIR") {
+        const preCheck = await verifyFdPathMatches(curDir.fd, expectedCurPath);
+        if (preCheck !== "ok") {
+          await curDir.close().catch(() => undefined);
+          return preCheck === "drift" ? { kind: "dir_drift" } : { kind: "error", code: preCheck.error };
+        }
         try {
           const st = await lstat(segPath);
+          if (st.isSymbolicLink()) {
+            await curDir.close().catch(() => undefined);
+            return { kind: "symlink_parent" };
+          }
+          if (st.isDirectory()) {
+            await curDir.close().catch(() => undefined);
+            return { kind: "error", code: "ENOTDIR" };
+          }
+          const postCheck = await verifyFdPathMatches(curDir.fd, expectedCurPath);
           await curDir.close().catch(() => undefined);
-          if (st.isSymbolicLink()) return { kind: "symlink_parent" };
-          return st.isDirectory() ? { kind: "error", code: "ENOTDIR" } : { kind: "non_dir_parent" };
+          if (postCheck === "drift") return { kind: "dir_drift" };
+          if (postCheck !== "ok") return { kind: "error", code: postCheck.error };
+          return { kind: "non_dir_parent" };
         } catch (lstatErr) {
           await curDir.close().catch(() => undefined);
           const lstatCode = (lstatErr as NodeJS.ErrnoException).code;
           return { kind: "error", code: lstatCode ?? "ENOTDIR" };
         }
       }
+      if (code === "ENOENT") {
+        const check = await verifyFdPathMatches(curDir.fd, expectedCurPath);
+        await curDir.close().catch(() => undefined);
+        if (check === "drift") return { kind: "dir_drift" };
+        if (check !== "ok") return { kind: "error", code: check.error };
+        return { kind: "missing_parent" };
+      }
       await curDir.close().catch(() => undefined);
-      if (code === "ENOENT") return { kind: "missing_parent" };
       if (code === "ELOOP") return { kind: "symlink_parent" };
       return { kind: "error", code: code ?? "ERR" };
     }
   }
 
-  return { kind: "ok", parentHandle: curDir };
+  const expectedParentPath = joinCanonicalPosixPath(rootOpen.expectedParentPath, parentSegs);
+  if (parentSegs.length > 0) {
+    const finalCheck = await verifyFdPathMatches(curDir.fd, expectedParentPath);
+    if (finalCheck !== "ok") {
+      await curDir.close().catch(() => undefined);
+      return finalCheck === "drift" ? { kind: "dir_drift" } : { kind: "error", code: finalCheck.error };
+    }
+  }
+
+  return { kind: "ok", parentHandle: curDir, expectedParentPath };
 }
 
 /** Return true if `topRoot` or any parent directory segment contains a symlink or non-directory (fails closed off Linux). */
@@ -195,7 +253,7 @@ export async function hasSymlinkParentSegment(
   if (platform !== "linux") {
     return true;
   }
-  const segs = parseRelativeSegments(rel);
+  const segs = parseRelativeSegments(rel, { allowTrailingDirMarker: true });
   if (!segs) {
     return true;
   }
@@ -235,6 +293,95 @@ async function fingerprintOpenFileHandle(
 }
 
 /**
+ * Fingerprint a leaf beneath an already-opened, root-verified Linux directory handle while failing closed
+ * if either the parent directory or opened leaf descriptor drifts away from its expected canonical path.
+ */
+export async function fingerprintAnchoredLeafLinux(
+  parentHandle: Awaited<ReturnType<typeof open>>,
+  expectedParentPath: string,
+  leaf: string,
+): Promise<FileFingerprintResult> {
+  const preOpenDrift = await verifyExpectedFdPaths([[parentHandle.fd, expectedParentPath]]);
+  if (preOpenDrift) return preOpenDrift;
+
+  const expectedLeafPath = joinCanonicalPosixPath(expectedParentPath, [leaf]);
+  const leafPath = `/proc/self/fd/${parentHandle.fd}/${leaf}`;
+  let fh: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    fh = await open(leafPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | (fsConstants.O_NONBLOCK ?? 0));
+    const postOpenDrift = await verifyExpectedFdPaths([
+      [parentHandle.fd, expectedParentPath],
+      [fh.fd, expectedLeafPath],
+    ]);
+    if (postOpenDrift) return postOpenDrift;
+
+    const result = await fingerprintOpenFileHandle(fh);
+    const postReadDrift = await verifyExpectedFdPaths([
+      [parentHandle.fd, expectedParentPath],
+      [fh.fd, expectedLeafPath],
+    ]);
+    if (postReadDrift) return postReadDrift;
+    return result;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      const driftErr = await verifyExpectedFdPaths([[parentHandle.fd, expectedParentPath]]);
+      if (driftErr) return driftErr;
+      return { fingerprint: "deleted", isDirectory: false, isHardlink: false, unreadableError: false };
+    }
+    if (code === "ELOOP") {
+      const preReadlinkDrift = await verifyExpectedFdPaths([[parentHandle.fd, expectedParentPath]]);
+      if (preReadlinkDrift) return preReadlinkDrift;
+      try {
+        const target = await readlink(leafPath, { encoding: "buffer" });
+        const postReadlinkDrift = await verifyExpectedFdPaths([[parentHandle.fd, expectedParentPath]]);
+        if (postReadlinkDrift) return postReadlinkDrift;
+        const hex = createHash("sha256").update(target).digest("hex");
+        return { fingerprint: `symlink:${hex}`, isDirectory: false, isHardlink: false, unreadableError: false };
+      } catch {
+        const catchDrift = await verifyExpectedFdPaths([[parentHandle.fd, expectedParentPath]]);
+        if (catchDrift) return catchDrift;
+        return { fingerprint: "error:READLINK", isDirectory: false, isHardlink: false, unreadableError: true };
+      }
+    }
+    if (code === "EISDIR") {
+      const preLstatDrift = await verifyExpectedFdPaths([[parentHandle.fd, expectedParentPath]]);
+      if (preLstatDrift) return preLstatDrift;
+      try {
+        const st = await lstat(leafPath);
+        const postLstatDrift = await verifyExpectedFdPaths([[parentHandle.fd, expectedParentPath]]);
+        if (postLstatDrift) return postLstatDrift;
+        return st.isDirectory()
+          ? { fingerprint: `dir:${st.ino}`, isDirectory: true, isHardlink: false, unreadableError: false }
+          : { fingerprint: "error:EISDIR", isDirectory: false, isHardlink: false, unreadableError: true };
+      } catch (dirErr) {
+        const catchDrift = await verifyExpectedFdPaths([[parentHandle.fd, expectedParentPath]]);
+        if (catchDrift) return catchDrift;
+        const dCode = (dirErr as NodeJS.ErrnoException).code;
+        return {
+          fingerprint: `error:${dCode ?? "EISDIR"}`,
+          isDirectory: false,
+          isHardlink: false,
+          unreadableError: true,
+        };
+      }
+    }
+    const errDrift = await verifyExpectedFdPaths([[parentHandle.fd, expectedParentPath]]);
+    if (errDrift) return errDrift;
+    return {
+      fingerprint: `error:${code ?? "ERR"}`,
+      isDirectory: false,
+      isHardlink: false,
+      unreadableError: true,
+    };
+  } finally {
+    if (fh) {
+      await fh.close().catch(() => undefined);
+    }
+  }
+}
+
+/**
  * Compute an anchored component-by-component `O_NOFOLLOW` hash/type fingerprint for a single
  * working-tree path (verifying `topRoot` and all ancestors on Linux; fails closed off Linux).
  */
@@ -248,7 +395,7 @@ export async function computeFileFingerprint(
     return { fingerprint: "error:UNSUPPORTED_PLATFORM", isDirectory: false, isHardlink: false, unreadableError: true };
   }
 
-  const segs = parseRelativeSegments(rel);
+  const segs = parseRelativeSegments(rel, { allowTrailingDirMarker: true });
   if (!segs) {
     return { fingerprint: "invalid", isDirectory: false, isHardlink: false, unreadableError: true };
   }
@@ -260,57 +407,15 @@ export async function computeFileFingerprint(
   if (walked.kind === "symlink_parent") {
     return { fingerprint: "symlink_parent", isDirectory: false, isHardlink: false, unreadableError: true };
   }
+  if (walked.kind === "dir_drift") {
+    return { fingerprint: "error:DIR_DRIFT", isDirectory: false, isHardlink: false, unreadableError: true };
+  }
   if (walked.kind === "error") {
     return { fingerprint: `error:${walked.code}`, isDirectory: false, isHardlink: false, unreadableError: true };
   }
 
   try {
-    const leafPath = `/proc/self/fd/${walked.parentHandle.fd}/${segs[segs.length - 1]!}`;
-    let fh: Awaited<ReturnType<typeof open>> | null = null;
-    try {
-      fh = await open(leafPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | (fsConstants.O_NONBLOCK ?? 0));
-      return await fingerprintOpenFileHandle(fh);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" || code === "ENOTDIR") {
-        return { fingerprint: "deleted", isDirectory: false, isHardlink: false, unreadableError: false };
-      }
-      if (code === "ELOOP") {
-        try {
-          const target = await readlink(leafPath);
-          const hex = createHash("sha256").update(target, "utf8").digest("hex");
-          return { fingerprint: `symlink:${hex}`, isDirectory: false, isHardlink: false, unreadableError: false };
-        } catch {
-          return { fingerprint: "error:READLINK", isDirectory: false, isHardlink: false, unreadableError: true };
-        }
-      }
-      if (code === "EISDIR") {
-        try {
-          const st = await lstat(leafPath);
-          return st.isDirectory()
-            ? { fingerprint: `dir:${st.ino}`, isDirectory: true, isHardlink: false, unreadableError: false }
-            : { fingerprint: "error:EISDIR", isDirectory: false, isHardlink: false, unreadableError: true };
-        } catch (dirErr) {
-          const dCode = (dirErr as NodeJS.ErrnoException).code;
-          return {
-            fingerprint: `error:${dCode ?? "EISDIR"}`,
-            isDirectory: false,
-            isHardlink: false,
-            unreadableError: true,
-          };
-        }
-      }
-      return {
-        fingerprint: `error:${code ?? "ERR"}`,
-        isDirectory: false,
-        isHardlink: false,
-        unreadableError: true,
-      };
-    } finally {
-      if (fh) {
-        await fh.close().catch(() => undefined);
-      }
-    }
+    return await fingerprintAnchoredLeafLinux(walked.parentHandle, walked.expectedParentPath, segs[segs.length - 1]!);
   } finally {
     await walked.parentHandle.close().catch(() => undefined);
   }
@@ -416,6 +521,52 @@ export function isAllowlistedTransportConfigKey(key: string): boolean {
   );
 }
 
+function escapeGitSubsection(subsection: string): string {
+  return subsection.replace(/\\/gu, "\\\\").replace(/"/gu, '\\"');
+}
+
+function escapeGitConfigValue(value: string): string {
+  let out = "";
+  for (const ch of value) {
+    if (ch === "\\") out += "\\\\";
+    else if (ch === '"') out += '\\"';
+    else if (ch === "\n") out += "\\n";
+    else if (ch === "\t") out += "\\t";
+    else if (ch === "\b") out += "\\b";
+    else out += ch;
+  }
+  return out;
+}
+
+/**
+ * Serialize a single Git config entry into an isolated section block, preserving exact entry order
+ * and valueless booleans without exposing values on command-line arguments.
+ */
+export function serializeGitConfigEntry(entry: { key: string; value: string | null }): string {
+  if (entry.key.includes("\0") || (entry.value !== null && entry.value.includes("\0"))) {
+    throw new Error("Invalid transport Git config entry.");
+  }
+  const firstDot = entry.key.indexOf(".");
+  const lastDot = entry.key.lastIndexOf(".");
+  if (firstDot <= 0 || lastDot >= entry.key.length - 1) {
+    throw new Error("Invalid transport Git config entry.");
+  }
+  const section = entry.key.slice(0, firstDot);
+  const variable = entry.key.slice(lastDot + 1);
+  const subsection = firstDot === lastDot ? null : entry.key.slice(firstDot + 1, lastDot);
+  if (!/^[A-Za-z0-9-]+$/u.test(section) || !/^[A-Za-z][A-Za-z0-9-]*$/u.test(variable)) {
+    throw new Error("Invalid transport Git config entry.");
+  }
+  if (subsection !== null && (subsection.includes("\n") || subsection.includes("\0"))) {
+    throw new Error("Invalid transport Git config entry.");
+  }
+  const header = subsection === null ? `[${section}]` : `[${section} "${escapeGitSubsection(subsection)}"]`;
+  if (entry.value === null) {
+    return `${header}\n\t${variable}\n`;
+  }
+  return `${header}\n\t${variable} = "${escapeGitConfigValue(entry.value)}"\n`;
+}
+
 export function validateConfigStdoutHasNoUrlRewrite(
   cfgStdout: string,
   getUrlStdout: string,
@@ -445,14 +596,25 @@ export function validateConfigStdoutHasNoUrlRewrite(
       const nl = kv.indexOf("\n");
       const key = nl === -1 ? kv : kv.slice(0, nl);
       const value = nl === -1 ? null : kv.slice(nl + 1);
+      const firstDot = key.indexOf(".");
+      const lastDot = key.lastIndexOf(".");
+      if (firstDot <= 0 || lastDot >= key.length - 1) {
+        return { ok: false, reason: "Malformed scoped Git configuration output." };
+      }
       entries.push({ scope, key, value });
-      const match = /^url\.(.*)\.(insteadof|pushinsteadof)$/iu.exec(key);
-      if (!match) continue;
+      const section = key.slice(0, firstDot).toLowerCase();
+      const variable = key.slice(lastDot + 1).toLowerCase();
+      if (section !== "url" || (variable !== "insteadof" && variable !== "pushinsteadof")) {
+        continue;
+      }
+      if (firstDot === lastDot) {
+        return { ok: false, reason: "Invalid Git URL rewrite rule." };
+      }
       if (value === null) {
         return { ok: false, reason: "Invalid valueless Git URL rewrite rule." };
       }
-      const rule: UrlRewriteRule = { base: match[1]!, prefix: value };
-      if (match[2]!.toLowerCase() === "insteadof") {
+      const rule: UrlRewriteRule = { base: key.slice(firstDot + 1, lastDot), prefix: value };
+      if (variable === "insteadof") {
         insteadOfRules.push(rule);
       } else {
         pushInsteadOfRules.push(rule);
@@ -529,7 +691,6 @@ export async function createValidatedTransportGitDir(opts: {
     ) || opts.headOid?.length === 64;
   const zeroOid = "0".repeat(isSha256 ? 64 : 40);
 
-  const transportGitDir = await mkdtemp(join(tmpdir(), "ship-transport-"));
   const transportEnv: NodeJS.ProcessEnv = {
     ...opts.envs.childEnv,
     GIT_CONFIG_NOSYSTEM: "1",
@@ -537,8 +698,8 @@ export async function createValidatedTransportGitDir(opts: {
     GIT_CONFIG_SYSTEM: "/dev/null",
   };
 
+  let transportGitDir: string | null = null;
   try {
-    const configPath = join(transportGitDir, "config");
     const coreLines = [
       "[core]",
       `\trepositoryformatversion = ${isSha256 ? 1 : 0}`,
@@ -548,43 +709,37 @@ export async function createValidatedTransportGitDir(opts: {
     if (isSha256) {
       coreLines.push("[extensions]", "\tobjectformat = sha256");
     }
+    const serializedEntries = validated.entries
+      .filter((entry) => TRUSTED_HOST_CONFIG_SCOPES.has(entry.scope) && isAllowlistedTransportConfigKey(entry.key))
+      .map((entry) => serializeGitConfigEntry(entry));
+    const fullConfig = `${coreLines.join("\n")}\n${serializedEntries.join("")}`;
+
+    const createdDir = await mkdtemp(join(tmpdir(), "ship-transport-"));
+    transportGitDir = createdDir;
+    const configPath = join(createdDir, "config");
     await Promise.all([
-      mkdir(join(transportGitDir, "refs")),
-      writeFile(join(transportGitDir, "HEAD"), `${opts.headOid ?? zeroOid}\n`, "utf8"),
-      writeFile(configPath, `${coreLines.join("\n")}\n`, { encoding: "utf8", mode: 0o600 }),
+      mkdir(join(createdDir, "refs")),
+      writeFile(join(createdDir, "HEAD"), `${opts.headOid ?? zeroOid}\n`, { encoding: "utf8", flag: "wx" }),
+      writeFile(configPath, fullConfig, { encoding: "utf8", mode: 0o600, flag: "wx" }),
     ]);
 
     const objectsTarget = join(opts.commonDir, "objects");
-    await symlink(objectsTarget, join(transportGitDir, "objects"));
-
-    for (const entry of validated.entries) {
-      if (!TRUSTED_HOST_CONFIG_SCOPES.has(entry.scope)) continue;
-      if (!isAllowlistedTransportConfigKey(entry.key)) continue;
-      if (entry.key.includes("\0") || (entry.value !== null && entry.value.includes("\0"))) {
-        throw new Error(`Invalid NUL byte in transport config key: ${entry.key}`);
-      }
-      const addRes = await runProcess(
-        "git",
-        ["config", "--file", configPath, "--add", "--", entry.key, entry.value ?? "true"],
-        { cwd: transportGitDir, env: transportEnv, timeoutMs: GIT_TIMEOUT_MS },
-      );
-      if (addRes.errorCode !== undefined || addRes.code !== 0) {
-        throw new Error(`Failed to write immutable transport config key: ${entry.key}`);
-      }
-    }
+    await symlink(objectsTarget, join(createdDir, "objects"));
 
     return {
       ok: true,
       transport: {
-        transportGitDir,
+        transportGitDir: createdDir,
         transportEnv,
         cleanup: async () => {
-          await rm(transportGitDir, { recursive: true, force: true });
+          await rm(createdDir, { recursive: true, force: true });
         },
       },
     };
   } catch (err) {
-    await rm(transportGitDir, { recursive: true, force: true });
+    if (transportGitDir !== null) {
+      await rm(transportGitDir, { recursive: true, force: true }).catch(() => undefined);
+    }
     return { ok: false, reason: err instanceof Error ? err.message : String(err) };
   }
 }

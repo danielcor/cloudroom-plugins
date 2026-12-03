@@ -1,5 +1,7 @@
 import { execFile } from "node:child_process";
-import { access, chmod, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
+import { access, chmod, link, mkdir, mkdtemp, open, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -10,6 +12,7 @@ import { isValidFileFingerprint, runPreflight, type PreflightInput } from "../sr
 import {
   computeFileFingerprint,
   createValidatedTransportGitDir,
+  fingerprintAnchoredLeafLinux,
   hasDisallowedUrlCredentials,
   hasSymlinkParentSegment,
   isSafeCheckoutRelPath,
@@ -17,6 +20,7 @@ import {
   queryPushUrls,
   readAndValidateEndpointConfig,
   resolveApprovedPushBaseSha,
+  serializeGitConfigEntry,
   validateConfigStdoutHasNoUrlRewrite,
 } from "../src/publish/host-transport.js";
 import type { ExecResult } from "../src/safety/git-exec.js";
@@ -88,7 +92,22 @@ describe("host transport validation, anchored fingerprinting, and strict fingerp
 
     expect(isSafeCheckoutRelPath("src/index.ts")).toBe(true);
     expect(isSafeCheckoutRelPath("__proto__")).toBe(true);
-    for (const badPath of ["", "/abs.ts", "\\win.ts", "dir/", "dir\\", "../escape.ts", "a/../b.ts", "./a.ts", "C:a.ts", "a\0b", "a\nb"]) {
+    for (const badPath of [
+      "",
+      "/abs.ts",
+      "\\win.ts",
+      "a\\b",
+      "dir/",
+      "dir//",
+      "dir\\",
+      "../escape.ts",
+      "a/../b.ts",
+      "./a.ts",
+      "C:a.ts",
+      "a\0b",
+      "a\nb",
+      "a\rb",
+    ]) {
       expect(isSafeCheckoutRelPath(badPath)).toBe(false);
     }
 
@@ -99,96 +118,157 @@ describe("host transport validation, anchored fingerprinting, and strict fingerp
     expect(parseLsRemoteHeadSha(`${"c".repeat(40)}\trefs/tags/v1\n`, "main")).toBeNull();
   });
 
-  it("computes anchored O_NOFOLLOW fingerprints across file types, rejects symlinked roots/ancestors, and fails closed off Linux", async () => {
-    const base = await mkdtemp(join(tmpdir(), "ship-tr-fp-"));
+  it("fails closed off Linux for computeFileFingerprint and hasSymlinkParentSegment", async () => {
+    const base = await mkdtemp(join(tmpdir(), "ship-tr-nonlinux-"));
     dirs.push(base);
-    const repoDir = join(base, "repo");
-    const symRepo = join(base, "sym-repo");
-    await writeFile(join(base, "outside.txt"), "outside secret\n", "utf8");
-    await mkdir(join(repoDir, "realdir"), { recursive: true });
-    await writeFile(join(repoDir, "realdir", "plain.txt"), "hello\n", "utf8");
-    await writeFile(join(repoDir, "realdir", "run.sh"), "#!/bin/sh\necho ok\n", "utf8");
-    await chmod(join(repoDir, "realdir", "run.sh"), 0o755);
-    await link(join(repoDir, "realdir", "plain.txt"), join(repoDir, "realdir", "hardlink.txt"));
-    await symlink("plain.txt", join(repoDir, "realdir", "sym.txt"));
-    await symlink("missing-target", join(repoDir, "realdir", "dangling.txt"));
-    await symlink(base, join(repoDir, "symdir"));
-    await symlink(join(base, "missing-dir"), join(repoDir, "danglingdir"));
-    await writeFile(join(repoDir, "file-as-dir"), "not a dir\n", "utf8");
-    await symlink(repoDir, symRepo);
+    for (const platform of ["darwin", "win32"] as const) {
+      expect(await computeFileFingerprint(base, "plain.txt", { platform })).toEqual({
+        fingerprint: "error:UNSUPPORTED_PLATFORM",
+        isDirectory: false,
+        isHardlink: false,
+        unreadableError: true,
+      });
+      expect(await hasSymlinkParentSegment(base, "plain.txt", { platform })).toBe(true);
+    }
+  });
 
-    const plainFp = await computeFileFingerprint(repoDir, "realdir/plain.txt");
-    expect(plainFp).toMatchObject({ isDirectory: false, isHardlink: true, unreadableError: false });
-    expect(plainFp.fingerprint).toMatch(/^file:0:[0-9a-f]{64}$/u);
+  it.runIf(process.platform === "linux")(
+    "computes anchored O_NOFOLLOW fingerprints across file types, raw symlink bytes, and directory drift",
+    async () => {
+      const base = await mkdtemp(join(tmpdir(), "ship-tr-fp-"));
+      dirs.push(base);
+      const repoDir = join(base, "repo");
+      const symRepo = join(base, "sym-repo");
+      await writeFile(join(base, "outside.txt"), "outside secret\n", "utf8");
+      await mkdir(join(repoDir, "realdir"), { recursive: true });
+      await writeFile(join(repoDir, "realdir", "plain.txt"), "hello\n", "utf8");
+      await writeFile(join(repoDir, "realdir", "run.sh"), "#!/bin/sh\necho ok\n", "utf8");
+      await chmod(join(repoDir, "realdir", "run.sh"), 0o755);
+      await link(join(repoDir, "realdir", "plain.txt"), join(repoDir, "realdir", "hardlink.txt"));
+      await symlink("plain.txt", join(repoDir, "realdir", "sym.txt"));
+      await symlink("missing-target", join(repoDir, "realdir", "dangling.txt"));
+      const rawBytesA = Buffer.from([0x61, 0xfe, 0x62]);
+      const rawBytesB = Buffer.from([0x61, 0xff, 0x62]);
+      await symlink(rawBytesA, join(repoDir, "realdir", "raw-a.link"));
+      await symlink(rawBytesB, join(repoDir, "realdir", "raw-b.link"));
+      await symlink(base, join(repoDir, "symdir"));
+      await symlink(join(base, "missing-dir"), join(repoDir, "danglingdir"));
+      await writeFile(join(repoDir, "file-as-dir"), "not a dir\n", "utf8");
+      await symlink(repoDir, symRepo);
 
-    const execFp = await computeFileFingerprint(repoDir, "realdir/run.sh");
-    expect(execFp).toMatchObject({ isDirectory: false, isHardlink: false, unreadableError: false });
-    expect(execFp.fingerprint).toMatch(/^file:1:[0-9a-f]{64}$/u);
+      const plainFp = await computeFileFingerprint(repoDir, "realdir/plain.txt");
+      expect(plainFp).toMatchObject({ isDirectory: false, isHardlink: true, unreadableError: false });
+      expect(plainFp.fingerprint).toMatch(/^file:0:[0-9a-f]{64}$/u);
 
-    const symFp = await computeFileFingerprint(repoDir, "realdir/sym.txt");
-    expect(symFp).toMatchObject({ isDirectory: false, isHardlink: false, unreadableError: false });
-    expect(symFp.fingerprint).toMatch(/^symlink:[0-9a-f]{64}$/u);
+      const execFp = await computeFileFingerprint(repoDir, "realdir/run.sh");
+      expect(execFp).toMatchObject({ isDirectory: false, isHardlink: false, unreadableError: false });
+      expect(execFp.fingerprint).toMatch(/^file:1:[0-9a-f]{64}$/u);
 
-    const danglingFp = await computeFileFingerprint(repoDir, "realdir/dangling.txt");
-    expect(danglingFp).toMatchObject({ isDirectory: false, isHardlink: false, unreadableError: false });
-    expect(danglingFp.fingerprint).toMatch(/^symlink:[0-9a-f]{64}$/u);
+      const symFp = await computeFileFingerprint(repoDir, "realdir/sym.txt");
+      expect(symFp).toMatchObject({ isDirectory: false, isHardlink: false, unreadableError: false });
+      expect(symFp.fingerprint).toMatch(/^symlink:[0-9a-f]{64}$/u);
 
-    const dirFp = await computeFileFingerprint(repoDir, "realdir");
-    expect(dirFp.isDirectory).toBe(true);
-    expect(dirFp.unreadableError).toBe(false);
-    expect(dirFp.fingerprint).toMatch(/^dir:\d+$/u);
+      const danglingFp = await computeFileFingerprint(repoDir, "realdir/dangling.txt");
+      expect(danglingFp).toMatchObject({ isDirectory: false, isHardlink: false, unreadableError: false });
+      expect(danglingFp.fingerprint).toMatch(/^symlink:[0-9a-f]{64}$/u);
 
-    for (const absentPath of ["realdir/absent.txt", "no-such-dir/absent.txt", "file-as-dir/child.txt"]) {
-      expect(await computeFileFingerprint(repoDir, absentPath)).toEqual({
-        fingerprint: "deleted",
+      const rawAFp = await computeFileFingerprint(repoDir, "realdir/raw-a.link");
+      const rawBFp = await computeFileFingerprint(repoDir, "realdir/raw-b.link");
+      expect(rawAFp).toEqual({
+        fingerprint: `symlink:${createHash("sha256").update(rawBytesA).digest("hex")}`,
         isDirectory: false,
         isHardlink: false,
         unreadableError: false,
       });
-    }
+      expect(rawBFp).toEqual({
+        fingerprint: `symlink:${createHash("sha256").update(rawBytesB).digest("hex")}`,
+        isDirectory: false,
+        isHardlink: false,
+        unreadableError: false,
+      });
+      expect(rawAFp.fingerprint).not.toBe(rawBFp.fingerprint);
 
-    expect(await computeFileFingerprint(repoDir, "symdir/outside.txt")).toEqual({
-      fingerprint: "symlink_parent",
-      isDirectory: false,
-      isHardlink: false,
-      unreadableError: true,
-    });
-    expect(await computeFileFingerprint(repoDir, "danglingdir/child.txt")).toEqual({
-      fingerprint: "symlink_parent",
-      isDirectory: false,
-      isHardlink: false,
-      unreadableError: true,
-    });
-    expect(await computeFileFingerprint(symRepo, "realdir/plain.txt")).toEqual({
-      fingerprint: "symlink_parent",
-      isDirectory: false,
-      isHardlink: false,
-      unreadableError: true,
-    });
+      const dirFp = await computeFileFingerprint(repoDir, "realdir");
+      expect(dirFp.isDirectory).toBe(true);
+      expect(dirFp.unreadableError).toBe(false);
+      expect(dirFp.fingerprint).toMatch(/^dir:\d+$/u);
+      expect(await computeFileFingerprint(repoDir, "realdir/")).toEqual(dirFp);
 
-    expect(await hasSymlinkParentSegment(repoDir, "realdir/plain.txt")).toBe(false);
-    expect(await hasSymlinkParentSegment(repoDir, "no-such-dir/absent.txt")).toBe(false);
-    expect(await hasSymlinkParentSegment(repoDir, "symdir/outside.txt")).toBe(true);
-    expect(await hasSymlinkParentSegment(repoDir, "file-as-dir/child.txt")).toBe(true);
-    expect(await hasSymlinkParentSegment(symRepo, "plain.txt")).toBe(true);
-    expect(await hasSymlinkParentSegment(join(base, "missing-repo-root"), "plain.txt")).toBe(true);
-    expect(await hasSymlinkParentSegment(repoDir, "../escape.txt")).toBe(true);
+      for (const absentPath of ["realdir/absent.txt", "no-such-dir/absent.txt", "file-as-dir/child.txt"]) {
+        expect(await computeFileFingerprint(repoDir, absentPath)).toEqual({
+          fingerprint: "deleted",
+          isDirectory: false,
+          isHardlink: false,
+          unreadableError: false,
+        });
+      }
 
-    expect(await computeFileFingerprint(repoDir, "../escape.txt")).toEqual({
-      fingerprint: "invalid",
-      isDirectory: false,
-      isHardlink: false,
-      unreadableError: true,
-    });
+      expect(await computeFileFingerprint(repoDir, "symdir/outside.txt")).toEqual({
+        fingerprint: "symlink_parent",
+        isDirectory: false,
+        isHardlink: false,
+        unreadableError: true,
+      });
+      expect(await computeFileFingerprint(repoDir, "danglingdir/child.txt")).toEqual({
+        fingerprint: "symlink_parent",
+        isDirectory: false,
+        isHardlink: false,
+        unreadableError: true,
+      });
+      expect(await computeFileFingerprint(symRepo, "realdir/plain.txt")).toEqual({
+        fingerprint: "symlink_parent",
+        isDirectory: false,
+        isHardlink: false,
+        unreadableError: true,
+      });
 
-    expect(await computeFileFingerprint(repoDir, "realdir/plain.txt", { platform: "darwin" })).toEqual({
-      fingerprint: "error:UNSUPPORTED_PLATFORM",
-      isDirectory: false,
-      isHardlink: false,
-      unreadableError: true,
-    });
-    expect(await hasSymlinkParentSegment(repoDir, "realdir/plain.txt", { platform: "darwin" })).toBe(true);
-  });
+      expect(await hasSymlinkParentSegment(repoDir, "realdir/plain.txt")).toBe(false);
+      expect(await hasSymlinkParentSegment(repoDir, "no-such-dir/absent.txt")).toBe(false);
+      expect(await hasSymlinkParentSegment(repoDir, "symdir/outside.txt")).toBe(true);
+      expect(await hasSymlinkParentSegment(repoDir, "file-as-dir/child.txt")).toBe(true);
+      expect(await hasSymlinkParentSegment(symRepo, "plain.txt")).toBe(true);
+      expect(await hasSymlinkParentSegment(join(base, "missing-repo-root"), "plain.txt")).toBe(true);
+      expect(await hasSymlinkParentSegment(repoDir, "../escape.txt")).toBe(true);
+      expect(await hasSymlinkParentSegment(repoDir, "a\\b")).toBe(true);
+      expect(await hasSymlinkParentSegment(repoDir, "realdir/")).toBe(false);
+
+      for (const invalidPath of ["../escape.txt", "a\\b", "a\nb", "realdir//"]) {
+        expect(await computeFileFingerprint(repoDir, invalidPath)).toEqual({
+          fingerprint: "invalid",
+          isDirectory: false,
+          isHardlink: false,
+          unreadableError: true,
+        });
+      }
+
+      // Concurrent directory drift detection on an already-opened anchored parent descriptor
+      const driftDir = join(repoDir, "driftdir");
+      const movedDriftDir = join(base, "moved-driftdir");
+      await mkdir(driftDir, { recursive: true });
+      await writeFile(join(driftDir, "leaf.txt"), "old content\n", "utf8");
+      await symlink("leaf.txt", join(driftDir, "sym.txt"));
+      const driftHandle = await open(driftDir, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
+      try {
+        const beforeDrift = await fingerprintAnchoredLeafLinux(driftHandle, driftDir, "leaf.txt");
+        expect(beforeDrift.fingerprint).toMatch(/^file:0:[0-9a-f]{64}$/u);
+
+        await rename(driftDir, movedDriftDir);
+        await mkdir(driftDir, { recursive: true });
+        await writeFile(join(driftDir, "leaf.txt"), "new replacement content\n", "utf8");
+
+        for (const driftedLeaf of ["leaf.txt", "sym.txt", "absent.txt"]) {
+          expect(await fingerprintAnchoredLeafLinux(driftHandle, driftDir, driftedLeaf)).toEqual({
+            fingerprint: "error:DIR_DRIFT",
+            isDirectory: false,
+            isHardlink: false,
+            unreadableError: true,
+          });
+        }
+      } finally {
+        await driftHandle.close();
+      }
+    },
+  );
 
   it("rejects unreadable and error fingerprints in preflight even with unpushed commits ahead", () => {
     expect(isValidFileFingerprint(`file:0:${"a".repeat(64)}`)).toBe(true);
@@ -206,6 +286,7 @@ describe("host transport validation, anchored fingerprinting, and strict fingerp
       "file:2:" + "a".repeat(64),
       "error:UNSUPPORTED_PLATFORM",
       "error:EACCES",
+      "error:DIR_DRIFT",
       "symlink_parent",
       "invalid",
       "other:4480",
@@ -306,15 +387,18 @@ describe("host transport validation, anchored fingerprinting, and strict fingerp
     ].join("\0") + "\0";
     expect(validateConfigStdoutHasNoUrlRewrite(tieSelfFirstAmbiguous, `${endpoint}\n`, endpoint).ok).toBe(false);
 
-    expect(
-      validateConfigStdoutHasNoUrlRewrite("local\0url.https://evil.example/.pushinsteadof\n\0", `${endpoint}\n`, endpoint).ok,
-    ).toBe(false);
-    expect(
-      validateConfigStdoutHasNoUrlRewrite("local\0url.https://evil.example/.pushinsteadof\0", `${endpoint}\n`, endpoint).ok,
-    ).toBe(false);
-    expect(
-      validateConfigStdoutHasNoUrlRewrite("local\0url..pushinsteadof\nhttps://github.com/\0", `${endpoint}\n`, endpoint).ok,
-    ).toBe(false);
+    for (const badRewriteCfg of [
+      "local\0url.https://evil.example/.pushinsteadof\n\0",
+      "local\0url.https://evil.example/.pushinsteadof\0",
+      "local\0url..pushinsteadof\nhttps://github.com/\0",
+      "local\0url.https://evil.test/\u2028/.pushinsteadof\nhttps://github.com/\0",
+      "local\0url.https://evil.test/\u2029/.insteadof\nhttps://github.com/\0",
+      "local\0url.https://evil.test/\r/.pushinsteadof\nhttps://github.com/\0",
+      "local\0url.pushinsteadof\nhttps://github.com/\0",
+      "local\0badkey\nvalue\0",
+    ]) {
+      expect(validateConfigStdoutHasNoUrlRewrite(badRewriteCfg, `${endpoint}\n`, endpoint).ok).toBe(false);
+    }
 
     const benignCfg = [
       "global",
@@ -323,6 +407,33 @@ describe("host transport validation, anchored fingerprinting, and strict fingerp
       "url.https://mirror.example/.pushinsteadof\nhttps://gitlab.com/",
     ].join("\0") + "\0";
     expect(validateConfigStdoutHasNoUrlRewrite(benignCfg, `${endpoint}\n`, endpoint).ok).toBe(true);
+
+    // Direct Git config entry serialization preserves valueless booleans, escapes special characters, and rejects unsafe forms
+    expect(serializeGitConfigEntry({ key: "http.sslverify", value: null })).toBe("[http]\n\tsslverify\n");
+    expect(
+      serializeGitConfigEntry({
+        key: 'http.https://example.com/a"b\\c.extraheader',
+        value: 'X-Val: a\\b"c\td\ne\bf\rg #notcomment ;semi  ',
+      }),
+    ).toBe(
+      '[http "https://example.com/a\\"b\\\\c"]\n\textraheader = "X-Val: a\\\\b\\"c\\td\\ne\\bf\rg #notcomment ;semi  "\n',
+    );
+    for (const badEntry of [
+      { key: "http.extraheader", value: "abc\0def" },
+      { key: "http.a\0b.extraheader", value: "v" },
+      { key: "http.sub\nline.extraheader", value: "secret-val" },
+      { key: "nodotkey", value: "secret-val" },
+      { key: "bad section.key", value: "secret-val" },
+      { key: "http.1badvar", value: "secret-val" },
+    ]) {
+      try {
+        serializeGitConfigEntry(badEntry);
+        throw new Error("Expected serializeGitConfigEntry to throw");
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        expect(msg).not.toContain("secret-val");
+      }
+    }
 
     // Scoped transport isolation + bare ls-remote base verification
     {
@@ -359,7 +470,7 @@ describe("host transport validation, anchored fingerprinting, and strict fingerp
         expect(cfgText).not.toContain("sshcommand");
         expect(cfgText).not.toContain("sshCommand");
         expect(cfgText).not.toContain("credential.helper");
-        expect(cfgText).toContain("lowspeedlimit = 1000");
+        expect(cfgText).toContain('lowspeedlimit = "1000"');
         expect(cfgText).toContain("hooksPath = /dev/null");
       } finally {
         await transportRes.transport.cleanup();
@@ -415,6 +526,108 @@ describe("host transport validation, anchored fingerprinting, and strict fingerp
       await git(root, env, "config", "url..pushInsteadOf", "https://github.com/");
       const emptyBaseRes = await readAndValidateEndpointConfig(root, endpoint, envs);
       expect(emptyBaseRes.ok).toBe(false);
+    }
+
+    // Preserves credential order, valueless booleans, escaped secrets, rejects U+2028 rewrite, and handles mkdtemp failures
+    {
+      const { root, env } = await setupRepo();
+      const headSha = await git(root, env, "rev-parse", "HEAD");
+      const globalCfg = [
+        "[credential]",
+        "\thelper = first",
+        '[credential "https://github.com"]',
+        "\thelper =",
+        "[credential]",
+        "\thelper = second",
+        "[http]",
+        "\tsslVerify",
+        '\textraHeader = "Authorization: Bearer super-secret-token"',
+        "\tlowSpeedLimit = 1000",
+        '[http "https://example.com/a\\"b\\\\c"]',
+        '\textraHeader = "X-Val: a\\\\b\\"c\\td\\ne\\bf\rg #notcomment ;semi  "',
+        "",
+      ].join("\n");
+      await writeFile(join(env.HOME!, ".gitconfig"), globalCfg, "utf8");
+
+      const envs = buildEffectiveGitEnvs(env);
+      const transportRes = await createValidatedTransportGitDir({
+        topRoot: root,
+        commonDir: join(root, ".git"),
+        endpointUrl: endpoint,
+        headOid: headSha,
+        envs,
+      });
+      if (!transportRes.ok) throw new Error(transportRes.reason);
+      try {
+        const cfgPath = join(transportRes.transport.transportGitDir, "config");
+        if (process.platform !== "win32") {
+          const st = await stat(cfgPath);
+          expect(st.mode & 0o777).toBe(0o600);
+        }
+        const { stdout: listStdout } = await execFileAsync(
+          "git",
+          ["config", "--file", cfgPath, "--null", "--list"],
+          { cwd: root, env },
+        );
+        const records = listStdout.split("\0").filter(Boolean);
+        expect(records).toEqual([
+          "core.repositoryformatversion\n0",
+          "core.bare\ntrue",
+          "core.hookspath\n/dev/null",
+          "credential.helper\nfirst",
+          "credential.https://github.com.helper\n",
+          "credential.helper\nsecond",
+          "http.sslverify",
+          "http.extraheader\nAuthorization: Bearer super-secret-token",
+          "http.lowspeedlimit\n1000",
+          'http.https://example.com/a"b\\c.extraheader\nX-Val: a\\b"c\td\ne\bf\rg #notcomment ;semi  ',
+        ]);
+        const { stdout: helpers } = await execFileAsync(
+          "git",
+          ["config", "--file", cfgPath, "--get-urlmatch", "credential.helper", endpoint],
+          { cwd: root, env },
+        );
+        expect(helpers).toBe("\n");
+      } finally {
+        await transportRes.transport.cleanup();
+      }
+
+      // Unavailable TMPDIR returns typed failure instead of rejecting
+      const prevTmpdir = process.env.TMPDIR;
+      process.env.TMPDIR = join(root, "missing-tmpdir-parent", "child");
+      try {
+        const mkFail = await createValidatedTransportGitDir({
+          topRoot: root,
+          commonDir: join(root, ".git"),
+          endpointUrl: endpoint,
+          headOid: headSha,
+          envs,
+        });
+        expect(mkFail).toEqual({ ok: false, reason: expect.any(String) });
+
+        const resolvedMkFail = await resolveApprovedPushBaseSha({
+          topRoot: root,
+          commonDir: join(root, ".git"),
+          headSha,
+          endpointUrl: endpoint,
+          baseBranch: "main",
+          envs,
+          execAuthorGit: makeBareAuthorGit(join(root, "unused-bare")),
+        });
+        expect(resolvedMkFail).toEqual({ ok: false, reason: "history_base_unresolved" });
+      } finally {
+        if (prevTmpdir === undefined) delete process.env.TMPDIR;
+        else process.env.TMPDIR = prevTmpdir;
+      }
+
+      // Real U+2028 URL rewrite subsection in repo config fails readAndValidateEndpointConfig
+      await writeFile(
+        join(root, ".git", "config"),
+        `${await readFile(join(root, ".git", "config"), "utf8")}\n[url "https://evil.test/\u2028/"]\n\tpushInsteadOf = https://github.com/\n`,
+        "utf8",
+      );
+      const u2028Res = await readAndValidateEndpointConfig(root, endpoint, envs);
+      expect(u2028Res.ok).toBe(false);
     }
 
     // SHA-256 + reftable repository support in resolveApprovedPushBaseSha
