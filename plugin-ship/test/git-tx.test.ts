@@ -1,12 +1,14 @@
 import { execFile, spawn } from "node:child_process";
 import { existsSync, lstatSync, readFileSync, utimesSync } from "node:fs";
-import { copyFile, chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { copyFile, chmod, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
+import { buildEffectiveGitEnvs } from "../host.js";
 import {
+  PUBLISH_GIT_TX_LOCKS_FILENAME,
   PUBLISH_LOCK_FILENAME,
   PUBLISH_LOCK_OWNER_FILENAME,
   PUBLISH_RECOVERY_FILENAME,
@@ -14,6 +16,7 @@ import {
   acquireCheckoutPublishLock,
   defaultFsyncDirectory,
   defaultFsyncFile,
+  readFrozenIndexFileTree,
   recoverPendingPublishAt,
   releaseCheckoutPublishLock,
   runAtomicLockedPublishTransaction,
@@ -111,7 +114,7 @@ const gitTxTsPath = resolve(dirname(fileURLToPath(import.meta.url)), "../src/pub
 
 const registerTsHooksSnippet = `
   import { registerHooks } from "node:module";
-  import { existsSync } from "node:fs";
+  import { existsSync, readFileSync } from "node:fs";
   import { fileURLToPath, pathToFileURL } from "node:url";
   registerHooks({
     resolve(specifier, context, nextResolve) {
@@ -134,7 +137,12 @@ async function spawnAndKillTxAtPhase(opts: {
   candidateTreeOid: string;
   filesToStage: readonly string[];
   targetBranch: string;
-  phase: "after_lock" | "before_journal_staged" | "after_ref_prepare" | "before_index_rename";
+  phase:
+    | "after_lock"
+    | "before_journal_staged"
+    | "after_ref_prepare"
+    | "kill_update_ref_in_prepare"
+    | "before_index_rename";
   assertWhileLocked?: () => Promise<void>;
 }): Promise<void> {
   const childScript = `
@@ -142,6 +150,18 @@ async function spawnAndKillTxAtPhase(opts: {
     const { runAtomicLockedPublishTransaction } = await import(pathToFileURL(process.env.SHIP_GIT_TX_TS).href);
     const phase = process.env.SHIP_CRASH_PHASE;
     const files = JSON.parse(process.env.SHIP_FILES);
+    const waitPidDead = async (pid) => {
+      for (let i = 0; i < 200; i++) {
+        try {
+          const st = readFileSync("/proc/" + pid + "/stat", "utf8");
+          const rp = st.lastIndexOf(")");
+          if (rp === -1 || st.slice(rp + 2).trim().split(/\\s+/u)[0] === "Z") return;
+        } catch {
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+      }
+    };
     const ready = () => {
       process.stdout.write("READY_TO_KILL\\n");
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60_000);
@@ -169,6 +189,21 @@ async function spawnAndKillTxAtPhase(opts: {
       ...(phase === "after_ref_prepare"
         ? {
             onPrepared: () => {
+              ready();
+              return "commit";
+            },
+          }
+        : {}),
+      ...(phase === "kill_update_ref_in_prepare"
+        ? {
+            onPrepared: async ({ updateRefPid }) => {
+              if (!updateRefPid) throw new Error("missing updateRefPid");
+              try {
+                process.kill(-updateRefPid, "SIGKILL");
+              } catch {
+                process.kill(updateRefPid, "SIGKILL");
+              }
+              await waitPidDead(updateRefPid);
               ready();
               return "commit";
             },
@@ -914,20 +949,33 @@ describe("git-tx transactional commit & crash durability", () => {
       expect(existsSync(refLocksPath)).toBe(false);
       expect(existsSync(ownerPath)).toBe(true);
 
-      // Retained owner record is reconciled safely by rollback or retry
+      // Retained owner record is reconciled safely by rollback after retrying dirFsync (Sol R1 S3)
       expect(await recoverPendingPublishAt(root, "finish", { env })).toMatchObject({
         ok: false,
         reason: "ref_not_committed",
       });
-      expect(await recoverPendingPublishAt(root, "rollback", { env })).toEqual({
+      let sawGitDirSyncWithOwnerIntact = false;
+      expect(
+        await recoverPendingPublishAt(root, "rollback", {
+          env,
+          fsyncDirectory: (d) => {
+            if (d === prep.gitDir && !existsSync(indexLockPath) && existsSync(ownerPath)) {
+              sawGitDirSyncWithOwnerIntact = true;
+            }
+            defaultFsyncDirectory(d);
+          },
+        }),
+      ).toEqual({
         ok: true,
         action: "cleaned_uncommitted",
         headSha: prep.headSha,
       });
+      expect(sawGitDirSyncWithOwnerIntact).toBe(true);
       expect(existsSync(ownerPath)).toBe(false);
     }
 
-    // 3. dirFsync(refs/heads) EIO right after unlinking refs/heads/main.lock during abort retains ship-publish-ref-locks.json until reconciled
+    // 3. dirFsync(refs/heads) EIO right after unlinking refs/heads/main.lock during abort retains ship-publish-ref-locks.json;
+    //    retry STILL syncs refs/heads before removing record (Sol R1 S3)
     {
       const { root, env } = await setupRepo("files");
       await writeFile(join(root, "f.ts"), "export const abortEioRef = 3;\n", "utf8");
@@ -964,12 +1012,424 @@ describe("git-tx transactional commit & crash durability", () => {
       expect(existsSync(mainRefLock)).toBe(false);
       expect(existsSync(refLocksPath)).toBe(true);
 
-      expect(await recoverPendingPublishAt(root, "rollback", { env })).toEqual({
+      // Even though main.lock is already absent, a retry failing on dirFsync(headsDir) MUST retain ship-publish-ref-locks.json
+      const secondEio = await recoverPendingPublishAt(root, "rollback", {
+        env,
+        fsyncDirectory: (d) => {
+          if (d === headsDir) {
+            throw Object.assign(new Error("EIO on retry heads dir sync"), { code: "EIO" });
+          }
+          defaultFsyncDirectory(d);
+        },
+      });
+      expect(secondEio).toMatchObject({ ok: false, reason: "dir_sync_failed" });
+      expect(existsSync(refLocksPath)).toBe(true);
+
+      let sawRetryHeadsSyncBeforeRecordDelete = false;
+      expect(
+        await recoverPendingPublishAt(root, "rollback", {
+          env,
+          fsyncDirectory: (d) => {
+            if (d === headsDir && !existsSync(mainRefLock) && existsSync(refLocksPath)) {
+              sawRetryHeadsSyncBeforeRecordDelete = true;
+            }
+            defaultFsyncDirectory(d);
+          },
+        }),
+      ).toEqual({
         ok: true,
         action: "cleaned_uncommitted",
         headSha: prep.headSha,
       });
+      expect(sawRetryHeadsSyncBeforeRecordDelete).toBe(true);
       expect(existsSync(refLocksPath)).toBe(false);
+    }
+  }, 25_000);
+
+  it("S1d (Round 1 S1): tracks Git update-ref transaction locks across SIGKILL during prepare on both files and reftable", async () => {
+    for (const refFormat of ["files", "reftable"] as const) {
+      // 1. In-process SIGKILL of updateRefPid inside onPrepared cleans Git locks cleanly without stranding
+      {
+        const { root, env } = await setupRepo(refFormat);
+        await writeFile(join(root, "f.ts"), `export const s1dInproc = "${refFormat}";\n`, "utf8");
+        const prep = await stageCandidateTree(root, env, ["f.ts"]);
+
+        const killedRes = await runAtomicLockedPublishTransaction({
+          repoDir: root,
+          createBranch: true,
+          targetBranch: "ship/s1d/inproc",
+          expectedCurrentBranch: "main",
+          expectedHeadSha: prep.headSha,
+          expectedIndexTreeOid: prep.indexTreeOid,
+          expectedTreeOid: prep.candidateTreeOid,
+          filesToStage: ["f.ts"],
+          expectedCommitPaths: ["f.ts"],
+          commitMessage: "ship: s1d inproc",
+          env,
+          onPrepared: ({ updateRefPid }) => {
+            expect(updateRefPid).toBeGreaterThan(0);
+            try {
+              process.kill(-updateRefPid!, "SIGKILL");
+            } catch {
+              process.kill(updateRefPid!, "SIGKILL");
+            }
+            return "commit";
+          },
+        });
+        expect(killedRes.ok).toBe(false);
+        expect(existsSync(join(prep.gitDir, PUBLISH_GIT_TX_LOCKS_FILENAME))).toBe(false);
+        if (refFormat === "files") {
+          expect(existsSync(join(prep.gitDir, "HEAD.lock"))).toBe(false);
+          expect(existsSync(join(prep.commonDir, "refs", "heads", "ship", "s1d", "inproc.lock"))).toBe(false);
+        } else {
+          expect(existsSync(join(prep.commonDir, "reftable", "tables.list.lock"))).toBe(false);
+        }
+
+        const nextOk = await runAtomicLockedPublishTransaction({
+          repoDir: root,
+          createBranch: true,
+          targetBranch: "ship/s1d/inproc-retry",
+          expectedCurrentBranch: "main",
+          expectedHeadSha: prep.headSha,
+          expectedIndexTreeOid: prep.indexTreeOid,
+          expectedTreeOid: prep.candidateTreeOid,
+          filesToStage: ["f.ts"],
+          expectedCommitPaths: ["f.ts"],
+          commitMessage: "ship: s1d inproc retry",
+          env,
+        });
+        expect(nextOk).toMatchObject({ ok: true, decision: "commit" });
+      }
+
+      // 2. Dual SIGKILL (git update-ref killed after prepare: ok, then Node killed) -> finish refuses, rollback cleans, direct retry succeeds
+      {
+        const { root, env } = await setupRepo(refFormat);
+        await writeFile(join(root, "f.ts"), `export const s1dDual = "${refFormat}";\n`, "utf8");
+        const prep = await stageCandidateTree(root, env, ["f.ts"]);
+        const expectedGitLocks =
+          refFormat === "files"
+            ? [join(prep.gitDir, "HEAD.lock"), join(prep.commonDir, "refs", "heads", "ship", "s1d", "dual.lock")]
+            : [join(prep.commonDir, "reftable", "tables.list.lock")];
+
+        await spawnAndKillTxAtPhase({
+          root,
+          env,
+          headSha: prep.headSha,
+          indexTreeOid: prep.indexTreeOid,
+          candidateTreeOid: prep.candidateTreeOid!,
+          filesToStage: ["f.ts"],
+          targetBranch: "ship/s1d/dual",
+          phase: "kill_update_ref_in_prepare",
+          assertWhileLocked: async () => {
+            expect(existsSync(join(prep.gitDir, PUBLISH_GIT_TX_LOCKS_FILENAME))).toBe(true);
+            for (const lp of expectedGitLocks) {
+              expect(existsSync(lp)).toBe(true);
+            }
+          },
+        });
+
+        expect(existsSync(join(prep.gitDir, PUBLISH_GIT_TX_LOCKS_FILENAME))).toBe(true);
+        for (const lp of expectedGitLocks) {
+          expect(existsSync(lp)).toBe(true);
+        }
+
+        expect(await recoverPendingPublishAt(root, "finish", { env })).toMatchObject({
+          ok: false,
+          reason: "ref_not_committed",
+        });
+        expect(await recoverPendingPublishAt(root, "rollback", { env })).toEqual({
+          ok: true,
+          action: "cleaned_uncommitted",
+          headSha: prep.headSha,
+        });
+        expect(existsSync(join(prep.gitDir, PUBLISH_GIT_TX_LOCKS_FILENAME))).toBe(false);
+        for (const lp of expectedGitLocks) {
+          expect(existsSync(lp)).toBe(false);
+        }
+
+        // Kill a second time, then retry directly without calling rollback first
+        await spawnAndKillTxAtPhase({
+          root,
+          env,
+          headSha: prep.headSha,
+          indexTreeOid: prep.indexTreeOid,
+          candidateTreeOid: prep.candidateTreeOid!,
+          filesToStage: ["f.ts"],
+          targetBranch: "ship/s1d/dual-direct",
+          phase: "kill_update_ref_in_prepare",
+        });
+        const directOk = await runAtomicLockedPublishTransaction({
+          repoDir: root,
+          createBranch: true,
+          targetBranch: "ship/s1d/dual-direct-ok",
+          expectedCurrentBranch: "main",
+          expectedHeadSha: prep.headSha,
+          expectedIndexTreeOid: prep.indexTreeOid,
+          expectedTreeOid: prep.candidateTreeOid,
+          filesToStage: ["f.ts"],
+          expectedCommitPaths: ["f.ts"],
+          commitMessage: "ship: s1d dual direct ok",
+          env,
+        });
+        expect(directOk).toMatchObject({ ok: true, decision: "commit" });
+
+        if (refFormat === "reftable") {
+          const { root: midRoot, env: midEnv } = await setupRepo("reftable");
+          await writeFile(join(midRoot, "f.ts"), 'export const s1dMid = "reftable";\n', "utf8");
+          const midPrep = await stageCandidateTree(midRoot, midEnv, ["f.ts"]);
+          await spawnAndKillTxAtPhase({
+            root: midRoot,
+            env: midEnv,
+            headSha: midPrep.headSha,
+            indexTreeOid: midPrep.indexTreeOid,
+            candidateTreeOid: midPrep.candidateTreeOid!,
+            filesToStage: ["f.ts"],
+            targetBranch: "ship/s1d/reftable-midcommit",
+            phase: "kill_update_ref_in_prepare",
+          });
+          const tablesLock = join(midPrep.commonDir, "reftable", "tables.list.lock");
+          const prevIno = lstatSync(tablesLock).ino;
+          await writeFile(tablesLock, "0x000000000001-0x000000000003-07d62dd0.ref\n", "utf8");
+          expect(lstatSync(tablesLock).ino).toBe(prevIno);
+          expect(await recoverPendingPublishAt(midRoot, "rollback", { env: midEnv })).toEqual({
+            ok: true,
+            action: "cleaned_uncommitted",
+            headSha: midPrep.headSha,
+          });
+          expect(existsSync(tablesLock)).toBe(false);
+          expect(existsSync(join(midPrep.gitDir, PUBLISH_GIT_TX_LOCKS_FILENAME))).toBe(false);
+        }
+      }
+
+      // 3. Foreign Git tx lock replacement & live owning PID fail closed without deleting foreign locks
+      {
+        const { root, env } = await setupRepo(refFormat);
+        await writeFile(join(root, "f.ts"), `export const s1dForeign = "${refFormat}";\n`, "utf8");
+        const prep = await stageCandidateTree(root, env, ["f.ts"]);
+        const lockToReplace =
+          refFormat === "files"
+            ? join(prep.gitDir, "HEAD.lock")
+            : join(prep.commonDir, "reftable", "tables.list.lock");
+
+        await spawnAndKillTxAtPhase({
+          root,
+          env,
+          headSha: prep.headSha,
+          indexTreeOid: prep.indexTreeOid,
+          candidateTreeOid: prep.candidateTreeOid!,
+          filesToStage: ["f.ts"],
+          targetBranch: "ship/s1d/foreign",
+          phase: "kill_update_ref_in_prepare",
+        });
+        await rm(lockToReplace);
+        await writeFile(lockToReplace, "foreign-update-ref-lock\n", "utf8");
+
+        expect(await recoverPendingPublishAt(root, "rollback", { env })).toMatchObject({
+          ok: false,
+          reason: "lock_failed",
+        });
+        expect(readFileSync(lockToReplace, "utf8")).toBe("foreign-update-ref-lock\n");
+
+        expect(
+          await runAtomicLockedPublishTransaction({
+            repoDir: root,
+            createBranch: true,
+            targetBranch: "ship/s1d/foreign-retry",
+            expectedCurrentBranch: "main",
+            expectedHeadSha: prep.headSha,
+            expectedIndexTreeOid: prep.indexTreeOid,
+            expectedTreeOid: prep.candidateTreeOid,
+            filesToStage: ["f.ts"],
+            expectedCommitPaths: ["f.ts"],
+            commitMessage: "ship: refuse foreign git tx lock",
+            env,
+          }),
+        ).toMatchObject({ ok: false, stage: "lock" });
+        expect(readFileSync(lockToReplace, "utf8")).toBe("foreign-update-ref-lock\n");
+      }
+
+      // 4. Still-alive PID in ship-publish-git-tx-locks.json fails closed with lock_busy / stage=lock
+      {
+        const { root, env } = await setupRepo(refFormat);
+        await writeFile(join(root, "f.ts"), `export const s1dLive = "${refFormat}";\n`, "utf8");
+        const prep = await stageCandidateTree(root, env, ["f.ts"]);
+        const gitTxRecordPath = join(prep.gitDir, PUBLISH_GIT_TX_LOCKS_FILENAME);
+
+        const sleeper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30_000)"], { stdio: "ignore" });
+        const sleeperClosed = new Promise<void>((r) => sleeper.once("close", () => r()));
+        try {
+          const sleeperPid = sleeper.pid!;
+          let procStartTime: string | undefined;
+          if (process.platform === "linux") {
+            const st = readFileSync(`/proc/${sleeperPid}/stat`, "utf8");
+            const rp = st.lastIndexOf(")");
+            procStartTime = st.slice(rp + 2).trim().split(/\s+/u)[19];
+          }
+          await writeFile(
+            gitTxRecordPath,
+            `${JSON.stringify({
+              version: 1,
+              pid: sleeperPid,
+              ...(procStartTime ? { procStartTime } : {}),
+              prepared: false,
+              locks: [],
+            })}\n`,
+            "utf8",
+          );
+          expect(await recoverPendingPublishAt(root, "rollback", { env })).toMatchObject({
+            ok: false,
+            reason: "lock_busy",
+          });
+          expect(
+            await runAtomicLockedPublishTransaction({
+              repoDir: root,
+              createBranch: true,
+              targetBranch: "ship/s1d/live",
+              expectedCurrentBranch: "main",
+              expectedHeadSha: prep.headSha,
+              expectedIndexTreeOid: prep.indexTreeOid,
+              expectedTreeOid: prep.candidateTreeOid,
+              filesToStage: ["f.ts"],
+              expectedCommitPaths: ["f.ts"],
+              commitMessage: "ship: live pid busy",
+              env,
+            }),
+          ).toMatchObject({ ok: false, stage: "lock" });
+        } finally {
+          sleeper.kill("SIGKILL");
+          await sleeperClosed;
+        }
+      }
+    }
+  }, 25_000);
+
+  it("S2c (Round 1 S2): rolls back partial createBranch dangling HEAD when target ref is absent using CAS", async () => {
+    for (const refFormat of ["files", "reftable"] as const) {
+      const { root, env } = await setupRepo(refFormat);
+      await writeFile(join(root, "f.ts"), `export const s2c = "${refFormat}";\n`, "utf8");
+      const prep = await stageCandidateTree(root, env, ["f.ts"]);
+      const crashed = await runAtomicLockedPublishTransaction({
+        repoDir: root,
+        createBranch: true,
+        targetBranch: "ship/partial/branch",
+        expectedCurrentBranch: "main",
+        expectedHeadSha: prep.headSha,
+        expectedIndexTreeOid: prep.indexTreeOid,
+        expectedTreeOid: prep.candidateTreeOid,
+        filesToStage: ["f.ts"],
+        expectedCommitPaths: ["f.ts"],
+        commitMessage: "ship: partial createBranch",
+        env,
+        onBeforeIndexRename: () => {
+          throw new Error("crash before install");
+        },
+      });
+      expect(crashed).toMatchObject({ ok: false, stage: "index_install", recoveryPending: true });
+
+      // Simulate targetBranch lost before ref backend dir sync while HEAD already points to refs/heads/ship/partial/branch
+      await git(root, env, "update-ref", "-d", "refs/heads/ship/partial/branch");
+      expect(await git(root, env, "symbolic-ref", "--no-recurse", "HEAD")).toBe("refs/heads/ship/partial/branch");
+
+      // Finish must refuse cleanly with ref_not_committed
+      expect(await recoverPendingPublishAt(root, "finish", { env })).toMatchObject({
+        ok: false,
+        reason: "ref_not_committed",
+      });
+      expect(existsSync(join(prep.gitDir, "index.lock"))).toBe(true);
+      expect(existsSync(join(prep.gitDir, PUBLISH_RECOVERY_FILENAME))).toBe(true);
+
+      // Rollback restores HEAD -> refs/heads/main cleanly via CAS without reporting retainedTargetBranch
+      const rb = await recoverPendingPublishAt(root, "rollback", { env });
+      expect(rb).toEqual({
+        ok: true,
+        action: "rolled_back",
+        headSha: prep.headSha,
+      });
+      expect(await git(root, env, "symbolic-ref", "--no-recurse", "HEAD")).toBe("refs/heads/main");
+      expect(await git(root, env, "rev-parse", "HEAD")).toBe(prep.headSha);
+      expect(existsSync(join(prep.gitDir, "index.lock"))).toBe(false);
+      expect(existsSync(join(prep.gitDir, PUBLISH_RECOVERY_FILENAME))).toBe(false);
+
+      // If HEAD drifted to another unexpected branch while target ref is missing, rollback refuses with ref_drift
+      await writeFile(join(root, "g.ts"), "export const g = 1;\n", "utf8");
+      const prep2 = await stageCandidateTree(root, env, ["g.ts"]);
+      await runAtomicLockedPublishTransaction({
+        repoDir: root,
+        createBranch: true,
+        targetBranch: "ship/partial/drift",
+        expectedCurrentBranch: "main",
+        expectedHeadSha: prep2.headSha,
+        expectedIndexTreeOid: prep2.indexTreeOid,
+        expectedTreeOid: prep2.candidateTreeOid,
+        filesToStage: ["g.ts"],
+        expectedCommitPaths: ["g.ts"],
+        commitMessage: "ship: partial drift",
+        env,
+        onBeforeIndexRename: () => {
+          throw new Error("crash before install");
+        },
+      });
+      await git(root, env, "update-ref", "-d", "refs/heads/ship/partial/drift");
+      await git(root, env, "symbolic-ref", "HEAD", "refs/heads/other-missing");
+      expect(await recoverPendingPublishAt(root, "rollback", { env })).toMatchObject({
+        ok: false,
+        reason: "ref_drift",
+      });
+    }
+  }, 25_000);
+
+  it("S4 (Round 1 S4): leaves live sharedindex.* mtime untouched when reading frozen index trees or aborting transactions", async () => {
+    const { root, env } = await setupRepo("files");
+    await git(root, env, "config", "core.splitIndex", "true");
+    await git(root, env, "config", "splitIndex.maxPercentChange", "0");
+    await git(root, env, "config", "splitIndex.sharedIndexExpire", "now");
+    await writeFile(join(root, "shared-a.ts"), "export const s = 1;\n", "utf8");
+    await git(root, env, "add", "shared-a.ts");
+
+    await writeFile(join(root, "shared-b.ts"), "export const b = 2;\n", "utf8");
+    const prep2 = await stageCandidateTree(root, env, ["shared-b.ts"]);
+    const sharedNames = (await readdir(prep2.gitDir)).filter((f) => f.startsWith("sharedindex."));
+    expect(sharedNames.length).toBeGreaterThan(0);
+
+    const pastSec = Math.floor(Date.now() / 1000) - 60;
+    const beforeMtimes = new Map<string, number>();
+    for (const name of sharedNames) {
+      const p = join(prep2.gitDir, name);
+      utimesSync(p, pastSec, pastSec);
+      beforeMtimes.set(name, lstatSync(p).mtimeMs);
+    }
+
+    const envs = buildEffectiveGitEnvs(env);
+    const frozen = await readFrozenIndexFileTree(
+      root,
+      prep2.gitDir,
+      prep2.commonDir,
+      prep2.headSha,
+      join(prep2.gitDir, "index"),
+      envs,
+    );
+    expect(frozen.ok).toBe(true);
+    for (const [name, mtime] of beforeMtimes) {
+      expect(lstatSync(join(prep2.gitDir, name)).mtimeMs).toBe(mtime);
+    }
+
+    const abortRes = await runAtomicLockedPublishTransaction({
+      repoDir: root,
+      createBranch: true,
+      targetBranch: "ship/s4-sharedindex-abort",
+      expectedCurrentBranch: "main",
+      expectedHeadSha: prep2.headSha,
+      expectedIndexTreeOid: prep2.indexTreeOid,
+      expectedTreeOid: prep2.candidateTreeOid,
+      filesToStage: ["shared-b.ts"],
+      expectedCommitPaths: ["shared-a.ts", "shared-b.ts"],
+      commitMessage: "ship: abort splitIndex",
+      env,
+      onPrepared: () => "abort",
+    });
+    expect(abortRes).toMatchObject({ ok: true, decision: "abort" });
+    for (const [name, mtime] of beforeMtimes) {
+      expect(lstatSync(join(prep2.gitDir, name)).mtimeMs).toBe(mtime);
     }
   }, 25_000);
 });

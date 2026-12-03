@@ -275,7 +275,9 @@ export async function createScratchGitDir(
         const sharedPath = join(gitDir, entry);
         const sharedSt = await lstat(sharedPath).catch(() => null);
         if (sharedSt && !sharedSt.isSymbolicLink() && sharedSt.isFile()) {
-          await symlink(sharedPath, join(scratchDir, entry));
+          const destShared = join(scratchDir, entry);
+          await copyFile(sharedPath, destShared);
+          await utimes(destShared, sharedSt.atimeMs / 1000, Math.floor(sharedSt.mtimeMs / 1000));
         }
       }
     }
@@ -318,7 +320,6 @@ async function runStatusInScratchGitDir(
   commonDir: string,
   headSha: string | null,
   envs: EffectiveGitEnvs,
-  opts: { binary?: boolean } = {},
 ): Promise<ExecResult> {
   const scratch = await createScratchGitDir(repoRoot, gitDir, commonDir, headSha, envs);
   try {
@@ -340,7 +341,6 @@ async function runStatusInScratchGitDir(
       {
         cwd: repoRoot,
         env: scratch.scratchEnv,
-        binary: opts.binary,
         timeoutMs: GIT_TIMEOUT_MS,
       },
     );
