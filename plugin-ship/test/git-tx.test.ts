@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { existsSync, lstatSync, readFileSync, utimesSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { copyFile, chmod, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -1811,6 +1811,341 @@ describe("git-tx transactional commit & crash durability", () => {
         expect(existsSync(ownerPath)).toBe(false);
         expect(existsSync(recoveryPath)).toBe(false);
       }
+    }
+  }, 25_000);
+
+  it("R3-S2: linked worktree createBranch rollback works across files and reftable and protects common branch refs", async () => {
+    for (const refFormat of ["files", "reftable"] as const) {
+      // Sub-case A: committed createBranch with prepared index + foreign common-lock protection + rollback
+      {
+        const { root, env } = await setupRepo(refFormat);
+        const wtParent = await mkdtemp(join(tmpdir(), `ship-gittx-r3s2-a-${refFormat}-`));
+        dirs.push(wtParent);
+        const wtDir = join(wtParent, "wt");
+        await git(root, env, "worktree", "add", "-b", "wt/base", wtDir);
+
+        const wtGitDir = await git(wtDir, env, "rev-parse", "--path-format=absolute", "--git-dir");
+        const wtCommonDir = await git(wtDir, env, "rev-parse", "--path-format=absolute", "--git-common-dir");
+        expect(wtGitDir).not.toBe(wtCommonDir);
+
+        await writeFile(join(wtDir, "wt-change.ts"), "export const wtChange = 1;\n", "utf8");
+        const prep = await stageCandidateTree(wtDir, env, ["wt-change.ts"]);
+        expect(prep.candidateTreeOid).not.toBeNull();
+
+        const crashed = await runAtomicLockedPublishTransaction({
+          repoDir: wtDir,
+          createBranch: true,
+          targetBranch: "ship/r3s2/committed",
+          expectedCurrentBranch: "wt/base",
+          expectedHeadSha: prep.headSha,
+          expectedIndexTreeOid: prep.indexTreeOid,
+          expectedTreeOid: prep.candidateTreeOid,
+          filesToStage: ["wt-change.ts"],
+          expectedCommitPaths: ["wt-change.ts"],
+          commitMessage: "ship: linked worktree r3s2 committed",
+          env,
+          onBeforeIndexRename: () => {
+            throw new Error("Crash before index rename on linked worktree");
+          },
+        });
+        expect(crashed).toMatchObject({
+          ok: false,
+          stage: "index_install",
+          recoveryPending: true,
+        });
+        const targetOid = (crashed as { targetOid: string }).targetOid;
+        expect(await git(wtDir, env, "symbolic-ref", "--no-recurse", "HEAD")).toBe("refs/heads/ship/r3s2/committed");
+        expect(await git(wtDir, env, "rev-parse", "refs/heads/ship/r3s2/committed")).toBe(targetOid);
+
+        // Foreign common lock protecting wt/base (or common reftable tables.list) must block rollback fail-closed.
+        const foreignCommonLock =
+          refFormat === "reftable"
+            ? join(wtCommonDir, "reftable", "tables.list.lock")
+            : join(wtCommonDir, "refs", "heads", "wt", "base.lock");
+        await writeFile(foreignCommonLock, "foreign-common-lock\n", "utf8");
+
+        const blocked = await recoverPendingPublishAt(wtDir, "rollback", { env });
+        expect(blocked).toMatchObject({ ok: false, reason: "ref_drift" });
+        expect(readFileSync(foreignCommonLock, "utf8")).toBe("foreign-common-lock\n");
+        expect(await git(wtDir, env, "symbolic-ref", "--no-recurse", "HEAD")).toBe("refs/heads/ship/r3s2/committed");
+
+        await rm(foreignCommonLock);
+        const rb = await recoverPendingPublishAt(wtDir, "rollback", { env });
+        expect(rb).toEqual({
+          ok: true,
+          action: "rolled_back",
+          headSha: prep.headSha,
+          retainedTargetBranch: "ship/r3s2/committed",
+        });
+        expect(await git(wtDir, env, "symbolic-ref", "--no-recurse", "HEAD")).toBe("refs/heads/wt/base");
+        expect(await git(wtDir, env, "rev-parse", "HEAD")).toBe(prep.headSha);
+        expect(await git(wtDir, env, "rev-parse", "refs/heads/ship/r3s2/committed")).toBe(targetOid);
+        expect(existsSync(join(wtGitDir, PUBLISH_RECOVERY_FILENAME))).toBe(false);
+        expect(existsSync(join(wtGitDir, PUBLISH_LOCK_OWNER_FILENAME))).toBe(false);
+        expect(existsSync(join(wtGitDir, PUBLISH_REF_LOCKS_FILENAME))).toBe(false);
+        expect(existsSync(join(wtGitDir, PUBLISH_GIT_TX_LOCKS_FILENAME))).toBe(false);
+        expect(existsSync(join(wtGitDir, "index.lock"))).toBe(false);
+        expect(
+          (await readdir(wtGitDir)).some((entry) => entry !== PUBLISH_LOCK_FILENAME && entry.endsWith(".lock")),
+        ).toBe(false);
+        if (refFormat === "reftable") {
+          expect((await readdir(join(wtGitDir, "reftable"))).some((entry) => entry.endsWith(".lock"))).toBe(false);
+          expect((await readdir(join(wtCommonDir, "reftable"))).some((entry) => entry.endsWith(".lock"))).toBe(false);
+        }
+      }
+
+      // Sub-case B: partial dangling-HEAD empty-delta createBranch on linked worktree -> finish refuses, rollback restores HEAD
+      {
+        const { root, env } = await setupRepo(refFormat);
+        const wtParent = await mkdtemp(join(tmpdir(), `ship-gittx-r3s2-b-${refFormat}-`));
+        dirs.push(wtParent);
+        const wtDir = join(wtParent, "wt");
+        await git(root, env, "worktree", "add", "-b", "wt/base", wtDir);
+
+        const wtHead = await git(wtDir, env, "rev-parse", "HEAD");
+        const wtTree = await git(wtDir, env, "rev-parse", "HEAD^{tree}");
+        const wtGitDir = await git(wtDir, env, "rev-parse", "--path-format=absolute", "--git-dir");
+        const wtCommonDir = await git(wtDir, env, "rev-parse", "--path-format=absolute", "--git-common-dir");
+
+        let afterPrepared = false;
+        const crashedPartial = await runAtomicLockedPublishTransaction({
+          repoDir: wtDir,
+          createBranch: true,
+          targetBranch: "ship/r3s2/partial",
+          expectedCurrentBranch: "wt/base",
+          expectedHeadSha: wtHead,
+          expectedIndexTreeOid: wtTree,
+          expectedTreeOid: null,
+          filesToStage: [],
+          expectedCommitPaths: [],
+          env,
+          onPrepared: () => {
+            afterPrepared = true;
+            return "commit";
+          },
+          fsyncFile: (f) => {
+            if (afterPrepared && f === join(wtGitDir, "HEAD")) {
+              throw Object.assign(new Error("EIO on linked worktree partial HEAD sync"), { code: "EIO" });
+            }
+            defaultFsyncFile(f);
+          },
+        });
+        expect(crashedPartial).toMatchObject({
+          ok: false,
+          stage: "index_install",
+          targetOid: wtHead,
+          recoveryPending: true,
+        });
+
+        await git(wtDir, env, "update-ref", "-d", "refs/heads/ship/r3s2/partial");
+        expect(await git(wtDir, env, "symbolic-ref", "--no-recurse", "HEAD")).toBe("refs/heads/ship/r3s2/partial");
+
+        expect(await recoverPendingPublishAt(wtDir, "finish", { env })).toMatchObject({
+          ok: false,
+          reason: "ref_not_committed",
+        });
+
+        const rb = await recoverPendingPublishAt(wtDir, "rollback", { env });
+        expect(rb).toEqual({
+          ok: true,
+          action: "rolled_back",
+          headSha: wtHead,
+        });
+        expect("retainedTargetBranch" in rb).toBe(false);
+        expect(await git(wtDir, env, "symbolic-ref", "--no-recurse", "HEAD")).toBe("refs/heads/wt/base");
+        expect(await git(wtDir, env, "rev-parse", "HEAD")).toBe(wtHead);
+        expect(existsSync(join(wtGitDir, PUBLISH_RECOVERY_FILENAME))).toBe(false);
+        expect(existsSync(join(wtGitDir, PUBLISH_LOCK_OWNER_FILENAME))).toBe(false);
+        expect(existsSync(join(wtGitDir, PUBLISH_REF_LOCKS_FILENAME))).toBe(false);
+        expect(existsSync(join(wtGitDir, PUBLISH_GIT_TX_LOCKS_FILENAME))).toBe(false);
+        expect(existsSync(join(wtGitDir, "index.lock"))).toBe(false);
+        expect(
+          (await readdir(wtGitDir)).some((entry) => entry !== PUBLISH_LOCK_FILENAME && entry.endsWith(".lock")),
+        ).toBe(false);
+        if (refFormat === "reftable") {
+          expect((await readdir(join(wtGitDir, "reftable"))).some((entry) => entry.endsWith(".lock"))).toBe(false);
+          expect((await readdir(join(wtCommonDir, "reftable"))).some((entry) => entry.endsWith(".lock"))).toBe(false);
+        }
+      }
+    }
+  }, 25_000);
+
+  it("R3-S3: finish and rollback re-verify index.lock ownership right at cleanup unlink and preserve concurrent foreign index.lock", async () => {
+    const setupEmptyDeltaCrash = async (branchName: string) => {
+      const { root, env } = await setupRepo();
+      const headOid = await git(root, env, "rev-parse", "HEAD");
+      const headTreeOid = await git(root, env, "rev-parse", "HEAD^{tree}");
+      const gitDir = await git(root, env, "rev-parse", "--path-format=absolute", "--git-dir");
+      const recoveryPath = join(gitDir, PUBLISH_RECOVERY_FILENAME);
+      const ownerPath = join(gitDir, PUBLISH_LOCK_OWNER_FILENAME);
+      const indexLockPath = join(gitDir, "index.lock");
+
+      let afterPrepared = false;
+      const crashed = await runAtomicLockedPublishTransaction({
+        repoDir: root,
+        createBranch: true,
+        targetBranch: branchName,
+        expectedCurrentBranch: "main",
+        expectedHeadSha: headOid,
+        expectedIndexTreeOid: headTreeOid,
+        expectedTreeOid: null,
+        filesToStage: [],
+        expectedCommitPaths: [],
+        env,
+        onPrepared: () => {
+          afterPrepared = true;
+          return "commit";
+        },
+        fsyncFile: (f) => {
+          if (afterPrepared && f === join(gitDir, "HEAD")) {
+            throw Object.assign(new Error("EIO after empty-delta commit"), { code: "EIO" });
+          }
+          defaultFsyncFile(f);
+        },
+      });
+      expect(crashed).toMatchObject({
+        ok: false,
+        stage: "index_install",
+        targetOid: headOid,
+        recoveryPending: true,
+      });
+      return { root, env, headOid, gitDir, recoveryPath, ownerPath, indexLockPath };
+    };
+
+    // Sub-case A: interrupted sentinel removal + concurrent foreign index.lock arriving before finish cleanup unlink
+    {
+      const ctx = await setupEmptyDeltaCrash("ship/r3s3/finish-race");
+      unlinkSync(ctx.indexLockPath);
+      let injected = false;
+      let foreignIno = -1;
+      const res = await recoverPendingPublishAt(ctx.root, "finish", {
+        env: ctx.env,
+        fsyncFile: (f) => {
+          if (!injected && f === join(ctx.gitDir, "HEAD")) {
+            injected = true;
+            writeFileSync(ctx.indexLockPath, "foreign-concurrent-update-index-lock\n", "utf8");
+            foreignIno = lstatSync(ctx.indexLockPath).ino;
+          }
+          defaultFsyncFile(f);
+        },
+      });
+      expect(injected).toBe(true);
+      expect(res).toEqual({ ok: true, action: "already_installed", headSha: ctx.headOid });
+      expect(existsSync(ctx.recoveryPath)).toBe(false);
+      expect(existsSync(ctx.ownerPath)).toBe(false);
+      expect(existsSync(ctx.indexLockPath)).toBe(true);
+      expect(readFileSync(ctx.indexLockPath, "utf8")).toBe("foreign-concurrent-update-index-lock\n");
+      expect(lstatSync(ctx.indexLockPath).ino).toBe(foreignIno);
+    }
+
+    // Sub-case B: interrupted sentinel removal + concurrent foreign index.lock arriving before rollback cleanup unlink
+    {
+      const ctx = await setupEmptyDeltaCrash("ship/r3s3/rollback-race");
+      unlinkSync(ctx.indexLockPath);
+      let injected = false;
+      let foreignIno = -1;
+      const res = await recoverPendingPublishAt(ctx.root, "rollback", {
+        env: ctx.env,
+        fsyncFile: (f) => {
+          if (!injected && f === join(ctx.gitDir, "HEAD")) {
+            injected = true;
+            writeFileSync(ctx.indexLockPath, "foreign-concurrent-rollback-index-lock\n", "utf8");
+            foreignIno = lstatSync(ctx.indexLockPath).ino;
+          }
+          defaultFsyncFile(f);
+        },
+      });
+      expect(injected).toBe(true);
+      expect(res).toEqual({
+        ok: true,
+        action: "rolled_back",
+        headSha: ctx.headOid,
+        retainedTargetBranch: "ship/r3s3/rollback-race",
+      });
+      expect(await git(ctx.root, ctx.env, "symbolic-ref", "--no-recurse", "HEAD")).toBe("refs/heads/main");
+      expect(existsSync(ctx.recoveryPath)).toBe(false);
+      expect(existsSync(ctx.ownerPath)).toBe(false);
+      expect(existsSync(ctx.indexLockPath)).toBe(true);
+      expect(readFileSync(ctx.indexLockPath, "utf8")).toBe("foreign-concurrent-rollback-index-lock\n");
+      expect(lstatSync(ctx.indexLockPath).ino).toBe(foreignIno);
+    }
+
+    // Sub-case C: sentinel present at start, replaced by foreign index.lock right before cleanup unlink -> fail closed
+    for (const mode of ["finish", "rollback"] as const) {
+      const ctx = await setupEmptyDeltaCrash(`ship/r3s3/swapped-${mode}`);
+      let injected = false;
+      let foreignIno = -1;
+      const res = await recoverPendingPublishAt(ctx.root, mode, {
+        env: ctx.env,
+        fsyncFile: (f) => {
+          if (!injected && f === join(ctx.gitDir, "HEAD")) {
+            injected = true;
+            unlinkSync(ctx.indexLockPath);
+            writeFileSync(ctx.indexLockPath, "foreign-swapped-lock\n", "utf8");
+            foreignIno = lstatSync(ctx.indexLockPath).ino;
+          }
+          defaultFsyncFile(f);
+        },
+      });
+      expect(injected).toBe(true);
+      expect(res).toMatchObject({ ok: false, reason: "invalid_index_lock" });
+      expect(existsSync(ctx.indexLockPath)).toBe(true);
+      expect(readFileSync(ctx.indexLockPath, "utf8")).toBe("foreign-swapped-lock\n");
+      expect(lstatSync(ctx.indexLockPath).ino).toBe(foreignIno);
+      expect(existsSync(ctx.recoveryPath)).toBe(true);
+    }
+
+    // Sub-case D: prepared index.lock replaced by foreign index.lock right before rollback cleanup unlink -> fail closed
+    {
+      const { root, env } = await setupRepo();
+      await writeFile(join(root, "prep.ts"), "export const prep = 1;\n", "utf8");
+      const prep = await stageCandidateTree(root, env, ["prep.ts"]);
+      expect(prep.candidateTreeOid).not.toBeNull();
+      const indexLockPath = join(prep.gitDir, "index.lock");
+      const recoveryPath = join(prep.gitDir, PUBLISH_RECOVERY_FILENAME);
+
+      const crashed = await runAtomicLockedPublishTransaction({
+        repoDir: root,
+        createBranch: true,
+        targetBranch: "ship/r3s3/prepared-swap",
+        expectedCurrentBranch: "main",
+        expectedHeadSha: prep.headSha,
+        expectedIndexTreeOid: prep.indexTreeOid,
+        expectedTreeOid: prep.candidateTreeOid,
+        filesToStage: ["prep.ts"],
+        expectedCommitPaths: ["prep.ts"],
+        commitMessage: "ship: prepared swap test",
+        env,
+        onBeforeIndexRename: () => {
+          throw new Error("Crash with prepared index.lock");
+        },
+      });
+      expect(crashed).toMatchObject({
+        ok: false,
+        stage: "index_install",
+        recoveryPending: true,
+      });
+
+      let injected = false;
+      let foreignIno = -1;
+      const res = await recoverPendingPublishAt(root, "rollback", {
+        env,
+        fsyncFile: (f) => {
+          if (!injected && f === join(prep.gitDir, "HEAD")) {
+            injected = true;
+            unlinkSync(indexLockPath);
+            writeFileSync(indexLockPath, "foreign-prepared-replacement\n", "utf8");
+            foreignIno = lstatSync(indexLockPath).ino;
+          }
+          defaultFsyncFile(f);
+        },
+      });
+      expect(injected).toBe(true);
+      expect(res).toMatchObject({ ok: false, reason: "invalid_index_lock" });
+      expect(existsSync(indexLockPath)).toBe(true);
+      expect(readFileSync(indexLockPath, "utf8")).toBe("foreign-prepared-replacement\n");
+      expect(lstatSync(indexLockPath).ino).toBe(foreignIno);
+      expect(existsSync(recoveryPath)).toBe(true);
     }
   }, 25_000);
 });
