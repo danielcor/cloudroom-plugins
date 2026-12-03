@@ -41,6 +41,36 @@ export const inspectCheckoutOutputSchema = z
 
 export type CheckoutInspection = z.infer<typeof inspectCheckoutOutputSchema>;
 
+export const safeStringRecordSchema = z
+  .custom<Record<string, string>>(
+    (val) => {
+      if (typeof val !== "object" || val === null || Array.isArray(val)) return false;
+      const proto = Object.getPrototypeOf(val);
+      if (proto !== Object.prototype && proto !== null) return false;
+      if (Object.getOwnPropertySymbols(val).length > 0) return false;
+      for (const key of Object.getOwnPropertyNames(val)) {
+        const desc = Object.getOwnPropertyDescriptor(val, key);
+        if (!desc || !desc.enumerable || !("value" in desc) || typeof desc.value !== "string") {
+          return false;
+        }
+      }
+      return true;
+    },
+    { message: "Expected a plain string record" },
+  )
+  .transform((src): Record<string, string> => {
+    const out: Record<string, string> = {};
+    for (const key of Object.keys(src)) {
+      Object.defineProperty(out, key, {
+        value: src[key]!,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return out;
+  });
+
 export const hostContract = defineRpcContract({
   inspectCheckout: {
     experimental_retryable: true,
@@ -53,7 +83,7 @@ export const hostContract = defineRpcContract({
     output: z
       .object({
         ok: z.boolean(),
-        pins: z.record(z.string(), z.string()),
+        pins: safeStringRecordSchema,
         error: z.string().nullable(),
       })
       .strict(),
@@ -63,7 +93,7 @@ export const hostContract = defineRpcContract({
     input: z
       .object({
         root: z.string().min(1).max(4096),
-        expectedPins: z.record(z.string(), z.string()),
+        expectedPins: safeStringRecordSchema,
       })
       .strict(),
     output: z

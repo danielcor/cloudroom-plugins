@@ -373,6 +373,18 @@ function disambiguateBranchName(baseSuggested: string, defaultBranch: string, ef
   );
 }
 
+const VALID_FILE_FINGERPRINT_RE =
+  /^(?:file:[01]:[0-9a-f]{64}|symlink:[0-9a-f]{64}|deleted|sha256:[^\0\r\n]+)$/u;
+const DIR_FINGERPRINT_RE = /^(?:dir|directory)(?:$|:)/iu;
+
+/** Validate that a file fingerprint represents an admissible inspected file, symlink, deletion, or directory. */
+export function isValidFileFingerprint(fp: unknown): fp is string {
+  if (typeof fp !== "string" || fp === "" || fp !== fp.trim() || /[\0\r\n]/u.test(fp)) {
+    return false;
+  }
+  return VALID_FILE_FINGERPRINT_RE.test(fp) || DIR_FINGERPRINT_RE.test(fp);
+}
+
 /** Evaluate deterministic safety and repository guardrails to produce a PublishPlan or blockers. */
 export function runPreflight(input: PreflightInput): PreflightResult {
   const { inspection, repoMeta, existingPr } = input;
@@ -697,7 +709,7 @@ export function runPreflight(input: PreflightInput): PreflightResult {
   const missingFingerprints: string[] = [];
   for (const file of filesToStage) {
     const fp = Object.hasOwn(input.fileFingerprints, file) ? input.fileFingerprints[file] : undefined;
-    if (typeof fp !== "string" || fp.trim() === "" || /[\0\r\n]/u.test(fp)) {
+    if (!isValidFileFingerprint(fp)) {
       missingFingerprints.push(file);
       continue;
     }
@@ -759,7 +771,7 @@ export function runPreflight(input: PreflightInput): PreflightResult {
     const fileRawNoSlash = file.replace(/\/+$/u, "");
     const isExplicitDir = dirRawSet.has(file) || dirRawSet.has(fileRawNoSlash);
     const fp = Object.hasOwn(input.fileFingerprints, file) ? input.fileFingerprints[file] : undefined;
-    const hasDirFingerprint = typeof fp === "string" && /^(?:dir|directory)(?:$|:)/iu.test(fp);
+    const hasDirFingerprint = typeof fp === "string" && DIR_FINGERPRINT_RE.test(fp);
     if (isExplicitDir || hasDirFingerprint) {
       directoryPathsHit.push(file);
     }
