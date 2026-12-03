@@ -955,6 +955,19 @@ async function runInteractiveUpdateRef(opts: {
     notify();
   });
 
+  const removeGitTxLocksRecordAfterCleanExit = (): { ok: true } | { ok: false; stderr: string } => {
+    try {
+      if (pathEntryExistsNoFollow(gitTxLocksPath)) {
+        unlinkSync(gitTxLocksPath);
+        opts.dirFsync(opts.gitDir);
+      }
+      gitTxRecordWritten = false;
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, stderr: err instanceof Error ? err.message : String(err) };
+    }
+  };
+
   try {
     if (!writeStdin("start\0") || !(await waitFor(() => stdout.includes("start: ok\n")))) {
       return { ok: false, stage: "start", stdout, stderr };
@@ -962,18 +975,22 @@ async function runInteractiveUpdateRef(opts: {
 
     const childPid = child.pid;
     const procStartTime = childPid !== undefined ? readProcStartTimeTicks(childPid) : undefined;
-    const headBeforePrepare =
-      opts.refFormat === "files" && !opts.lockHead
+    const checkImplicitHead =
+      !opts.lockHead &&
+      (opts.refFormat === "files" || (opts.refFormat === "reftable" && opts.gitDir !== opts.commonDir));
+    const readHeadSymrefForTx = async (): Promise<string | null> =>
+      opts.refFormat === "files"
         ? readHeadSymrefTargetNoFollow(opts.gitDir)
-        : null;
+        : readDirectSymrefNoRecurse(opts.repoDir, "HEAD", opts.envs);
+    const headBeforePrepare = checkImplicitHead ? await readHeadSymrefForTx() : null;
 
     if (!writeStdin(`${opts.commands}prepare\0`) || !(await waitFor(() => stdout.includes("prepare: ok\n")))) {
       return { ok: false, stage: "prepare", stdout, stderr };
     }
 
     let implicitHeadLockedByGit = false;
-    if (opts.refFormat === "files" && !opts.lockHead) {
-      const headAfterPrepare = readHeadSymrefTargetNoFollow(opts.gitDir);
+    if (checkImplicitHead) {
+      const headAfterPrepare = await readHeadSymrefForTx();
       if (headAfterPrepare !== headBeforePrepare) {
         await abortAndClose();
         return {
@@ -1005,7 +1022,9 @@ async function runInteractiveUpdateRef(opts: {
         const isRequiredReftableTarget =
           target.kind === "reftable" &&
           ((target.scope === "common" && (uniqueBranches.length > 0 || opts.gitDir === opts.commonDir)) ||
-            (target.scope === "worktree" && opts.lockHead && opts.gitDir !== opts.commonDir));
+            (target.scope === "worktree" &&
+              (opts.lockHead || implicitHeadLockedByGit) &&
+              opts.gitDir !== opts.commonDir));
         const statInfo = readRegularFileStatAndSha256NoFollow(lockPath);
         if (statInfo === null) {
           if (opts.refFormat === "files" || isRequiredReftableTarget) {
@@ -1121,16 +1140,15 @@ async function runInteractiveUpdateRef(opts: {
         return { ok: false, stage: "finalize", stdout, stderr };
       }
       if (gitTxRecordWritten) {
-        const cleanRes = cleanupAbandonedGitTxLocks(opts.gitDir, opts.commonDir, opts.dirFsync);
+        const cleanRes = removeGitTxLocksRecordAfterCleanExit();
         if (!cleanRes.ok) {
           return {
             ok: false,
-            stage: cleanRes.reason === "dir_sync_failed" ? "dir_sync_failed" : "lock",
+            stage: "dir_sync_failed",
             stdout,
             stderr: cleanRes.stderr,
           };
         }
-        gitTxRecordWritten = false;
       }
       return { ok: true, decision: "abort", stdout, stderr };
     }
@@ -1174,10 +1192,7 @@ async function runInteractiveUpdateRef(opts: {
       return { ok: false, stage: "finalize", stdout, stderr };
     }
     if (gitTxRecordWritten) {
-      const cleanRes = cleanupAbandonedGitTxLocks(opts.gitDir, opts.commonDir, opts.dirFsync);
-      if (cleanRes.ok) {
-        gitTxRecordWritten = false;
-      }
+      removeGitTxLocksRecordAfterCleanExit();
     }
     return { ok: true, decision: "commit", stdout, stderr };
   } finally {
@@ -1804,6 +1819,65 @@ function doesOwnedGitTxLockMatchEntry(
   });
 }
 
+function cleanupVerifiedLockEntries<T>(opts: {
+  recordPath: string;
+  gitDir: string;
+  entries: readonly T[];
+  resolvePath: (entry: T) => string;
+  matchesOwner: (lockPath: string, entry: T) => boolean;
+  describeMismatch: (entry: T) => string;
+  dirFsync: DirFsyncFn;
+}): { ok: true; cleanedCount: number } | { ok: false; reason: "lock_failed" | "dir_sync_failed"; stderr: string } {
+  const presentByPath = new Map<string, T>();
+  for (const entry of opts.entries) {
+    const lockPath = opts.resolvePath(entry);
+    if (pathEntryExistsNoFollow(lockPath)) {
+      if (!opts.matchesOwner(lockPath, entry)) {
+        return {
+          ok: false,
+          reason: "lock_failed",
+          stderr: opts.describeMismatch(entry),
+        };
+      }
+      presentByPath.set(lockPath, entry);
+    }
+  }
+
+  let cleanedCount = 0;
+  try {
+    for (const entry of [...opts.entries].reverse()) {
+      const lockPath = opts.resolvePath(entry);
+      const verifiedEntry = presentByPath.get(lockPath);
+      if (verifiedEntry !== undefined && pathEntryExistsNoFollow(lockPath)) {
+        if (!opts.matchesOwner(lockPath, verifiedEntry)) {
+          return {
+            ok: false,
+            reason: "lock_failed",
+            stderr: `Existing lock ${lockPath} changed before cleanup unlink.`,
+          };
+        }
+        unlinkSync(lockPath);
+        cleanedCount += 1;
+      }
+      const lockDir = dirname(lockPath);
+      if (pathEntryExistsNoFollow(lockDir)) {
+        opts.dirFsync(lockDir);
+      }
+    }
+    if (pathEntryExistsNoFollow(opts.recordPath)) {
+      unlinkSync(opts.recordPath);
+      opts.dirFsync(opts.gitDir);
+    }
+    return { ok: true, cleanedCount };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: "dir_sync_failed",
+      stderr: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 function cleanupAbandonedGitTxLocks(
   gitDir: string,
   commonDir: string,
@@ -1827,42 +1901,16 @@ function cleanupAbandonedGitTxLocks(
     };
   }
 
-  for (const entry of record.locks) {
-    const lockPath = resolveGitTxLockPath(gitDir, commonDir, entry.target);
-    if (pathEntryExistsNoFollow(lockPath) && !doesOwnedGitTxLockMatchEntry(lockPath, entry)) {
-      return {
-        ok: false,
-        reason: "lock_failed",
-        stderr: `Existing Git transaction lock ${lockPath} does not match abandoned Ship transaction.`,
-      };
-    }
-  }
-
-  let cleanedCount = 0;
-  try {
-    for (const entry of [...record.locks].reverse()) {
-      const lockPath = resolveGitTxLockPath(gitDir, commonDir, entry.target);
-      if (pathEntryExistsNoFollow(lockPath)) {
-        unlinkSync(lockPath);
-        cleanedCount += 1;
-      }
-      const lockDir = dirname(lockPath);
-      if (pathEntryExistsNoFollow(lockDir)) {
-        dirFsync(lockDir);
-      }
-    }
-    if (pathEntryExistsNoFollow(gitTxLocksPath)) {
-      unlinkSync(gitTxLocksPath);
-      dirFsync(gitDir);
-    }
-    return { ok: true, cleanedCount };
-  } catch (err) {
-    return {
-      ok: false,
-      reason: "dir_sync_failed",
-      stderr: err instanceof Error ? err.message : String(err),
-    };
-  }
+  return cleanupVerifiedLockEntries({
+    recordPath: gitTxLocksPath,
+    gitDir,
+    entries: record.locks,
+    resolvePath: (entry) => resolveGitTxLockPath(gitDir, commonDir, entry.target),
+    matchesOwner: (lockPath, entry) => doesOwnedGitTxLockMatchEntry(lockPath, entry),
+    describeMismatch: (entry) =>
+      `Existing Git transaction lock ${resolveGitTxLockPath(gitDir, commonDir, entry.target)} does not match abandoned Ship transaction.`,
+    dirFsync,
+  });
 }
 
 function releaseOwnedRefLocks(
@@ -1908,42 +1956,16 @@ function cleanupAbandonedRefLocks(
   const parsed = parseAndValidateRefLocksRecord(refLocksPath);
   if (!parsed.ok) return parsed;
 
-  for (const entry of parsed.record.locks) {
-    const lockPath = join(commonDir, "refs", "heads", `${entry.branch}.lock`);
-    if (pathEntryExistsNoFollow(lockPath) && !doesRefLockMatchOwner(lockPath, entry)) {
-      return {
-        ok: false,
-        reason: "lock_failed",
-        stderr: `Existing ref lock refs/heads/${entry.branch}.lock does not belong to abandoned Ship publish transaction.`,
-      };
-    }
-  }
-
-  let cleanedCount = 0;
-  try {
-    for (const entry of [...parsed.record.locks].reverse()) {
-      const lockPath = join(commonDir, "refs", "heads", `${entry.branch}.lock`);
-      if (pathEntryExistsNoFollow(lockPath)) {
-        unlinkSync(lockPath);
-        cleanedCount += 1;
-      }
-      const lockDir = dirname(lockPath);
-      if (pathEntryExistsNoFollow(lockDir)) {
-        dirFsync(lockDir);
-      }
-    }
-    if (pathEntryExistsNoFollow(refLocksPath)) {
-      unlinkSync(refLocksPath);
-      dirFsync(gitDir);
-    }
-    return { ok: true, cleanedCount };
-  } catch (err) {
-    return {
-      ok: false,
-      reason: "dir_sync_failed",
-      stderr: err instanceof Error ? err.message : String(err),
-    };
-  }
+  return cleanupVerifiedLockEntries({
+    recordPath: refLocksPath,
+    gitDir,
+    entries: parsed.record.locks,
+    resolvePath: (entry) => join(commonDir, "refs", "heads", `${entry.branch}.lock`),
+    matchesOwner: (lockPath, entry) => doesRefLockMatchOwner(lockPath, entry),
+    describeMismatch: (entry) =>
+      `Existing ref lock refs/heads/${entry.branch}.lock does not belong to abandoned Ship publish transaction.`,
+    dirFsync,
+  });
 }
 
 function cleanupAbandonedPreJournalLock(
@@ -2512,7 +2534,21 @@ async function recoverPendingPublishLocked(
                     invalidIndexLockDuringRename = true;
                     throw verifyErr;
                   }
+                  // Mutual-exclusion scope boundary: normal Git processes open index.lock with O_CREAT | O_EXCL
+                  // and cannot overwrite an existing lockfile. Because POSIX rename(2) operates by path rather than
+                  // file descriptor (matching Git's own commit_lock_file()), a hostile replacement during
+                  // fsyncSync/renameSync lies outside lockfile mutual exclusion; the post-rename inode check ensures
+                  // recovery fails closed rather than deleting the journal if the installed inode differs.
                   renameSync(indexLockPath, liveIndexPath);
+                  const installedStat = lstatSync(liveIndexPath);
+                  if (
+                    !installedStat.isFile() ||
+                    installedStat.dev !== ownerRecord.preparedDev ||
+                    installedStat.ino !== ownerRecord.preparedIno
+                  ) {
+                    invalidIndexLockDuringRename = true;
+                    throw new Error("Installed live index device/inode did not match verified prepared index.lock.");
+                  }
                   renameSucceeded = true;
                   fsyncRefBackendDirs(
                     gitDir,

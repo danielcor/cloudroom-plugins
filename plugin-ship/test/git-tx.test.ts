@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readFileSync, renameSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { copyFile, chmod, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -20,6 +20,7 @@ import {
   recoverPendingPublishAt,
   releaseCheckoutPublishLock,
   runAtomicLockedPublishTransaction,
+  sha256FileNoFollow,
 } from "../src/publish/git-tx.js";
 
 const execFileAsync = promisify(execFile);
@@ -2492,5 +2493,222 @@ describe("git-tx transactional commit & crash durability", () => {
       expect(lstatSync(ctx.indexLockPath).ino).toBe(replacementIno);
       expect(existsSync(ctx.recoveryPath)).toBe(true);
     }
+  }, 25_000);
+
+  it("R5-S1: git-tx and ref-lock cleanups skip absent paths and recheck ownership before unlink", async () => {
+    // Sub-case A: cleanupAbandonedGitTxLocks skips HEAD.lock that was absent at initial validation
+    // even if a concurrent Git writer acquires HEAD.lock during refs/heads dirSync
+    {
+      const { root, env } = await setupRepo("files");
+      const gitDir = await git(root, env, "rev-parse", "--path-format=absolute", "--git-dir");
+      const commonDir = await git(root, env, "rev-parse", "--path-format=absolute", "--git-common-dir");
+      const dead = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
+      const deadPid = dead.pid!;
+      expect(deadPid).toBeGreaterThan(0);
+
+      const mainLockPath = join(commonDir, "refs", "heads", "main.lock");
+      const headLockPath = join(gitDir, "HEAD.lock");
+      writeFileSync(mainLockPath, "abandoned-main-ref-lock\n", "utf8");
+      const mainLockStat = lstatSync(mainLockPath);
+      const mainLockSha = sha256FileNoFollow(mainLockPath)!;
+
+      writeFileSync(
+        join(gitDir, PUBLISH_GIT_TX_LOCKS_FILENAME),
+        `${JSON.stringify({
+          version: 1,
+          pid: deadPid,
+          prepared: true,
+          locks: [
+            {
+              target: { kind: "head" },
+              dev: 1,
+              ino: 1,
+              sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            },
+            {
+              target: { kind: "branch", branch: "main" },
+              dev: mainLockStat.dev,
+              ino: mainLockStat.ino,
+              sha256: mainLockSha,
+            },
+          ],
+        })}\n`,
+        "utf8",
+      );
+
+      let injected = false;
+      let foreignIno = -1;
+      const rb = await recoverPendingPublishAt(root, "rollback", {
+        env,
+        fsyncDirectory: (dirPath) => {
+          if (!injected && dirPath === join(commonDir, "refs", "heads") && !existsSync(mainLockPath)) {
+            injected = true;
+            writeFileSync(headLockPath, "concurrent-git-head-lock\n", "utf8");
+            foreignIno = lstatSync(headLockPath).ino;
+          }
+          defaultFsyncDirectory(dirPath);
+        },
+      });
+
+      expect(injected).toBe(true);
+      expect(rb).toMatchObject({ ok: true, action: "cleaned_uncommitted" });
+      expect(existsSync(mainLockPath)).toBe(false);
+      expect(existsSync(join(gitDir, PUBLISH_GIT_TX_LOCKS_FILENAME))).toBe(false);
+      expect(existsSync(headLockPath)).toBe(true);
+      expect(readFileSync(headLockPath, "utf8")).toBe("concurrent-git-head-lock\n");
+      expect(lstatSync(headLockPath).ino).toBe(foreignIno);
+    }
+
+    // Sub-case B: cleanupAbandonedRefLocks skips branch-a.lock that was absent at initial validation
+    // even if a concurrent writer acquires branch-a.lock during refs/heads dirSync
+    {
+      const { root, env } = await setupRepo("files");
+      const gitDir = await git(root, env, "rev-parse", "--path-format=absolute", "--git-dir");
+      const commonDir = await git(root, env, "rev-parse", "--path-format=absolute", "--git-common-dir");
+      const branchALockPath = join(commonDir, "refs", "heads", "branch-a.lock");
+      const branchBLockPath = join(commonDir, "refs", "heads", "branch-b.lock");
+      const nonceB = "b".repeat(64);
+      writeFileSync(branchBLockPath, `SHIP_ABANDONED_REF_LOCK_V1:${nonceB}\n`, "utf8");
+      const stB = lstatSync(branchBLockPath);
+
+      writeFileSync(
+        join(gitDir, PUBLISH_REF_LOCKS_FILENAME),
+        `${JSON.stringify({
+          version: 1,
+          locks: [
+            { branch: "branch-a", nonce: "a".repeat(64), dev: 1, ino: 1 },
+            { branch: "branch-b", nonce: nonceB, dev: stB.dev, ino: stB.ino },
+          ],
+        })}\n`,
+        "utf8",
+      );
+
+      let injected = false;
+      let foreignIno = -1;
+      const rb = await recoverPendingPublishAt(root, "rollback", {
+        env,
+        fsyncDirectory: (dirPath) => {
+          if (!injected && dirPath === join(commonDir, "refs", "heads") && !existsSync(branchBLockPath)) {
+            injected = true;
+            writeFileSync(branchALockPath, "concurrent-ref-lock\n", "utf8");
+            foreignIno = lstatSync(branchALockPath).ino;
+          }
+          defaultFsyncDirectory(dirPath);
+        },
+      });
+
+      expect(injected).toBe(true);
+      expect(rb).toMatchObject({ ok: true, action: "cleaned_uncommitted" });
+      expect(existsSync(branchBLockPath)).toBe(false);
+      expect(existsSync(join(gitDir, PUBLISH_REF_LOCKS_FILENAME))).toBe(false);
+      expect(existsSync(branchALockPath)).toBe(true);
+      expect(readFileSync(branchALockPath, "utf8")).toBe("concurrent-ref-lock\n");
+      expect(lstatSync(branchALockPath).ino).toBe(foreignIno);
+    }
+
+    // Sub-case C: lock present at initial validation, swapped right before unlinkSync -> fail closed without unlinking
+    {
+      const { root, env } = await setupRepo("files");
+      const gitDir = await git(root, env, "rev-parse", "--path-format=absolute", "--git-dir");
+      const commonDir = await git(root, env, "rev-parse", "--path-format=absolute", "--git-common-dir");
+      const mainLockPath = join(commonDir, "refs", "heads", "main.lock");
+      const otherLockPath = join(commonDir, "refs", "heads", "other.lock");
+      const nonceMain = "c".repeat(64);
+      const nonceOther = "d".repeat(64);
+      writeFileSync(mainLockPath, `SHIP_ABANDONED_REF_LOCK_V1:${nonceMain}\n`, "utf8");
+      writeFileSync(otherLockPath, `SHIP_ABANDONED_REF_LOCK_V1:${nonceOther}\n`, "utf8");
+      const stMain = lstatSync(mainLockPath);
+      const stOther = lstatSync(otherLockPath);
+
+      writeFileSync(
+        join(gitDir, PUBLISH_REF_LOCKS_FILENAME),
+        `${JSON.stringify({
+          version: 1,
+          locks: [
+            { branch: "main", nonce: nonceMain, dev: stMain.dev, ino: stMain.ino },
+            { branch: "other", nonce: nonceOther, dev: stOther.dev, ino: stOther.ino },
+          ],
+        })}\n`,
+        "utf8",
+      );
+
+      let swapped = false;
+      let foreignIno = -1;
+      const rb = await recoverPendingPublishAt(root, "rollback", {
+        env,
+        fsyncDirectory: (dirPath) => {
+          if (!swapped && dirPath === join(commonDir, "refs", "heads") && !existsSync(otherLockPath)) {
+            swapped = true;
+            unlinkSync(mainLockPath);
+            writeFileSync(mainLockPath, "foreign-swapped-main-lock\n", "utf8");
+            foreignIno = lstatSync(mainLockPath).ino;
+          }
+          defaultFsyncDirectory(dirPath);
+        },
+      });
+
+      expect(swapped).toBe(true);
+      expect(rb).toMatchObject({ ok: false, reason: "lock_failed" });
+      expect(existsSync(mainLockPath)).toBe(true);
+      expect(readFileSync(mainLockPath, "utf8")).toBe("foreign-swapped-main-lock\n");
+      expect(lstatSync(mainLockPath).ino).toBe(foreignIno);
+      expect(existsSync(join(gitDir, PUBLISH_REF_LOCKS_FILENAME))).toBe(true);
+    }
+  }, 25_000);
+
+  it("R5-S3: linked reftable worktree branch tx requires positive ownership of implicit worktree HEAD lock", async () => {
+    const { root, env } = await setupRepo("reftable");
+    const wtParent = await mkdtemp(join(tmpdir(), "ship-gittx-r5s3-wt-"));
+    dirs.push(wtParent);
+    const wtDir = join(wtParent, "wt");
+    await git(root, env, "worktree", "add", "-b", "wt/base", wtDir);
+
+    await writeFile(join(wtDir, "r5s3.ts"), "export const r5s3 = 1;\n", "utf8");
+    const prep = await stageCandidateTree(wtDir, env, ["r5s3.ts"]);
+    expect(prep.candidateTreeOid).not.toBeNull();
+
+    const wtLockPath = join(prep.gitDir, "reftable", "tables.list.lock");
+    const blocked = await runAtomicLockedPublishTransaction({
+      repoDir: wtDir,
+      createBranch: false,
+      targetBranch: "wt/base",
+      expectedCurrentBranch: "wt/base",
+      expectedHeadSha: prep.headSha,
+      expectedIndexTreeOid: prep.indexTreeOid,
+      expectedTreeOid: prep.candidateTreeOid,
+      filesToStage: ["r5s3.ts"],
+      expectedCommitPaths: ["r5s3.ts"],
+      commitMessage: "ship: r5s3 implicit worktree HEAD lock",
+      env,
+      checkProcessHoldsOpenInode: (_pid, dev, ino) => {
+        if (existsSync(wtLockPath)) {
+          const st = lstatSync(wtLockPath);
+          if (st.dev === dev && st.ino === ino) return null;
+        }
+        return true;
+      },
+    });
+
+    expect(blocked).toMatchObject({ ok: false, stage: "finalize" });
+    expect(await git(wtDir, env, "rev-parse", "HEAD")).toBe(prep.headSha);
+    expect(existsSync(join(prep.gitDir, PUBLISH_GIT_TX_LOCKS_FILENAME))).toBe(false);
+    expect(existsSync(wtLockPath)).toBe(false);
+    expect(existsSync(join(prep.commonDir, "reftable", "tables.list.lock"))).toBe(false);
+
+    // Subsequent normal publish succeeds cleanly without stranded locks
+    const retry = await runAtomicLockedPublishTransaction({
+      repoDir: wtDir,
+      createBranch: false,
+      targetBranch: "wt/base",
+      expectedCurrentBranch: "wt/base",
+      expectedHeadSha: prep.headSha,
+      expectedIndexTreeOid: prep.indexTreeOid,
+      expectedTreeOid: prep.candidateTreeOid,
+      filesToStage: ["r5s3.ts"],
+      expectedCommitPaths: ["r5s3.ts"],
+      commitMessage: "ship: r5s3 retry",
+      env,
+    });
+    expect(retry).toMatchObject({ ok: true, decision: "commit" });
   }, 25_000);
 });
