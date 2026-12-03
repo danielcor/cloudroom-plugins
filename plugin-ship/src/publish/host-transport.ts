@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
+import { constants as fsConstants, type Stats } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -74,8 +74,17 @@ export interface FileFingerprintResult {
   unreadableError: boolean;
 }
 
+export interface AnchoredParentDirLinux {
+  topRoot: string;
+  parentSegs: readonly string[];
+  parentHandle: Awaited<ReturnType<typeof open>>;
+  expectedParentPath: string;
+  parentDev: number;
+  parentIno: number;
+}
+
 type AnchoredParentWalkResult =
-  | { kind: "ok"; parentHandle: Awaited<ReturnType<typeof open>>; expectedParentPath: string }
+  | { kind: "ok"; anchored: AnchoredParentDirLinux }
   | { kind: "missing_parent" }
   | { kind: "non_dir_parent" }
   | { kind: "symlink_parent" }
@@ -85,6 +94,19 @@ type AnchoredParentWalkResult =
 function joinCanonicalPosixPath(cleanTopRoot: string, segs: readonly string[]): string {
   if (segs.length === 0) return cleanTopRoot;
   return cleanTopRoot === "/" ? `/${segs.join("/")}` : `${cleanTopRoot}/${segs.join("/")}`;
+}
+
+function dirDriftFailure(): FileFingerprintResult {
+  return { fingerprint: "error:DIR_DRIFT", isDirectory: false, isHardlink: false, unreadableError: true };
+}
+
+function errorCodeFailure(code: string): FileFingerprintResult {
+  return { fingerprint: `error:${code}`, isDirectory: false, isHardlink: false, unreadableError: true };
+}
+
+function dirDriftResult(check: "ok" | "drift" | { error: string }): FileFingerprintResult | null {
+  if (check === "ok") return null;
+  return check === "drift" ? dirDriftFailure() : errorCodeFailure(check.error);
 }
 
 async function verifyFdPathMatches(
@@ -100,19 +122,21 @@ async function verifyFdPathMatches(
   }
 }
 
-async function verifyExpectedFdPaths(
-  checks: ReadonlyArray<readonly [fd: number, expectedPath: string]>,
-): Promise<FileFingerprintResult | null> {
-  for (const [fd, expectedPath] of checks) {
-    const check = await verifyFdPathMatches(fd, expectedPath);
-    if (check === "drift") {
-      return { fingerprint: "error:DIR_DRIFT", isDirectory: false, isHardlink: false, unreadableError: true };
-    }
-    if (check !== "ok") {
-      return { fingerprint: `error:${check.error}`, isDirectory: false, isHardlink: false, unreadableError: true };
-    }
+async function verifyDirHandleAnchored(
+  dirHandle: Awaited<ReturnType<typeof open>>,
+  expectedPath: string,
+): Promise<"ok" | "drift" | { error: string }> {
+  let st: Stats;
+  try {
+    st = await dirHandle.stat();
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    return { error: code ?? "ERR" };
   }
-  return null;
+  if (!st.isDirectory() || st.nlink === 0) {
+    return "drift";
+  }
+  return verifyFdPathMatches(dirHandle.fd, expectedPath);
 }
 
 async function openAnchoredRootDirLinux(topRoot: string): Promise<AnchoredParentWalkResult> {
@@ -158,6 +182,19 @@ async function openAnchoredRootDirLinux(topRoot: string): Promise<AnchoredParent
     }
   }
 
+  let rootStat: Stats;
+  try {
+    rootStat = await curDir.stat();
+  } catch (err) {
+    await curDir.close().catch(() => undefined);
+    const code = (err as NodeJS.ErrnoException).code;
+    return { kind: "error", code: code ?? "ERR" };
+  }
+  if (!rootStat.isDirectory() || rootStat.nlink === 0) {
+    await curDir.close().catch(() => undefined);
+    return { kind: "dir_drift" };
+  }
+
   const rootCheck = await verifyFdPathMatches(curDir.fd, cleanTopRoot);
   if (rootCheck === "drift") {
     await curDir.close().catch(() => undefined);
@@ -168,7 +205,17 @@ async function openAnchoredRootDirLinux(topRoot: string): Promise<AnchoredParent
     return { kind: "error", code: rootCheck.error };
   }
 
-  return { kind: "ok", parentHandle: curDir, expectedParentPath: cleanTopRoot };
+  return {
+    kind: "ok",
+    anchored: {
+      topRoot: cleanTopRoot,
+      parentSegs: [],
+      parentHandle: curDir,
+      expectedParentPath: cleanTopRoot,
+      parentDev: rootStat.dev,
+      parentIno: rootStat.ino,
+    },
+  };
 }
 
 async function walkAnchoredParentDirsLinux(
@@ -179,11 +226,14 @@ async function walkAnchoredParentDirsLinux(
   if (rootOpen.kind !== "ok") {
     return rootOpen;
   }
-  let curDir = rootOpen.parentHandle;
+  if (parentSegs.length === 0) {
+    return rootOpen;
+  }
+  let curDir = rootOpen.anchored.parentHandle;
 
   for (let i = 0; i < parentSegs.length; i += 1) {
     const seg = parentSegs[i]!;
-    const expectedCurPath = joinCanonicalPosixPath(rootOpen.expectedParentPath, parentSegs.slice(0, i));
+    const expectedCurPath = joinCanonicalPosixPath(rootOpen.anchored.expectedParentPath, parentSegs.slice(0, i));
     const segPath = `/proc/self/fd/${curDir.fd}/${seg}`;
     try {
       const nextDir = await open(segPath, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
@@ -192,7 +242,7 @@ async function walkAnchoredParentDirsLinux(
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === "ENOTDIR") {
-        const preCheck = await verifyFdPathMatches(curDir.fd, expectedCurPath);
+        const preCheck = await verifyDirHandleAnchored(curDir, expectedCurPath);
         if (preCheck !== "ok") {
           await curDir.close().catch(() => undefined);
           return preCheck === "drift" ? { kind: "dir_drift" } : { kind: "error", code: preCheck.error };
@@ -207,7 +257,7 @@ async function walkAnchoredParentDirsLinux(
             await curDir.close().catch(() => undefined);
             return { kind: "error", code: "ENOTDIR" };
           }
-          const postCheck = await verifyFdPathMatches(curDir.fd, expectedCurPath);
+          const postCheck = await verifyDirHandleAnchored(curDir, expectedCurPath);
           await curDir.close().catch(() => undefined);
           if (postCheck === "drift") return { kind: "dir_drift" };
           if (postCheck !== "ok") return { kind: "error", code: postCheck.error };
@@ -219,7 +269,7 @@ async function walkAnchoredParentDirsLinux(
         }
       }
       if (code === "ENOENT") {
-        const check = await verifyFdPathMatches(curDir.fd, expectedCurPath);
+        const check = await verifyDirHandleAnchored(curDir, expectedCurPath);
         await curDir.close().catch(() => undefined);
         if (check === "drift") return { kind: "dir_drift" };
         if (check !== "ok") return { kind: "error", code: check.error };
@@ -231,16 +281,37 @@ async function walkAnchoredParentDirsLinux(
     }
   }
 
-  const expectedParentPath = joinCanonicalPosixPath(rootOpen.expectedParentPath, parentSegs);
-  if (parentSegs.length > 0) {
-    const finalCheck = await verifyFdPathMatches(curDir.fd, expectedParentPath);
-    if (finalCheck !== "ok") {
-      await curDir.close().catch(() => undefined);
-      return finalCheck === "drift" ? { kind: "dir_drift" } : { kind: "error", code: finalCheck.error };
-    }
+  let finalStat: Stats;
+  try {
+    finalStat = await curDir.stat();
+  } catch (err) {
+    await curDir.close().catch(() => undefined);
+    const code = (err as NodeJS.ErrnoException).code;
+    return { kind: "error", code: code ?? "ERR" };
+  }
+  if (!finalStat.isDirectory() || finalStat.nlink === 0) {
+    await curDir.close().catch(() => undefined);
+    return { kind: "dir_drift" };
   }
 
-  return { kind: "ok", parentHandle: curDir, expectedParentPath };
+  const expectedParentPath = joinCanonicalPosixPath(rootOpen.anchored.expectedParentPath, parentSegs);
+  const finalCheck = await verifyFdPathMatches(curDir.fd, expectedParentPath);
+  if (finalCheck !== "ok") {
+    await curDir.close().catch(() => undefined);
+    return finalCheck === "drift" ? { kind: "dir_drift" } : { kind: "error", code: finalCheck.error };
+  }
+
+  return {
+    kind: "ok",
+    anchored: {
+      topRoot: rootOpen.anchored.topRoot,
+      parentSegs: [...parentSegs],
+      parentHandle: curDir,
+      expectedParentPath,
+      parentDev: finalStat.dev,
+      parentIno: finalStat.ino,
+    },
+  };
 }
 
 /** Return true if `topRoot` or any parent directory segment contains a symlink or non-directory (fails closed off Linux). */
@@ -259,7 +330,7 @@ export async function hasSymlinkParentSegment(
   }
   const walked = await walkAnchoredParentDirsLinux(topRoot, segs.slice(0, -1));
   if (walked.kind === "ok") {
-    await walked.parentHandle.close().catch(() => undefined);
+    await walked.anchored.parentHandle.close().catch(() => undefined);
     return false;
   }
   return walked.kind !== "missing_parent";
@@ -267,8 +338,8 @@ export async function hasSymlinkParentSegment(
 
 async function fingerprintOpenFileHandle(
   fh: Awaited<ReturnType<typeof open>>,
+  fStat: Stats,
 ): Promise<FileFingerprintResult> {
-  const fStat = await fh.stat();
   if (fStat.isDirectory()) {
     return { fingerprint: `dir:${fStat.ino}`, isDirectory: true, isHardlink: false, unreadableError: false };
   }
@@ -292,88 +363,260 @@ async function fingerprintOpenFileHandle(
   };
 }
 
+type LiveParentWalkOutcome<T> =
+  | { kind: "ok"; value: T }
+  | { kind: "fail"; result: FileFingerprintResult };
+
+async function withVerifiedLiveParentLinux<T>(
+  anchored: AnchoredParentDirLinux,
+  run: (liveAnchored: AnchoredParentDirLinux) => Promise<LiveParentWalkOutcome<T>>,
+): Promise<LiveParentWalkOutcome<T>> {
+  const preParentErr = dirDriftResult(
+    await verifyDirHandleAnchored(anchored.parentHandle, anchored.expectedParentPath),
+  );
+  if (preParentErr) {
+    return { kind: "fail", result: preParentErr };
+  }
+
+  const liveWalk = await walkAnchoredParentDirsLinux(anchored.topRoot, anchored.parentSegs);
+  if (liveWalk.kind !== "ok") {
+    return {
+      kind: "fail",
+      result: liveWalk.kind === "error" ? errorCodeFailure(liveWalk.code) : dirDriftFailure(),
+    };
+  }
+
+  try {
+    if (
+      liveWalk.anchored.parentDev !== anchored.parentDev ||
+      liveWalk.anchored.parentIno !== anchored.parentIno
+    ) {
+      return { kind: "fail", result: dirDriftFailure() };
+    }
+
+    const outcome = await run(liveWalk.anchored);
+    const postLiveErr = dirDriftResult(
+      await verifyDirHandleAnchored(liveWalk.anchored.parentHandle, anchored.expectedParentPath),
+    );
+    if (postLiveErr) {
+      return { kind: "fail", result: postLiveErr };
+    }
+    const postOrigErr = dirDriftResult(
+      await verifyDirHandleAnchored(anchored.parentHandle, anchored.expectedParentPath),
+    );
+    if (postOrigErr) {
+      return { kind: "fail", result: postOrigErr };
+    }
+    return outcome;
+  } finally {
+    await liveWalk.anchored.parentHandle.close().catch(() => undefined);
+  }
+}
+
+/**
+ * Re-walk from `anchored.topRoot` while holding `fh` open and verify that the live checkout entry
+ * at `leaf` still identifies the exact same device, inode, and file type (defeating `(deleted)` spoofing).
+ */
+export async function verifyLiveLeafMatchesOpenedLinux(
+  anchored: AnchoredParentDirLinux,
+  leaf: string,
+  fh: Awaited<ReturnType<typeof open>>,
+  openedStat: Stats,
+): Promise<{ ok: true; isHardlink: boolean } | { ok: false; result: FileFingerprintResult }> {
+  let postStat: Stats;
+  try {
+    postStat = await fh.stat();
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    return { ok: false, result: errorCodeFailure(code ?? "ERR") };
+  }
+  if (postStat.nlink === 0 || postStat.dev !== openedStat.dev || postStat.ino !== openedStat.ino) {
+    return { ok: false, result: dirDriftFailure() };
+  }
+
+  const leafPathErr = dirDriftResult(
+    await verifyFdPathMatches(fh.fd, joinCanonicalPosixPath(anchored.expectedParentPath, [leaf])),
+  );
+  if (leafPathErr) {
+    return { ok: false, result: leafPathErr };
+  }
+
+  const outcome = await withVerifiedLiveParentLinux(anchored, async (liveAnchored) => {
+    const liveLeafPath = `/proc/self/fd/${liveAnchored.parentHandle.fd}/${leaf}`;
+    let liveLeafStat: Stats;
+    try {
+      liveLeafStat = await lstat(liveLeafPath);
+    } catch (lstatErr) {
+      const lCode = (lstatErr as NodeJS.ErrnoException).code;
+      return {
+        kind: "fail",
+        result: lCode === "ENOENT" || lCode === "ENOTDIR" ? dirDriftFailure() : errorCodeFailure(lCode ?? "ERR"),
+      };
+    }
+
+    if (
+      liveLeafStat.dev !== openedStat.dev ||
+      liveLeafStat.ino !== openedStat.ino ||
+      (liveLeafStat.mode & fsConstants.S_IFMT) !== (openedStat.mode & fsConstants.S_IFMT) ||
+      liveLeafStat.nlink === 0
+    ) {
+      return { kind: "fail", result: dirDriftFailure() };
+    }
+
+    return {
+      kind: "ok",
+      value: openedStat.nlink > 1 || postStat.nlink > 1 || liveLeafStat.nlink > 1,
+    };
+  });
+
+  return outcome.kind === "ok"
+    ? { ok: true, isHardlink: outcome.value }
+    : { ok: false, result: outcome.result };
+}
+
 /**
  * Fingerprint a leaf beneath an already-opened, root-verified Linux directory handle while failing closed
- * if either the parent directory or opened leaf descriptor drifts away from its expected canonical path.
+ * if the parent directory, opened descriptor, or live root-walked entry drifts or disappears.
  */
 export async function fingerprintAnchoredLeafLinux(
-  parentHandle: Awaited<ReturnType<typeof open>>,
-  expectedParentPath: string,
+  anchored: AnchoredParentDirLinux,
   leaf: string,
 ): Promise<FileFingerprintResult> {
-  const preOpenDrift = await verifyExpectedFdPaths([[parentHandle.fd, expectedParentPath]]);
-  if (preOpenDrift) return preOpenDrift;
+  const preOpenErr = dirDriftResult(
+    await verifyDirHandleAnchored(anchored.parentHandle, anchored.expectedParentPath),
+  );
+  if (preOpenErr) return preOpenErr;
 
-  const expectedLeafPath = joinCanonicalPosixPath(expectedParentPath, [leaf]);
-  const leafPath = `/proc/self/fd/${parentHandle.fd}/${leaf}`;
+  const expectedLeafPath = joinCanonicalPosixPath(anchored.expectedParentPath, [leaf]);
+  const leafPath = `/proc/self/fd/${anchored.parentHandle.fd}/${leaf}`;
   let fh: Awaited<ReturnType<typeof open>> | null = null;
   try {
     fh = await open(leafPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | (fsConstants.O_NONBLOCK ?? 0));
-    const postOpenDrift = await verifyExpectedFdPaths([
-      [parentHandle.fd, expectedParentPath],
-      [fh.fd, expectedLeafPath],
-    ]);
-    if (postOpenDrift) return postOpenDrift;
+    const openedStat = await fh.stat();
+    if (openedStat.nlink === 0) {
+      return dirDriftFailure();
+    }
+    const preReadParentErr = dirDriftResult(
+      await verifyDirHandleAnchored(anchored.parentHandle, anchored.expectedParentPath),
+    );
+    if (preReadParentErr) return preReadParentErr;
+    const preReadLeafErr = dirDriftResult(await verifyFdPathMatches(fh.fd, expectedLeafPath));
+    if (preReadLeafErr) return preReadLeafErr;
 
-    const result = await fingerprintOpenFileHandle(fh);
-    const postReadDrift = await verifyExpectedFdPaths([
-      [parentHandle.fd, expectedParentPath],
-      [fh.fd, expectedLeafPath],
-    ]);
-    if (postReadDrift) return postReadDrift;
-    return result;
+    const result = await fingerprintOpenFileHandle(fh, openedStat);
+    const liveCheck = await verifyLiveLeafMatchesOpenedLinux(anchored, leaf, fh, openedStat);
+    if (!liveCheck.ok) return liveCheck.result;
+    return result.isDirectory ? result : { ...result, isHardlink: liveCheck.isHardlink };
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") {
-      const driftErr = await verifyExpectedFdPaths([[parentHandle.fd, expectedParentPath]]);
-      if (driftErr) return driftErr;
-      return { fingerprint: "deleted", isDirectory: false, isHardlink: false, unreadableError: false };
+      const outcome = await withVerifiedLiveParentLinux(anchored, async (liveAnchored) => {
+        const liveLeafPath = `/proc/self/fd/${liveAnchored.parentHandle.fd}/${leaf}`;
+        try {
+          await lstat(liveLeafPath);
+          return { kind: "fail", result: dirDriftFailure() };
+        } catch (lstatErr) {
+          const lCode = (lstatErr as NodeJS.ErrnoException).code;
+          if (lCode === "ENOENT" || lCode === "ENOTDIR") {
+            return {
+              kind: "ok",
+              value: { fingerprint: "deleted", isDirectory: false, isHardlink: false, unreadableError: false },
+            };
+          }
+          return { kind: "fail", result: errorCodeFailure(lCode ?? "ERR") };
+        }
+      });
+      return outcome.kind === "ok" ? outcome.value : outcome.result;
     }
     if (code === "ELOOP") {
-      const preReadlinkDrift = await verifyExpectedFdPaths([[parentHandle.fd, expectedParentPath]]);
-      if (preReadlinkDrift) return preReadlinkDrift;
+      const preReadlinkErr = dirDriftResult(
+        await verifyDirHandleAnchored(anchored.parentHandle, anchored.expectedParentPath),
+      );
+      if (preReadlinkErr) return preReadlinkErr;
+      let target1: Buffer;
       try {
-        const target = await readlink(leafPath, { encoding: "buffer" });
-        const postReadlinkDrift = await verifyExpectedFdPaths([[parentHandle.fd, expectedParentPath]]);
-        if (postReadlinkDrift) return postReadlinkDrift;
-        const hex = createHash("sha256").update(target).digest("hex");
-        return { fingerprint: `symlink:${hex}`, isDirectory: false, isHardlink: false, unreadableError: false };
+        target1 = await readlink(leafPath, { encoding: "buffer" });
       } catch {
-        const catchDrift = await verifyExpectedFdPaths([[parentHandle.fd, expectedParentPath]]);
-        if (catchDrift) return catchDrift;
-        return { fingerprint: "error:READLINK", isDirectory: false, isHardlink: false, unreadableError: true };
+        const catchDriftErr = dirDriftResult(
+          await verifyDirHandleAnchored(anchored.parentHandle, anchored.expectedParentPath),
+        );
+        return catchDriftErr ?? errorCodeFailure("READLINK");
       }
+
+      const outcome = await withVerifiedLiveParentLinux(anchored, async (liveAnchored) => {
+        const liveLeafPath = `/proc/self/fd/${liveAnchored.parentHandle.fd}/${leaf}`;
+        try {
+          const liveLeafStat = await lstat(liveLeafPath);
+          if (!liveLeafStat.isSymbolicLink() || liveLeafStat.nlink === 0) {
+            return { kind: "fail", result: dirDriftFailure() };
+          }
+          const target2 = await readlink(liveLeafPath, { encoding: "buffer" });
+          if (!target2.equals(target1)) {
+            return { kind: "fail", result: dirDriftFailure() };
+          }
+          const hex = createHash("sha256").update(target1).digest("hex");
+          return {
+            kind: "ok",
+            value: { fingerprint: `symlink:${hex}`, isDirectory: false, isHardlink: false, unreadableError: false },
+          };
+        } catch (symErr) {
+          const sCode = (symErr as NodeJS.ErrnoException).code;
+          return {
+            kind: "fail",
+            result: sCode === "ENOENT" || sCode === "ENOTDIR" ? dirDriftFailure() : errorCodeFailure("READLINK"),
+          };
+        }
+      });
+      return outcome.kind === "ok" ? outcome.value : outcome.result;
     }
     if (code === "EISDIR") {
-      const preLstatDrift = await verifyExpectedFdPaths([[parentHandle.fd, expectedParentPath]]);
-      if (preLstatDrift) return preLstatDrift;
+      const preLstatErr = dirDriftResult(
+        await verifyDirHandleAnchored(anchored.parentHandle, anchored.expectedParentPath),
+      );
+      if (preLstatErr) return preLstatErr;
+      let st: Stats;
       try {
-        const st = await lstat(leafPath);
-        const postLstatDrift = await verifyExpectedFdPaths([[parentHandle.fd, expectedParentPath]]);
-        if (postLstatDrift) return postLstatDrift;
-        return st.isDirectory()
-          ? { fingerprint: `dir:${st.ino}`, isDirectory: true, isHardlink: false, unreadableError: false }
-          : { fingerprint: "error:EISDIR", isDirectory: false, isHardlink: false, unreadableError: true };
+        st = await lstat(leafPath);
       } catch (dirErr) {
-        const catchDrift = await verifyExpectedFdPaths([[parentHandle.fd, expectedParentPath]]);
-        if (catchDrift) return catchDrift;
+        const catchDriftErr = dirDriftResult(
+          await verifyDirHandleAnchored(anchored.parentHandle, anchored.expectedParentPath),
+        );
+        if (catchDriftErr) return catchDriftErr;
         const dCode = (dirErr as NodeJS.ErrnoException).code;
-        return {
-          fingerprint: `error:${dCode ?? "EISDIR"}`,
-          isDirectory: false,
-          isHardlink: false,
-          unreadableError: true,
-        };
+        return errorCodeFailure(dCode ?? "EISDIR");
       }
+
+      const outcome = await withVerifiedLiveParentLinux(anchored, async (liveAnchored) => {
+        const liveLeafPath = `/proc/self/fd/${liveAnchored.parentHandle.fd}/${leaf}`;
+        try {
+          const liveLeafStat = await lstat(liveLeafPath);
+          if (
+            !st.isDirectory() ||
+            !liveLeafStat.isDirectory() ||
+            liveLeafStat.nlink === 0 ||
+            liveLeafStat.dev !== st.dev ||
+            liveLeafStat.ino !== st.ino
+          ) {
+            return { kind: "fail", result: dirDriftFailure() };
+          }
+          return {
+            kind: "ok",
+            value: { fingerprint: `dir:${st.ino}`, isDirectory: true, isHardlink: false, unreadableError: false },
+          };
+        } catch (dirErr) {
+          const dCode = (dirErr as NodeJS.ErrnoException).code;
+          return {
+            kind: "fail",
+            result: dCode === "ENOENT" || dCode === "ENOTDIR" ? dirDriftFailure() : errorCodeFailure(dCode ?? "EISDIR"),
+          };
+        }
+      });
+      return outcome.kind === "ok" ? outcome.value : outcome.result;
     }
-    const errDrift = await verifyExpectedFdPaths([[parentHandle.fd, expectedParentPath]]);
-    if (errDrift) return errDrift;
-    return {
-      fingerprint: `error:${code ?? "ERR"}`,
-      isDirectory: false,
-      isHardlink: false,
-      unreadableError: true,
-    };
+    const errDrift = dirDriftResult(
+      await verifyDirHandleAnchored(anchored.parentHandle, anchored.expectedParentPath),
+    );
+    return errDrift ?? errorCodeFailure(code ?? "ERR");
   } finally {
     if (fh) {
       await fh.close().catch(() => undefined);
@@ -392,7 +635,7 @@ export async function computeFileFingerprint(
 ): Promise<FileFingerprintResult> {
   const platform = opts.platform ?? process.platform;
   if (platform !== "linux") {
-    return { fingerprint: "error:UNSUPPORTED_PLATFORM", isDirectory: false, isHardlink: false, unreadableError: true };
+    return errorCodeFailure("UNSUPPORTED_PLATFORM");
   }
 
   const segs = parseRelativeSegments(rel, { allowTrailingDirMarker: true });
@@ -408,16 +651,16 @@ export async function computeFileFingerprint(
     return { fingerprint: "symlink_parent", isDirectory: false, isHardlink: false, unreadableError: true };
   }
   if (walked.kind === "dir_drift") {
-    return { fingerprint: "error:DIR_DRIFT", isDirectory: false, isHardlink: false, unreadableError: true };
+    return dirDriftFailure();
   }
   if (walked.kind === "error") {
-    return { fingerprint: `error:${walked.code}`, isDirectory: false, isHardlink: false, unreadableError: true };
+    return errorCodeFailure(walked.code);
   }
 
   try {
-    return await fingerprintAnchoredLeafLinux(walked.parentHandle, walked.expectedParentPath, segs[segs.length - 1]!);
+    return await fingerprintAnchoredLeafLinux(walked.anchored, segs[segs.length - 1]!);
   } finally {
-    await walked.parentHandle.close().catch(() => undefined);
+    await walked.anchored.parentHandle.close().catch(() => undefined);
   }
 }
 

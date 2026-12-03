@@ -1,7 +1,23 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { access, chmod, link, mkdir, mkdtemp, open, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import {
+  access,
+  chmod,
+  link,
+  mkdir,
+  mkdtemp,
+  open,
+  readFile,
+  readlink,
+  rename,
+  rm,
+  rmdir,
+  stat,
+  symlink,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -22,6 +38,8 @@ import {
   resolveApprovedPushBaseSha,
   serializeGitConfigEntry,
   validateConfigStdoutHasNoUrlRewrite,
+  verifyLiveLeafMatchesOpenedLinux,
+  type AnchoredParentDirLinux,
 } from "../src/publish/host-transport.js";
 import type { ExecResult } from "../src/safety/git-exec.js";
 
@@ -241,6 +259,12 @@ describe("host transport validation, anchored fingerprinting, and strict fingerp
         });
       }
 
+      // Live file literally ending in " (deleted)" hashes cleanly without false positives
+      await writeFile(join(repoDir, "realdir", "x (deleted)"), "real literal deleted suffix\n", "utf8");
+      const literalDeletedFp = await computeFileFingerprint(repoDir, "realdir/x (deleted)");
+      expect(literalDeletedFp).toMatchObject({ isDirectory: false, isHardlink: false, unreadableError: false });
+      expect(literalDeletedFp.fingerprint).toMatch(/^file:0:[0-9a-f]{64}$/u);
+
       // Concurrent directory drift detection on an already-opened anchored parent descriptor
       const driftDir = join(repoDir, "driftdir");
       const movedDriftDir = join(base, "moved-driftdir");
@@ -249,7 +273,16 @@ describe("host transport validation, anchored fingerprinting, and strict fingerp
       await symlink("leaf.txt", join(driftDir, "sym.txt"));
       const driftHandle = await open(driftDir, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
       try {
-        const beforeDrift = await fingerprintAnchoredLeafLinux(driftHandle, driftDir, "leaf.txt");
+        const driftStat = await driftHandle.stat();
+        const anchoredDrift: AnchoredParentDirLinux = {
+          topRoot: repoDir,
+          parentSegs: ["driftdir"],
+          parentHandle: driftHandle,
+          expectedParentPath: driftDir,
+          parentDev: driftStat.dev,
+          parentIno: driftStat.ino,
+        };
+        const beforeDrift = await fingerprintAnchoredLeafLinux(anchoredDrift, "leaf.txt");
         expect(beforeDrift.fingerprint).toMatch(/^file:0:[0-9a-f]{64}$/u);
 
         await rename(driftDir, movedDriftDir);
@@ -257,7 +290,7 @@ describe("host transport validation, anchored fingerprinting, and strict fingerp
         await writeFile(join(driftDir, "leaf.txt"), "new replacement content\n", "utf8");
 
         for (const driftedLeaf of ["leaf.txt", "sym.txt", "absent.txt"]) {
-          expect(await fingerprintAnchoredLeafLinux(driftHandle, driftDir, driftedLeaf)).toEqual({
+          expect(await fingerprintAnchoredLeafLinux(anchoredDrift, driftedLeaf)).toEqual({
             fingerprint: "error:DIR_DRIFT",
             isDirectory: false,
             isHardlink: false,
@@ -266,6 +299,94 @@ describe("host transport validation, anchored fingerprinting, and strict fingerp
         }
       } finally {
         await driftHandle.close();
+      }
+
+      // Spoof defense: "spoof (deleted)" renamed + unlinked (with surviving hardlink so nlink === 1) + replacement file
+      const spoofOrigPath = join(repoDir, "realdir", "spoof (deleted)");
+      const spoofMovedPath = join(repoDir, "realdir", "spoof");
+      const spoofKeepPath = join(repoDir, "realdir", "spoof-keep");
+      await writeFile(spoofOrigPath, "spoof secret\n", "utf8");
+      await link(spoofOrigPath, spoofKeepPath);
+      const realdirPath = join(repoDir, "realdir");
+      const realdirHandle = await open(realdirPath, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
+      let spoofFh: Awaited<ReturnType<typeof open>> | null = null;
+      try {
+        const realdirStat = await realdirHandle.stat();
+        const anchoredRealdir: AnchoredParentDirLinux = {
+          topRoot: repoDir,
+          parentSegs: ["realdir"],
+          parentHandle: realdirHandle,
+          expectedParentPath: realdirPath,
+          parentDev: realdirStat.dev,
+          parentIno: realdirStat.ino,
+        };
+        spoofFh = await open(spoofOrigPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+        const openedStat = await spoofFh.stat();
+
+        await rename(spoofOrigPath, spoofMovedPath);
+        await unlink(spoofMovedPath);
+        expect(await readlink(`/proc/self/fd/${spoofFh.fd}`)).toBe(spoofOrigPath);
+        expect((await spoofFh.stat()).nlink).toBe(1);
+
+        expect(await verifyLiveLeafMatchesOpenedLinux(anchoredRealdir, "spoof (deleted)", spoofFh, openedStat)).toEqual({
+          ok: false,
+          result: {
+            fingerprint: "error:DIR_DRIFT",
+            isDirectory: false,
+            isHardlink: false,
+            unreadableError: true,
+          },
+        });
+
+        await writeFile(spoofOrigPath, "brand new inode content\n", "utf8");
+        expect(await verifyLiveLeafMatchesOpenedLinux(anchoredRealdir, "spoof (deleted)", spoofFh, openedStat)).toEqual({
+          ok: false,
+          result: {
+            fingerprint: "error:DIR_DRIFT",
+            isDirectory: false,
+            isHardlink: false,
+            unreadableError: true,
+          },
+        });
+      } finally {
+        if (spoofFh) await spoofFh.close().catch(() => undefined);
+        await realdirHandle.close().catch(() => undefined);
+      }
+
+      // Spoof defense: "dir (deleted)" renamed + rmdir'd while parent directory fd remains open
+      const deletedDirOrig = join(repoDir, "dir (deleted)");
+      const deletedDirRenamed = join(repoDir, "dir");
+      await mkdir(deletedDirOrig);
+      const deletedDirHandle = await open(
+        deletedDirOrig,
+        fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW,
+      );
+      try {
+        const deletedDirStat = await deletedDirHandle.stat();
+        await rename(deletedDirOrig, deletedDirRenamed);
+        await rmdir(deletedDirRenamed);
+        expect(await readlink(`/proc/self/fd/${deletedDirHandle.fd}`)).toBe(deletedDirOrig);
+
+        expect(
+          await fingerprintAnchoredLeafLinux(
+            {
+              topRoot: repoDir,
+              parentSegs: ["dir (deleted)"],
+              parentHandle: deletedDirHandle,
+              expectedParentPath: deletedDirOrig,
+              parentDev: deletedDirStat.dev,
+              parentIno: deletedDirStat.ino,
+            },
+            "leaf.txt",
+          ),
+        ).toEqual({
+          fingerprint: "error:DIR_DRIFT",
+          isDirectory: false,
+          isHardlink: false,
+          unreadableError: true,
+        });
+      } finally {
+        await deletedDirHandle.close().catch(() => undefined);
       }
     },
   );
@@ -426,13 +547,7 @@ describe("host transport validation, anchored fingerprinting, and strict fingerp
       { key: "bad section.key", value: "secret-val" },
       { key: "http.1badvar", value: "secret-val" },
     ]) {
-      try {
-        serializeGitConfigEntry(badEntry);
-        throw new Error("Expected serializeGitConfigEntry to throw");
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        expect(msg).not.toContain("secret-val");
-      }
+      expect(() => serializeGitConfigEntry(badEntry)).toThrow(/^Invalid transport Git config entry\.$/u);
     }
 
     // Scoped transport isolation + bare ls-remote base verification
@@ -592,9 +707,13 @@ describe("host transport validation, anchored fingerprinting, and strict fingerp
         await transportRes.transport.cleanup();
       }
 
-      // Unavailable TMPDIR returns typed failure instead of rejecting
-      const prevTmpdir = process.env.TMPDIR;
-      process.env.TMPDIR = join(root, "missing-tmpdir-parent", "child");
+      // Unavailable temp directory returns typed failure instead of rejecting (POSIX + Windows)
+      const tmpEnvKeys = process.platform === "win32" ? (["TEMP", "TMP"] as const) : (["TMPDIR"] as const);
+      const prevTmpEnv = new Map<string, string | undefined>(tmpEnvKeys.map((k) => [k, process.env[k]]));
+      const missingTmpDir = join(root, "missing-tmpdir-parent", "child");
+      for (const k of tmpEnvKeys) {
+        process.env[k] = missingTmpDir;
+      }
       try {
         const mkFail = await createValidatedTransportGitDir({
           topRoot: root,
@@ -603,7 +722,7 @@ describe("host transport validation, anchored fingerprinting, and strict fingerp
           headOid: headSha,
           envs,
         });
-        expect(mkFail).toEqual({ ok: false, reason: expect.any(String) });
+        expect(mkFail).toEqual({ ok: false, reason: expect.stringContaining("ENOENT") });
 
         const resolvedMkFail = await resolveApprovedPushBaseSha({
           topRoot: root,
@@ -616,8 +735,10 @@ describe("host transport validation, anchored fingerprinting, and strict fingerp
         });
         expect(resolvedMkFail).toEqual({ ok: false, reason: "history_base_unresolved" });
       } finally {
-        if (prevTmpdir === undefined) delete process.env.TMPDIR;
-        else process.env.TMPDIR = prevTmpdir;
+        for (const [k, v] of prevTmpEnv) {
+          if (v === undefined) delete process.env[k];
+          else process.env[k] = v;
+        }
       }
 
       // Real U+2028 URL rewrite subsection in repo config fails readAndValidateEndpointConfig
