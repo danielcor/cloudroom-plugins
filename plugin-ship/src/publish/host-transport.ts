@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { constants as fsConstants, type Stats } from "node:fs";
+import { constants as fsConstants, type BigIntStats } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -74,13 +74,30 @@ export interface FileFingerprintResult {
   unreadableError: boolean;
 }
 
+const S_IFMT_BIGINT = BigInt(fsConstants.S_IFMT);
+const EXEC_BITS_BIGINT = 0o111n;
+
+function hasExecBit(mode: bigint): boolean {
+  return (mode & EXEC_BITS_BIGINT) !== 0n;
+}
+
+function matchesOpenedLeafIdentity(candidate: BigIntStats, opened: BigIntStats): boolean {
+  return (
+    candidate.nlink > 0n &&
+    candidate.dev === opened.dev &&
+    candidate.ino === opened.ino &&
+    (candidate.mode & S_IFMT_BIGINT) === (opened.mode & S_IFMT_BIGINT) &&
+    (!opened.isFile() || hasExecBit(candidate.mode) === hasExecBit(opened.mode))
+  );
+}
+
 export interface AnchoredParentDirLinux {
   topRoot: string;
   parentSegs: readonly string[];
   parentHandle: Awaited<ReturnType<typeof open>>;
   expectedParentPath: string;
-  parentDev: number;
-  parentIno: number;
+  parentDev: bigint;
+  parentIno: bigint;
 }
 
 type AnchoredParentWalkResult =
@@ -126,14 +143,14 @@ async function verifyDirHandleAnchored(
   dirHandle: Awaited<ReturnType<typeof open>>,
   expectedPath: string,
 ): Promise<"ok" | "drift" | { error: string }> {
-  let st: Stats;
+  let st: BigIntStats;
   try {
-    st = await dirHandle.stat();
+    st = await dirHandle.stat({ bigint: true });
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     return { error: code ?? "ERR" };
   }
-  if (!st.isDirectory() || st.nlink === 0) {
+  if (!st.isDirectory() || st.nlink === 0n) {
     return "drift";
   }
   return verifyFdPathMatches(dirHandle.fd, expectedPath);
@@ -167,7 +184,7 @@ async function openAnchoredRootDirLinux(topRoot: string): Promise<AnchoredParent
       const code = (err as NodeJS.ErrnoException).code;
       if (code === "ENOTDIR") {
         try {
-          const st = await lstat(segPath);
+          const st = await lstat(segPath, { bigint: true });
           await curDir.close().catch(() => undefined);
           return st.isSymbolicLink() ? { kind: "symlink_parent" } : { kind: "error", code: "ENOTDIR" };
         } catch (lstatErr) {
@@ -182,15 +199,15 @@ async function openAnchoredRootDirLinux(topRoot: string): Promise<AnchoredParent
     }
   }
 
-  let rootStat: Stats;
+  let rootStat: BigIntStats;
   try {
-    rootStat = await curDir.stat();
+    rootStat = await curDir.stat({ bigint: true });
   } catch (err) {
     await curDir.close().catch(() => undefined);
     const code = (err as NodeJS.ErrnoException).code;
     return { kind: "error", code: code ?? "ERR" };
   }
-  if (!rootStat.isDirectory() || rootStat.nlink === 0) {
+  if (!rootStat.isDirectory() || rootStat.nlink === 0n) {
     await curDir.close().catch(() => undefined);
     return { kind: "dir_drift" };
   }
@@ -248,7 +265,7 @@ async function walkAnchoredParentDirsLinux(
           return preCheck === "drift" ? { kind: "dir_drift" } : { kind: "error", code: preCheck.error };
         }
         try {
-          const st = await lstat(segPath);
+          const st = await lstat(segPath, { bigint: true });
           if (st.isSymbolicLink()) {
             await curDir.close().catch(() => undefined);
             return { kind: "symlink_parent" };
@@ -281,15 +298,15 @@ async function walkAnchoredParentDirsLinux(
     }
   }
 
-  let finalStat: Stats;
+  let finalStat: BigIntStats;
   try {
-    finalStat = await curDir.stat();
+    finalStat = await curDir.stat({ bigint: true });
   } catch (err) {
     await curDir.close().catch(() => undefined);
     const code = (err as NodeJS.ErrnoException).code;
     return { kind: "error", code: code ?? "ERR" };
   }
-  if (!finalStat.isDirectory() || finalStat.nlink === 0) {
+  if (!finalStat.isDirectory() || finalStat.nlink === 0n) {
     await curDir.close().catch(() => undefined);
     return { kind: "dir_drift" };
   }
@@ -338,12 +355,12 @@ export async function hasSymlinkParentSegment(
 
 async function fingerprintOpenFileHandle(
   fh: Awaited<ReturnType<typeof open>>,
-  fStat: Stats,
+  fStat: BigIntStats,
 ): Promise<FileFingerprintResult> {
   if (fStat.isDirectory()) {
     return { fingerprint: `dir:${fStat.ino}`, isDirectory: true, isHardlink: false, unreadableError: false };
   }
-  const isHardlink = fStat.nlink > 1;
+  const isHardlink = fStat.nlink > 1n;
   if (!fStat.isFile()) {
     return { fingerprint: `other:${fStat.mode}`, isDirectory: false, isHardlink, unreadableError: true };
   }
@@ -354,7 +371,7 @@ async function fingerprintOpenFileHandle(
     if (bytesRead === 0) break;
     hash.update(buf.subarray(0, bytesRead));
   }
-  const execBit = (fStat.mode & 0o111) !== 0 ? 1 : 0;
+  const execBit = hasExecBit(fStat.mode) ? 1 : 0;
   return {
     fingerprint: `file:${execBit}:${hash.digest("hex")}`,
     isDirectory: false,
@@ -415,22 +432,22 @@ async function withVerifiedLiveParentLinux<T>(
 
 /**
  * Re-walk from `anchored.topRoot` while holding `fh` open and verify that the live checkout entry
- * at `leaf` still identifies the exact same device, inode, and file type (defeating `(deleted)` spoofing).
+ * at `leaf` still identifies the exact same device, inode, file type, and executable bit.
  */
 export async function verifyLiveLeafMatchesOpenedLinux(
   anchored: AnchoredParentDirLinux,
   leaf: string,
   fh: Awaited<ReturnType<typeof open>>,
-  openedStat: Stats,
+  openedStat: BigIntStats,
 ): Promise<{ ok: true; isHardlink: boolean } | { ok: false; result: FileFingerprintResult }> {
-  let postStat: Stats;
+  let postStat: BigIntStats;
   try {
-    postStat = await fh.stat();
+    postStat = await fh.stat({ bigint: true });
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     return { ok: false, result: errorCodeFailure(code ?? "ERR") };
   }
-  if (postStat.nlink === 0 || postStat.dev !== openedStat.dev || postStat.ino !== openedStat.ino) {
+  if (!matchesOpenedLeafIdentity(postStat, openedStat)) {
     return { ok: false, result: dirDriftFailure() };
   }
 
@@ -443,9 +460,9 @@ export async function verifyLiveLeafMatchesOpenedLinux(
 
   const outcome = await withVerifiedLiveParentLinux(anchored, async (liveAnchored) => {
     const liveLeafPath = `/proc/self/fd/${liveAnchored.parentHandle.fd}/${leaf}`;
-    let liveLeafStat: Stats;
+    let liveLeafStat: BigIntStats;
     try {
-      liveLeafStat = await lstat(liveLeafPath);
+      liveLeafStat = await lstat(liveLeafPath, { bigint: true });
     } catch (lstatErr) {
       const lCode = (lstatErr as NodeJS.ErrnoException).code;
       return {
@@ -454,18 +471,13 @@ export async function verifyLiveLeafMatchesOpenedLinux(
       };
     }
 
-    if (
-      liveLeafStat.dev !== openedStat.dev ||
-      liveLeafStat.ino !== openedStat.ino ||
-      (liveLeafStat.mode & fsConstants.S_IFMT) !== (openedStat.mode & fsConstants.S_IFMT) ||
-      liveLeafStat.nlink === 0
-    ) {
+    if (!matchesOpenedLeafIdentity(liveLeafStat, openedStat)) {
       return { kind: "fail", result: dirDriftFailure() };
     }
 
     return {
       kind: "ok",
-      value: openedStat.nlink > 1 || postStat.nlink > 1 || liveLeafStat.nlink > 1,
+      value: openedStat.nlink > 1n || postStat.nlink > 1n || liveLeafStat.nlink > 1n,
     };
   });
 
@@ -492,8 +504,8 @@ export async function fingerprintAnchoredLeafLinux(
   let fh: Awaited<ReturnType<typeof open>> | null = null;
   try {
     fh = await open(leafPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | (fsConstants.O_NONBLOCK ?? 0));
-    const openedStat = await fh.stat();
-    if (openedStat.nlink === 0) {
+    const openedStat = await fh.stat({ bigint: true });
+    if (openedStat.nlink === 0n) {
       return dirDriftFailure();
     }
     const preReadParentErr = dirDriftResult(
@@ -513,7 +525,7 @@ export async function fingerprintAnchoredLeafLinux(
       const outcome = await withVerifiedLiveParentLinux(anchored, async (liveAnchored) => {
         const liveLeafPath = `/proc/self/fd/${liveAnchored.parentHandle.fd}/${leaf}`;
         try {
-          await lstat(liveLeafPath);
+          await lstat(liveLeafPath, { bigint: true });
           return { kind: "fail", result: dirDriftFailure() };
         } catch (lstatErr) {
           const lCode = (lstatErr as NodeJS.ErrnoException).code;
@@ -546,8 +558,8 @@ export async function fingerprintAnchoredLeafLinux(
       const outcome = await withVerifiedLiveParentLinux(anchored, async (liveAnchored) => {
         const liveLeafPath = `/proc/self/fd/${liveAnchored.parentHandle.fd}/${leaf}`;
         try {
-          const liveLeafStat = await lstat(liveLeafPath);
-          if (!liveLeafStat.isSymbolicLink() || liveLeafStat.nlink === 0) {
+          const liveLeafStat = await lstat(liveLeafPath, { bigint: true });
+          if (!liveLeafStat.isSymbolicLink() || liveLeafStat.nlink === 0n) {
             return { kind: "fail", result: dirDriftFailure() };
           }
           const target2 = await readlink(liveLeafPath, { encoding: "buffer" });
@@ -574,9 +586,9 @@ export async function fingerprintAnchoredLeafLinux(
         await verifyDirHandleAnchored(anchored.parentHandle, anchored.expectedParentPath),
       );
       if (preLstatErr) return preLstatErr;
-      let st: Stats;
+      let st: BigIntStats;
       try {
-        st = await lstat(leafPath);
+        st = await lstat(leafPath, { bigint: true });
       } catch (dirErr) {
         const catchDriftErr = dirDriftResult(
           await verifyDirHandleAnchored(anchored.parentHandle, anchored.expectedParentPath),
@@ -589,11 +601,11 @@ export async function fingerprintAnchoredLeafLinux(
       const outcome = await withVerifiedLiveParentLinux(anchored, async (liveAnchored) => {
         const liveLeafPath = `/proc/self/fd/${liveAnchored.parentHandle.fd}/${leaf}`;
         try {
-          const liveLeafStat = await lstat(liveLeafPath);
+          const liveLeafStat = await lstat(liveLeafPath, { bigint: true });
           if (
             !st.isDirectory() ||
             !liveLeafStat.isDirectory() ||
-            liveLeafStat.nlink === 0 ||
+            liveLeafStat.nlink === 0n ||
             liveLeafStat.dev !== st.dev ||
             liveLeafStat.ino !== st.ino
           ) {

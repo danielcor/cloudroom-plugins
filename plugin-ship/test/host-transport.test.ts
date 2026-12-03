@@ -273,7 +273,9 @@ describe("host transport validation, anchored fingerprinting, and strict fingerp
       await symlink("leaf.txt", join(driftDir, "sym.txt"));
       const driftHandle = await open(driftDir, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
       try {
-        const driftStat = await driftHandle.stat();
+        const driftStat = await driftHandle.stat({ bigint: true });
+        expect(typeof driftStat.dev).toBe("bigint");
+        expect(typeof driftStat.ino).toBe("bigint");
         const anchoredDrift: AnchoredParentDirLinux = {
           topRoot: repoDir,
           parentSegs: ["driftdir"],
@@ -284,6 +286,16 @@ describe("host transport validation, anchored fingerprinting, and strict fingerp
         };
         const beforeDrift = await fingerprintAnchoredLeafLinux(anchoredDrift, "leaf.txt");
         expect(beforeDrift.fingerprint).toMatch(/^file:0:[0-9a-f]{64}$/u);
+
+        // Even a 1n parent inode mismatch fails closed with error:DIR_DRIFT
+        expect(
+          await fingerprintAnchoredLeafLinux({ ...anchoredDrift, parentIno: driftStat.ino + 1n }, "leaf.txt"),
+        ).toEqual({
+          fingerprint: "error:DIR_DRIFT",
+          isDirectory: false,
+          isHardlink: false,
+          unreadableError: true,
+        });
 
         await rename(driftDir, movedDriftDir);
         await mkdir(driftDir, { recursive: true });
@@ -301,7 +313,7 @@ describe("host transport validation, anchored fingerprinting, and strict fingerp
         await driftHandle.close();
       }
 
-      // Spoof defense: "spoof (deleted)" renamed + unlinked (with surviving hardlink so nlink === 1) + replacement file
+      // Spoof defense: "spoof (deleted)" renamed + unlinked (with surviving hardlink so nlink === 1n) + replacement file
       const spoofOrigPath = join(repoDir, "realdir", "spoof (deleted)");
       const spoofMovedPath = join(repoDir, "realdir", "spoof");
       const spoofKeepPath = join(repoDir, "realdir", "spoof-keep");
@@ -310,8 +322,9 @@ describe("host transport validation, anchored fingerprinting, and strict fingerp
       const realdirPath = join(repoDir, "realdir");
       const realdirHandle = await open(realdirPath, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
       let spoofFh: Awaited<ReturnType<typeof open>> | null = null;
+      let chmodFh: Awaited<ReturnType<typeof open>> | null = null;
       try {
-        const realdirStat = await realdirHandle.stat();
+        const realdirStat = await realdirHandle.stat({ bigint: true });
         const anchoredRealdir: AnchoredParentDirLinux = {
           topRoot: repoDir,
           parentSegs: ["realdir"],
@@ -321,12 +334,13 @@ describe("host transport validation, anchored fingerprinting, and strict fingerp
           parentIno: realdirStat.ino,
         };
         spoofFh = await open(spoofOrigPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
-        const openedStat = await spoofFh.stat();
+        const openedStat = await spoofFh.stat({ bigint: true });
+        expect(typeof openedStat.ino).toBe("bigint");
 
         await rename(spoofOrigPath, spoofMovedPath);
         await unlink(spoofMovedPath);
         expect(await readlink(`/proc/self/fd/${spoofFh.fd}`)).toBe(spoofOrigPath);
-        expect((await spoofFh.stat()).nlink).toBe(1);
+        expect((await spoofFh.stat({ bigint: true })).nlink).toBe(1n);
 
         expect(await verifyLiveLeafMatchesOpenedLinux(anchoredRealdir, "spoof (deleted)", spoofFh, openedStat)).toEqual({
           ok: false,
@@ -348,7 +362,36 @@ describe("host transport validation, anchored fingerprinting, and strict fingerp
             unreadableError: true,
           },
         });
+
+        // Executable-bit drift during revalidation (0644 -> 0755 and 0755 -> 0644) fails closed with error:DIR_DRIFT
+        const chmodTarget = join(realdirPath, "chmod-drift.sh");
+        await writeFile(chmodTarget, "#!/bin/sh\necho hi\n", "utf8");
+        await chmod(chmodTarget, 0o644);
+        chmodFh = await open(chmodTarget, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+        const nonExecStat = await chmodFh.stat({ bigint: true });
+        await chmod(chmodTarget, 0o755);
+        expect(await verifyLiveLeafMatchesOpenedLinux(anchoredRealdir, "chmod-drift.sh", chmodFh, nonExecStat)).toEqual({
+          ok: false,
+          result: {
+            fingerprint: "error:DIR_DRIFT",
+            isDirectory: false,
+            isHardlink: false,
+            unreadableError: true,
+          },
+        });
+        const execStat = await chmodFh.stat({ bigint: true });
+        await chmod(chmodTarget, 0o644);
+        expect(await verifyLiveLeafMatchesOpenedLinux(anchoredRealdir, "chmod-drift.sh", chmodFh, execStat)).toEqual({
+          ok: false,
+          result: {
+            fingerprint: "error:DIR_DRIFT",
+            isDirectory: false,
+            isHardlink: false,
+            unreadableError: true,
+          },
+        });
       } finally {
+        if (chmodFh) await chmodFh.close().catch(() => undefined);
         if (spoofFh) await spoofFh.close().catch(() => undefined);
         await realdirHandle.close().catch(() => undefined);
       }
@@ -362,7 +405,7 @@ describe("host transport validation, anchored fingerprinting, and strict fingerp
         fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW,
       );
       try {
-        const deletedDirStat = await deletedDirHandle.stat();
+        const deletedDirStat = await deletedDirHandle.stat({ bigint: true });
         await rename(deletedDirOrig, deletedDirRenamed);
         await rmdir(deletedDirRenamed);
         expect(await readlink(`/proc/self/fd/${deletedDirHandle.fd}`)).toBe(deletedDirOrig);
