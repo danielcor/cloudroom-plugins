@@ -22,6 +22,7 @@ import type { CheckoutInspection } from "../src/contract.js";
 import { MIGRATIONS, ShipStore } from "../src/db.js";
 import type { PullRequestSummary, RepoMeta } from "../src/github/client.js";
 import {
+  PUBLISH_LOCK_OWNER_FILENAME,
   PUBLISH_RECOVERY_FILENAME,
   defaultFsyncDirectory,
   pathEntryExistsNoFollow,
@@ -2966,6 +2967,28 @@ describe("preflight validation & guardrails", () => {
       const stagedBytes = readFileSync(dispIdx);
       const indexLockPath = join(gitDir, "index.lock");
       writeFileAtomically(indexLockPath, gitDir, stagedBytes);
+      const idxLockStat = lstatSync(indexLockPath);
+      const idxLockSha = sha256FileNoFollow(indexLockPath)!;
+      const ownerPath = join(gitDir, PUBLISH_LOCK_OWNER_FILENAME);
+      writeFileAtomically(
+        ownerPath,
+        gitDir,
+        Buffer.from(
+          `${JSON.stringify({
+            version: 1,
+            nonce: "a".repeat(64),
+            dev: idxLockStat.dev,
+            ino: idxLockStat.ino,
+            expectedCurrentBranch: "main",
+            expectedHeadSha: headBefore,
+            expectedIndexTreeOid: plan.expectedIndexTreeOid,
+            preparedDev: idxLockStat.dev,
+            preparedIno: idxLockStat.ino,
+            preparedIndexSha256: idxLockSha,
+          })}\n`,
+          "utf8",
+        ),
+      );
       const targetOid = runFixtureGit([
         "-C",
         repoDir,
@@ -2992,8 +3015,8 @@ describe("preflight validation & guardrails", () => {
             targetOid,
             expectedIndexTreeOid: plan.expectedIndexTreeOid,
             expectedTargetTreeOid: verifiedTree,
-            preparedIndexSha256: sha256FileNoFollow(indexLockPath),
-            preparedIndexMtimeSec: Math.floor(lstatSync(indexLockPath).mtimeMs / 1000),
+            preparedIndexSha256: idxLockSha,
+            preparedIndexMtimeSec: Math.floor(idxLockStat.mtimeMs / 1000),
           })}\n`,
           "utf8",
         ),
@@ -3013,6 +3036,7 @@ describe("preflight validation & guardrails", () => {
       });
       expect(existsSync(indexLockPath)).toBe(false);
       expect(existsSync(recoveryPath)).toBe(false);
+      expect(existsSync(ownerPath)).toBe(false);
 
       // Stale uncommitted journal without index.lock (crash after index.lock unlink) is also safely cleaned on rollback
       writeFileAtomically(

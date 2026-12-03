@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { existsSync, lstatSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, renameSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { copyFile, chmod, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -2146,6 +2146,351 @@ describe("git-tx transactional commit & crash durability", () => {
       expect(readFileSync(indexLockPath, "utf8")).toBe("foreign-prepared-replacement\n");
       expect(lstatSync(indexLockPath).ino).toBe(foreignIno);
       expect(existsSync(recoveryPath)).toBe(true);
+    }
+  }, 25_000);
+
+  it("R4-S1: refuses to enroll unverified reftable locks when /proc fd verification returns null or false", async () => {
+    // Sub-case A: required common reftable lock returns null (e.g. /proc/<pid>/fd denied) -> aborts fail-closed without writing git-tx-locks
+    {
+      const { root, env } = await setupRepo("reftable");
+      await writeFile(join(root, "r4s1.ts"), "export const r4s1 = 1;\n", "utf8");
+      const prep = await stageCandidateTree(root, env, ["r4s1.ts"]);
+      expect(prep.candidateTreeOid).not.toBeNull();
+
+      const res = await runAtomicLockedPublishTransaction({
+        repoDir: root,
+        createBranch: false,
+        targetBranch: "main",
+        expectedCurrentBranch: "main",
+        expectedHeadSha: prep.headSha,
+        expectedIndexTreeOid: prep.indexTreeOid,
+        expectedTreeOid: prep.candidateTreeOid,
+        filesToStage: ["r4s1.ts"],
+        expectedCommitPaths: ["r4s1.ts"],
+        commitMessage: "ship: r4s1 proc denied",
+        env,
+        checkProcessHoldsOpenInode: () => null,
+      });
+
+      expect(res).toMatchObject({ ok: false, stage: "finalize" });
+      expect(await git(root, env, "rev-parse", "HEAD")).toBe(prep.headSha);
+      expect(existsSync(join(prep.gitDir, PUBLISH_GIT_TX_LOCKS_FILENAME))).toBe(false);
+      expect(existsSync(join(prep.commonDir, "reftable", "tables.list.lock"))).toBe(false);
+      expect(existsSync(join(prep.gitDir, "index.lock"))).toBe(false);
+      expect(existsSync(join(prep.gitDir, PUBLISH_LOCK_OWNER_FILENAME))).toBe(false);
+    }
+
+    // Sub-case B: linked reftable worktree with live concurrent git update-ref holding worktrees/<wt>/reftable/tables.list.lock
+    const runCommitTreeWithMessage = (
+      cwd: string,
+      execEnv: NodeJS.ProcessEnv,
+      args: readonly string[],
+      stdin: string,
+    ): Promise<{ code: number; stdout: string; stderr: string }> =>
+      new Promise((resolvePromise, rejectPromise) => {
+        const child = spawn("git", ["-C", cwd, ...args], {
+          cwd,
+          env: execEnv,
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        let out = "";
+        let err = "";
+        child.stdout?.setEncoding("utf8");
+        child.stderr?.setEncoding("utf8");
+        child.stdout?.on("data", (chunk: string) => {
+          out += chunk;
+        });
+        child.stderr?.on("data", (chunk: string) => {
+          err += chunk;
+        });
+        child.on("error", rejectPromise);
+        child.on("close", (code) => {
+          resolvePromise({ code: code ?? 1, stdout: out, stderr: err });
+        });
+        child.stdin?.end(stdin);
+      });
+
+    const startPreparedWorktreeTx = async (wtDir: string, env: NodeJS.ProcessEnv) => {
+      const child = spawn("git", ["-C", wtDir, "update-ref", "--no-deref", "--stdin", "-z"], {
+        cwd: wtDir,
+        env,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      let out = "";
+      let err = "";
+      let closed = false;
+      let exitCode: number | null = null;
+      const listeners = new Set<() => void>();
+      const notify = () => {
+        for (const fn of [...listeners]) fn();
+      };
+      const waitUntil = (pred: () => boolean, ms = 10_000): Promise<boolean> =>
+        new Promise((res) => {
+          if (pred() || closed) {
+            res(pred());
+            return;
+          }
+          const timer = setTimeout(() => {
+            cleanup();
+            res(pred());
+          }, ms);
+          const check = () => {
+            if (pred() || closed) {
+              cleanup();
+              res(pred());
+            }
+          };
+          const cleanup = () => {
+            clearTimeout(timer);
+            listeners.delete(check);
+          };
+          listeners.add(check);
+        });
+      child.stdout?.setEncoding("utf8");
+      child.stderr?.setEncoding("utf8");
+      child.stdout?.on("data", (c: string) => {
+        out += c;
+        notify();
+      });
+      child.stderr?.on("data", (c: string) => {
+        err += c;
+        notify();
+      });
+      child.on("close", (code) => {
+        exitCode = code ?? 1;
+        closed = true;
+        notify();
+      });
+      child.stdin!.write("start\0symref-update HEAD\0refs/heads/wt/live\0ref\0refs/heads/wt/other\0prepare\0");
+      const preparedOk = await waitUntil(() => out.includes("prepare: ok\n"));
+      expect(preparedOk, `live git update-ref prepare failed: ${err}`).toBe(true);
+      return {
+        commitAndWait: async () => {
+          child.stdin!.end("commit\0");
+          const done = await waitUntil(() => closed);
+          return { done, exitCode, out, err };
+        },
+        kill: () => {
+          if (!closed) {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // Ignore already exited child.
+            }
+          }
+        },
+      };
+    };
+
+    for (const mode of ["proc_denied_all", "proc_optional_unverified"] as const) {
+      const { root, env } = await setupRepo("reftable");
+      const wtParent = await mkdtemp(join(tmpdir(), `ship-gittx-r4s1-wt-${mode}-`));
+      dirs.push(wtParent);
+      const wtDir = join(wtParent, "wt");
+      await git(root, env, "worktree", "add", "-b", "wt/base", wtDir);
+      await git(root, env, "branch", "wt/other");
+      await git(root, env, "branch", "wt/live");
+
+      await writeFile(join(wtDir, "r4s1-wt.ts"), `export const r4s1Wt = "${mode}";\n`, "utf8");
+      const prep = await stageCandidateTree(wtDir, env, ["r4s1-wt.ts"]);
+      expect(prep.candidateTreeOid).not.toBeNull();
+
+      const state: {
+        liveTx: Awaited<ReturnType<typeof startPreparedWorktreeTx>> | null;
+        wtLockStat: { dev: number; ino: number } | null;
+      } = {
+        liveTx: null,
+        wtLockStat: null,
+      };
+      const wtLockPath = join(prep.gitDir, "reftable", "tables.list.lock");
+      const observedGitTxScopes: string[] = [];
+
+      try {
+        const res = await runAtomicLockedPublishTransaction({
+          repoDir: wtDir,
+          createBranch: false,
+          targetBranch: "wt/base",
+          expectedCurrentBranch: "wt/base",
+          expectedHeadSha: prep.headSha,
+          expectedIndexTreeOid: prep.indexTreeOid,
+          expectedTreeOid: prep.candidateTreeOid,
+          filesToStage: ["r4s1-wt.ts"],
+          expectedCommitPaths: ["r4s1-wt.ts"],
+          commitMessage: `ship: r4s1 ${mode}`,
+          env,
+          execCommitTree: async (args, stdin) => {
+            const commitRes = await runCommitTreeWithMessage(wtDir, env, args, stdin);
+            await git(wtDir, env, "symbolic-ref", "HEAD", "refs/heads/wt/other");
+            state.liveTx = await startPreparedWorktreeTx(wtDir, env);
+            const st = lstatSync(wtLockPath);
+            state.wtLockStat = { dev: st.dev, ino: st.ino };
+            return commitRes;
+          },
+          fsyncDirectory: (dirPath) => {
+            defaultFsyncDirectory(dirPath);
+            const locksPath = join(prep.gitDir, PUBLISH_GIT_TX_LOCKS_FILENAME);
+            if (dirPath === prep.gitDir && existsSync(locksPath)) {
+              const parsed = JSON.parse(readFileSync(locksPath, "utf8")) as {
+                locks: Array<{ target: { kind: string; scope?: string } }>;
+              };
+              for (const entry of parsed.locks) {
+                observedGitTxScopes.push(`${entry.target.kind}:${entry.target.scope ?? ""}`);
+              }
+            }
+          },
+          checkProcessHoldsOpenInode: (_pid, dev, ino) => {
+            if (mode === "proc_denied_all") return null;
+            if (state.wtLockStat !== null && dev === state.wtLockStat.dev && ino === state.wtLockStat.ino) {
+              return null;
+            }
+            return true;
+          },
+        });
+
+        expect(state.liveTx).not.toBeNull();
+        expect(state.wtLockStat).not.toBeNull();
+        if (mode === "proc_denied_all") {
+          expect(res).toMatchObject({ ok: false, stage: "finalize" });
+          expect(observedGitTxScopes).toEqual([]);
+        } else {
+          expect(res).toMatchObject({ ok: false, stage: "symbolic_ref" });
+          expect(observedGitTxScopes).not.toContain("reftable:worktree");
+        }
+
+        expect(existsSync(join(prep.gitDir, PUBLISH_GIT_TX_LOCKS_FILENAME))).toBe(false);
+        expect(existsSync(wtLockPath)).toBe(true);
+        const stillLiveStat = lstatSync(wtLockPath);
+        expect(stillLiveStat.dev).toBe(state.wtLockStat!.dev);
+        expect(stillLiveStat.ino).toBe(state.wtLockStat!.ino);
+
+        const committed = await state.liveTx!.commitAndWait();
+        expect(committed.done).toBe(true);
+        expect(committed.exitCode).toBe(0);
+        expect(committed.out).toContain("commit: ok\n");
+        expect(await git(wtDir, env, "symbolic-ref", "--no-recurse", "HEAD")).toBe("refs/heads/wt/live");
+      } finally {
+        state.liveTx?.kill();
+      }
+    }
+  }, 25_000);
+
+  it("R4-S2: prepared index.lock requires matching owner dev/ino and digest before both rollback unlink and finish install", async () => {
+    const replaceFileSameBytesNewInode = (filePath: string): number => {
+      const origStat = lstatSync(filePath);
+      const origBytes = readFileSync(filePath);
+      const tmpPath = `${filePath}.r4s2-swap-${process.pid}`;
+      writeFileSync(tmpPath, origBytes);
+      renameSync(tmpPath, filePath);
+      const newStat = lstatSync(filePath);
+      expect(newStat.ino).not.toBe(origStat.ino);
+      return newStat.ino;
+    };
+
+    const crashPreparedPublish = async (branchName: string) => {
+      const { root, env } = await setupRepo();
+      await writeFile(join(root, "r4s2.ts"), "export const r4s2 = 1;\n", "utf8");
+      const prep = await stageCandidateTree(root, env, ["r4s2.ts"]);
+      expect(prep.candidateTreeOid).not.toBeNull();
+
+      const crashed = await runAtomicLockedPublishTransaction({
+        repoDir: root,
+        createBranch: true,
+        targetBranch: branchName,
+        expectedCurrentBranch: "main",
+        expectedHeadSha: prep.headSha,
+        expectedIndexTreeOid: prep.indexTreeOid,
+        expectedTreeOid: prep.candidateTreeOid,
+        filesToStage: ["r4s2.ts"],
+        expectedCommitPaths: ["r4s2.ts"],
+        commitMessage: `ship: ${branchName}`,
+        env,
+        onBeforeIndexRename: () => {
+          throw new Error("Crash with prepared index.lock");
+        },
+      });
+      expect(crashed).toMatchObject({
+        ok: false,
+        stage: "index_install",
+        recoveryPending: true,
+      });
+      return {
+        root,
+        env,
+        prep,
+        indexLockPath: join(prep.gitDir, "index.lock"),
+        recoveryPath: join(prep.gitDir, PUBLISH_RECOVERY_FILENAME),
+      };
+    };
+
+    // Sub-case A: identical-bytes, different-inode replacement BEFORE finish and BEFORE rollback
+    {
+      const ctx = await crashPreparedPublish("ship/r4s2/before");
+      const replacementIno = replaceFileSameBytesNewInode(ctx.indexLockPath);
+
+      expect(await recoverPendingPublishAt(ctx.root, "finish", { env: ctx.env })).toMatchObject({
+        ok: false,
+        reason: "invalid_index_lock",
+      });
+      expect(await readFrozenIndexFileTree(ctx.root, ctx.prep.gitDir, ctx.prep.commonDir, ctx.prep.headSha, join(ctx.prep.gitDir, "index"), buildEffectiveGitEnvs(ctx.env))).toEqual({
+        ok: true,
+        treeOid: ctx.prep.indexTreeOid,
+      });
+      expect(existsSync(ctx.indexLockPath)).toBe(true);
+      expect(lstatSync(ctx.indexLockPath).ino).toBe(replacementIno);
+      expect(existsSync(ctx.recoveryPath)).toBe(true);
+
+      expect(await recoverPendingPublishAt(ctx.root, "rollback", { env: ctx.env })).toMatchObject({
+        ok: false,
+        reason: "invalid_index_lock",
+      });
+      expect(existsSync(ctx.indexLockPath)).toBe(true);
+      expect(lstatSync(ctx.indexLockPath).ino).toBe(replacementIno);
+      expect(existsSync(ctx.recoveryPath)).toBe(true);
+    }
+
+    // Sub-case B: identical-bytes, different-inode replacement right before rollback cleanup unlink
+    {
+      const ctx = await crashPreparedPublish("ship/r4s2/rollback-race");
+      let swapped = false;
+      let replacementIno = -1;
+      const rb = await recoverPendingPublishAt(ctx.root, "rollback", {
+        env: ctx.env,
+        fsyncFile: (f) => {
+          if (!swapped && f === join(ctx.prep.gitDir, "HEAD")) {
+            swapped = true;
+            replacementIno = replaceFileSameBytesNewInode(ctx.indexLockPath);
+          }
+          defaultFsyncFile(f);
+        },
+      });
+      expect(swapped).toBe(true);
+      expect(rb).toMatchObject({ ok: false, reason: "invalid_index_lock" });
+      expect(existsSync(ctx.indexLockPath)).toBe(true);
+      expect(lstatSync(ctx.indexLockPath).ino).toBe(replacementIno);
+      expect(existsSync(ctx.recoveryPath)).toBe(true);
+    }
+
+    // Sub-case C: identical-bytes, different-inode replacement right before finish rename
+    {
+      const ctx = await crashPreparedPublish("ship/r4s2/finish-race");
+      let swapped = false;
+      let replacementIno = -1;
+      const fin = await recoverPendingPublishAt(ctx.root, "finish", {
+        env: ctx.env,
+        onBeforeFinishRenameCommit: () => {
+          swapped = true;
+          replacementIno = replaceFileSameBytesNewInode(ctx.indexLockPath);
+        },
+      });
+      expect(swapped).toBe(true);
+      expect(fin).toMatchObject({ ok: false, reason: "invalid_index_lock" });
+      expect(await readFrozenIndexFileTree(ctx.root, ctx.prep.gitDir, ctx.prep.commonDir, ctx.prep.headSha, join(ctx.prep.gitDir, "index"), buildEffectiveGitEnvs(ctx.env))).toEqual({
+        ok: true,
+        treeOid: ctx.prep.indexTreeOid,
+      });
+      expect(existsSync(ctx.indexLockPath)).toBe(true);
+      expect(lstatSync(ctx.indexLockPath).ino).toBe(replacementIno);
+      expect(existsSync(ctx.recoveryPath)).toBe(true);
     }
   }, 25_000);
 });

@@ -318,6 +318,7 @@ export function verifyAndRestoreIndexLockMtimeNoFollow(
   indexLockPath: string,
   expectedSha256: string,
   expectedMtimeSec: number,
+  expectedIdentity?: { dev: number; ino: number },
 ): void {
   let fd: number | null = null;
   try {
@@ -325,6 +326,12 @@ export function verifyAndRestoreIndexLockMtimeNoFollow(
     const st = fstatSync(fd);
     if (!st.isFile()) {
       throw new Error(`Refusing non-regular index.lock path: ${indexLockPath}`);
+    }
+    if (
+      expectedIdentity !== undefined &&
+      (st.dev !== expectedIdentity.dev || st.ino !== expectedIdentity.ino)
+    ) {
+      throw new Error("Pending index.lock device/inode did not match publish lock owner record.");
     }
     const actualSha256 = createHash("sha256").update(readFileSync(fd)).digest("hex");
     if (actualSha256 !== expectedSha256) {
@@ -785,8 +792,10 @@ async function runInteractiveUpdateRef(opts: {
   durable: boolean;
   commands: string;
   envs: EffectiveGitEnvs;
+  checkProcessHoldsOpenInode?: (pid: number, dev: number, ino: number) => boolean | null;
   onPrepared: (ctx: { updateRefPid?: number }) => Promise<InteractiveTxPrepareOutcome> | InteractiveTxPrepareOutcome;
 }): Promise<InteractiveTxResult> {
+  const checkProcessHoldsOpenInode = opts.checkProcessHoldsOpenInode ?? doesProcessHoldOpenFileInode;
   const verErr = await assertSupportedGitVersion(opts.repoDir, opts.envs);
   if (verErr) {
     return { ok: false, stage: "start", stdout: "", stderr: verErr.stderr };
@@ -993,12 +1002,12 @@ async function runInteractiveUpdateRef(opts: {
       const preparedEntries: OwnedGitTxLockEntry[] = [];
       for (const target of effectiveTargets) {
         const lockPath = resolveGitTxLockPath(opts.gitDir, opts.commonDir, target);
+        const isRequiredReftableTarget =
+          target.kind === "reftable" &&
+          ((target.scope === "common" && (uniqueBranches.length > 0 || opts.gitDir === opts.commonDir)) ||
+            (target.scope === "worktree" && opts.lockHead && opts.gitDir !== opts.commonDir));
         const statInfo = readRegularFileStatAndSha256NoFollow(lockPath);
         if (statInfo === null) {
-          const isRequiredReftableTarget =
-            target.kind === "reftable" &&
-            ((target.scope === "common" && (uniqueBranches.length > 0 || opts.gitDir === opts.commonDir)) ||
-              (target.scope === "worktree" && opts.lockHead && opts.gitDir !== opts.commonDir));
           if (opts.refFormat === "files" || isRequiredReftableTarget) {
             await abortAndClose();
             return {
@@ -1020,15 +1029,23 @@ async function runInteractiveUpdateRef(opts: {
           };
         }
         if (target.kind === "reftable") {
-          const heldByChild = doesProcessHoldOpenFileInode(childPid, statInfo.dev, statInfo.ino);
-          if (heldByChild === false) {
-            await abortAndClose();
-            return {
-              ok: false,
-              stage: "finalize",
-              stdout,
-              stderr: stderr || `Git update-ref process does not hold open reftable lock: ${lockPath}`,
-            };
+          const heldByChild = checkProcessHoldsOpenInode(childPid, statInfo.dev, statInfo.ino);
+          if (heldByChild !== true) {
+            if (isRequiredReftableTarget) {
+              await abortAndClose();
+              return {
+                ok: false,
+                stage: "finalize",
+                stdout,
+                stderr:
+                  stderr ||
+                  (heldByChild === false
+                    ? `Git update-ref process does not hold open required reftable lock: ${lockPath}`
+                    : `Unable to verify git update-ref process owns required reftable lock: ${lockPath}`),
+              };
+            }
+            // Optional worktree reftable lock not positively verified as held by child: never enroll it.
+            continue;
           }
         }
         preparedEntries.push({ target, dev: statInfo.dev, ino: statInfo.ino, sha256: statInfo.sha256 });
@@ -1425,6 +1442,29 @@ function doesIndexLockMatchOwner(indexLockPath: string, owner: PublishLockOwnerR
       createHash("sha256").update(bytes).digest("hex") === owner.preparedIndexSha256
     );
   });
+}
+
+function doesPreparedIndexLockMatch(
+  indexLockPath: string,
+  expectedSha256: string | undefined,
+  owner: PublishLockOwnerRecord | null,
+): boolean {
+  if (
+    expectedSha256 === undefined ||
+    owner === null ||
+    owner.preparedDev === undefined ||
+    owner.preparedIno === undefined ||
+    owner.preparedIndexSha256 !== expectedSha256
+  ) {
+    return false;
+  }
+  return doesRegularFileMatchStat(
+    indexLockPath,
+    (st, bytes) =>
+      st.dev === owner.preparedDev &&
+      st.ino === owner.preparedIno &&
+      createHash("sha256").update(bytes).digest("hex") === expectedSha256,
+  );
 }
 
 export function parseAndValidateRefLocksRecord(
@@ -2005,6 +2045,7 @@ export interface RecoverPendingPublishOptions {
   env?: NodeJS.ProcessEnv;
   fsyncDirectory?: DirFsyncFn;
   fsyncFile?: FileFsyncFn;
+  checkProcessHoldsOpenInode?: (pid: number, dev: number, ino: number) => boolean | null;
   onAfterRollbackHeadRestore?: () => void;
   onBeforeFinishRenameCommit?: () => void;
 }
@@ -2110,7 +2151,7 @@ async function recoverPendingPublishLocked(
   const record = parsed.record;
 
   let ownerRecord: PublishLockOwnerRecord | null = null;
-  if (!record.hasPreparedIndex && pathEntryExistsNoFollow(ownerPath)) {
+  if (pathEntryExistsNoFollow(ownerPath)) {
     const parsedOwner = parseAndValidateLockOwnerRecord(ownerPath);
     if (!parsedOwner.ok) {
       return { ok: false, reason: parsedOwner.reason, stderr: parsedOwner.stderr };
@@ -2122,12 +2163,11 @@ async function recoverPendingPublishLocked(
   const indexLockPresent = pathEntryExistsNoFollow(indexLockPath);
   if (indexLockPresent) {
     if (record.hasPreparedIndex) {
-      const lockSha256 = sha256FileNoFollow(indexLockPath);
-      if (lockSha256 !== record.preparedIndexSha256) {
+      if (!doesPreparedIndexLockMatch(indexLockPath, record.preparedIndexSha256, ownerRecord)) {
         return {
           ok: false,
           reason: "invalid_index_lock",
-          stderr: "Pending index.lock SHA-256 did not match recovery record (or is not a regular file).",
+          stderr: "Pending prepared index.lock did not match owner device/inode and recovery SHA-256.",
         };
       }
       const lockTreeRes = await readFrozenIndexFileTree(
@@ -2247,11 +2287,11 @@ async function recoverPendingPublishLocked(
       );
       if (pathEntryExistsNoFollow(indexLockPath) && (!record.hasPreparedIndex || unlinkPreparedIfPresent)) {
         if (record.hasPreparedIndex) {
-          if (sha256FileNoFollow(indexLockPath) !== record.preparedIndexSha256) {
+          if (!doesPreparedIndexLockMatch(indexLockPath, record.preparedIndexSha256, ownerRecord)) {
             return {
               ok: false,
               reason: "invalid_index_lock",
-              stderr: "Pending prepared index.lock SHA-256 no longer matches recovery record.",
+              stderr: "Pending prepared index.lock no longer matches owner device/inode and recovery SHA-256.",
             };
           }
           unlinkSync(indexLockPath);
@@ -2328,6 +2368,9 @@ async function recoverPendingPublishLocked(
           durable: false,
           commands: `verify refs/heads/${record.targetBranch}\0${record.targetOid}\0`,
           envs,
+          ...(opts.checkProcessHoldsOpenInode !== undefined
+            ? { checkProcessHoldsOpenInode: opts.checkProcessHoldsOpenInode }
+            : {}),
           onPrepared: async () => {
             if (record.createBranch && refFormat === "files") {
               const lockRes = acquireOwnedRefLocks(gitDir, commonDir, [record.expectedCurrentBranch], dirFsync);
@@ -2389,6 +2432,7 @@ async function recoverPendingPublishLocked(
     const acquiredLocks: string[] = [];
     let renameSucceeded = false;
     let postRenameDirSyncSucceeded = false;
+    let invalidIndexLockDuringRename = false;
     let renameErrorMsg: string | null = null;
     try {
       let tx: InteractiveTxResult;
@@ -2404,6 +2448,9 @@ async function recoverPendingPublishLocked(
           durable: false,
           commands: `verify refs/heads/${record.targetBranch}\0${record.targetOid}\0`,
           envs,
+          ...(opts.checkProcessHoldsOpenInode !== undefined
+            ? { checkProcessHoldsOpenInode: opts.checkProcessHoldsOpenInode }
+            : {}),
           onPrepared: async () => {
             if (record.createBranch && refFormat === "files") {
               const lockRes = acquireOwnedRefLocks(gitDir, commonDir, [record.expectedCurrentBranch], dirFsync);
@@ -2428,7 +2475,7 @@ async function recoverPendingPublishLocked(
               envs,
             );
             if (
-              sha256FileNoFollow(indexLockPath) !== record.preparedIndexSha256 ||
+              !doesPreparedIndexLockMatch(indexLockPath, record.preparedIndexSha256, ownerRecord) ||
               !lockedLockTree.ok ||
               lockedLockTree.treeOid !== record.expectedTargetTreeOid
             ) {
@@ -2443,13 +2490,28 @@ async function recoverPendingPublishLocked(
               beforeCommit: () => {
                 try {
                   opts.onBeforeFinishRenameCommit?.();
-                  // Verify SHA-256 on the opened O_NOFOLLOW fd and restore the prepared index's
-                  // floored mtime onto index.lock right before rename for TOCTOU & racy-git safety.
-                  verifyAndRestoreIndexLockMtimeNoFollow(
-                    indexLockPath,
-                    record.preparedIndexSha256!,
-                    record.preparedIndexMtimeSec!,
-                  );
+                  if (
+                    ownerRecord === null ||
+                    ownerRecord.preparedDev === undefined ||
+                    ownerRecord.preparedIno === undefined ||
+                    ownerRecord.preparedIndexSha256 !== record.preparedIndexSha256
+                  ) {
+                    invalidIndexLockDuringRename = true;
+                    throw new Error("Pending prepared index.lock owner metadata is missing or mismatched.");
+                  }
+                  // Verify SHA-256 and owner (dev, ino) on the opened O_NOFOLLOW fd and restore the
+                  // prepared index's floored mtime onto index.lock right before rename for TOCTOU & racy-git safety.
+                  try {
+                    verifyAndRestoreIndexLockMtimeNoFollow(
+                      indexLockPath,
+                      record.preparedIndexSha256!,
+                      record.preparedIndexMtimeSec!,
+                      { dev: ownerRecord.preparedDev, ino: ownerRecord.preparedIno },
+                    );
+                  } catch (verifyErr) {
+                    invalidIndexLockDuringRename = true;
+                    throw verifyErr;
+                  }
                   renameSync(indexLockPath, liveIndexPath);
                   renameSucceeded = true;
                   fsyncRefBackendDirs(
@@ -2472,7 +2534,12 @@ async function recoverPendingPublishLocked(
       } catch (err) {
         return {
           ok: false,
-          reason: renameSucceeded && !postRenameDirSyncSucceeded ? "dir_sync_failed" : "tx_failed",
+          reason:
+            invalidIndexLockDuringRename && !renameSucceeded
+              ? "invalid_index_lock"
+              : renameSucceeded && !postRenameDirSyncSucceeded
+                ? "dir_sync_failed"
+                : "tx_failed",
           stderr: renameErrorMsg ?? (err instanceof Error ? err.message : String(err)),
         };
       }
@@ -2539,6 +2606,9 @@ async function recoverPendingPublishLocked(
         durable: false,
         commands: `verify refs/heads/${record.expectedCurrentBranch}\0${record.expectedHeadSha}\0`,
         envs,
+        ...(opts.checkProcessHoldsOpenInode !== undefined
+          ? { checkProcessHoldsOpenInode: opts.checkProcessHoldsOpenInode }
+          : {}),
         onPrepared: async () => {
           const stillValid = isUncommitted
             ? await checkUncommittedState()
@@ -2608,7 +2678,7 @@ async function recoverPendingPublishLocked(
         envs,
       );
       if (
-        sha256FileNoFollow(indexLockPath) !== record.preparedIndexSha256 ||
+        !doesPreparedIndexLockMatch(indexLockPath, record.preparedIndexSha256, ownerRecord) ||
         !lockedLockTree.ok ||
         lockedLockTree.treeOid !== record.expectedTargetTreeOid
       ) {
@@ -2651,6 +2721,9 @@ async function recoverPendingPublishLocked(
         durable: txOpts.durable,
         commands: txOpts.commands,
         envs,
+        ...(opts.checkProcessHoldsOpenInode !== undefined
+          ? { checkProcessHoldsOpenInode: opts.checkProcessHoldsOpenInode }
+          : {}),
         onPrepared: async () => {
           if (refFormat === "files" && shipBranches.length > 0) {
             const lockRes = acquireOwnedRefLocks(gitDir, commonDir, shipBranches, dirFsync);
@@ -2861,6 +2934,7 @@ export async function runAtomicLockedPublishTransaction(opts: {
   fsyncDirectory?: DirFsyncFn;
   fsyncFile?: FileFsyncFn;
   execCommitTree?: (args: readonly string[], stdin: string) => Promise<ExecResult>;
+  checkProcessHoldsOpenInode?: (pid: number, dev: number, ino: number) => boolean | null;
   onBeforePopulateIndexLock?: (ctx: { disposableIdxPath: string }) => void;
   onAfterIndexLockAcquired?: () => void;
   onBeforeFinishRenameCommit?: () => void;
@@ -3336,6 +3410,9 @@ export async function runAtomicLockedPublishTransaction(opts: {
         durable: true,
         commands: txCommands,
         envs,
+        ...(opts.checkProcessHoldsOpenInode !== undefined
+          ? { checkProcessHoldsOpenInode: opts.checkProcessHoldsOpenInode }
+          : {}),
         onPrepared: async ({ updateRefPid }) => {
           if (opts.createBranch && refFormat === "files") {
             const lockRes = acquireOwnedRefLocks(gitDir, commonDir, [opts.expectedCurrentBranch], dirFsync);
@@ -3543,6 +3620,9 @@ export async function runAtomicLockedPublishTransaction(opts: {
         {
           fsyncDirectory: dirFsync,
           fsyncFile: fileFsync,
+          ...(opts.checkProcessHoldsOpenInode !== undefined
+            ? { checkProcessHoldsOpenInode: opts.checkProcessHoldsOpenInode }
+            : {}),
           onBeforeFinishRenameCommit: opts.onBeforeFinishRenameCommit,
         },
       );
