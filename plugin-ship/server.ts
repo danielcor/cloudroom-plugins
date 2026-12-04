@@ -13,13 +13,246 @@ import {
   type ShipStatus,
 } from "./src/contract.js";
 import { MIGRATIONS, ShipStore, type RepoDefaults } from "./src/db.js";
+import { runShipPublish, type ShipPublishResult } from "./src/publish/publisher.js";
 import { isNeverEditPath, isSecretFilename } from "./src/safety/never-edit.js";
+import { MAX_OUTBOUND_CHARS } from "./src/safety/outbound-text.js";
 
 export const PLUGIN_VERSION = "0.1.0";
 
 const POSITIVE_INT_SCHEMA = z.number().int();
+const HOST_INSPECT_PUBLISH_TIMEOUT_MS = 300_000;
+const HOST_PUBLISH_CHANGES_TIMEOUT_MS = 600_000;
+const HOST_AUX_CHECK_TIMEOUT_MS = 120_000;
 
-export default async function shipPlugin(bb: BbPluginApi): Promise<void> {
+export interface ShipPluginDeps {
+  /**
+   * Enable interactive `ship-publish-confirm` thread cards.
+   * Defaults to `false` until `bb.app` ships the `ship-publish-confirm` renderer.
+   */
+  interactiveConfirmEnabled?: boolean;
+  minDwellMs?: number;
+  nowMs?: () => number;
+  monotonicMs?: () => number;
+}
+
+function isAbortError(err: unknown): boolean {
+  if (typeof err !== "object" || err === null) return false;
+  const name = (err as { name?: unknown }).name;
+  const code = (err as { code?: unknown }).code;
+  return name === "AbortError" || code === "ABORT_ERR";
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new PluginCliError("Publish command cancelled.", { code: "cancelled" });
+  }
+}
+
+export function validatePublishCliOptions(options: {
+  path?: string;
+  host?: string;
+  remote?: string;
+  branch?: string;
+  base?: string;
+  file?: string[];
+  title?: string;
+  body?: string;
+  "commit-message"?: string;
+}): void {
+  if (options.path !== undefined && (options.path.length === 0 || options.path.length > 4096 || options.path.includes("\0"))) {
+    throw new PluginCliError("Invalid --path value: expected 1-4096 characters.", { code: "invalid_option" });
+  }
+  if (
+    options.host !== undefined &&
+    (options.host.trim().length === 0 || options.host.length > 512 || options.host.includes("\0"))
+  ) {
+    throw new PluginCliError("Invalid --host value: expected a non-empty host id or name (1-512 characters).", {
+      code: "invalid_option",
+    });
+  }
+  for (const [flag, val] of [
+    ["--remote", options.remote],
+    ["--branch", options.branch],
+    ["--base", options.base],
+  ] as const) {
+    if (val !== undefined && (val.trim().length === 0 || val.length > 512 || val.includes("\0"))) {
+      throw new PluginCliError(`Invalid ${flag} value: expected 1-512 non-blank characters.`, {
+        code: "invalid_option",
+      });
+    }
+  }
+  if (options.file !== undefined) {
+    if (options.file.length > 50_000) {
+      throw new PluginCliError("Invalid --file value: at most 50,000 paths are allowed.", {
+        code: "invalid_option",
+      });
+    }
+    if (options.file.some((f) => f.length === 0 || f.length > 4096 || f.includes("\0"))) {
+      throw new PluginCliError("Invalid --file value: expected 1-4096 characters per path.", {
+        code: "invalid_option",
+      });
+    }
+  }
+  if (options.title !== undefined) {
+    const trimmed = options.title.trim();
+    if (trimmed.length === 0 || trimmed.length > 500) {
+      throw new PluginCliError("Invalid --title value: expected 1-500 non-blank characters.", {
+        code: "invalid_option",
+      });
+    }
+  }
+  if (options.body !== undefined) {
+    const trimmed = options.body.trim();
+    if (trimmed.length === 0 || trimmed.length > MAX_OUTBOUND_CHARS) {
+      throw new PluginCliError(
+        `Invalid --body value: expected 1-${MAX_OUTBOUND_CHARS} non-blank characters.`,
+        { code: "invalid_option" },
+      );
+    }
+  }
+  if (options["commit-message"] !== undefined) {
+    const trimmed = options["commit-message"].trim();
+    if (trimmed.length === 0 || trimmed.length > MAX_OUTBOUND_CHARS) {
+      throw new PluginCliError(
+        `Invalid --commit-message value: expected 1-${MAX_OUTBOUND_CHARS} non-blank characters.`,
+        { code: "invalid_option" },
+      );
+    }
+  }
+}
+
+function escapePlainTextControlChars(value: string): string {
+  return value.replace(/[\x00-\x1F\x7F-\x9F\u2028\u2029]/gu, (ch) => {
+    if (ch === "\n") return "\\n";
+    if (ch === "\r") return "\\r";
+    if (ch === "\t") return "\\t";
+    const code = ch.charCodeAt(0);
+    return code <= 0xff
+      ? `\\x${code.toString(16).padStart(2, "0")}`
+      : `\\u${code.toString(16).padStart(4, "0")}`;
+  });
+}
+
+function formatPublishCliResult(
+  rawResult: ShipPublishResult,
+  json: boolean,
+  interactiveConfirmEnabled: boolean,
+): { exitCode: number; stdout?: string; stderr?: string } {
+  let result = rawResult;
+  if (!interactiveConfirmEnabled) {
+    if (result.status === "confirmation_required") {
+      result = {
+        ...result,
+        reason: "Pass --confirm to publish headlessly (interactive thread confirmation UI is not yet shipped in this plugin build).",
+      };
+    } else if (
+      result.status === "blocked" &&
+      result.preflight.blockers.some((b) => b.code === "public_repo_auto_commit_refused")
+    ) {
+      result = {
+        ...result,
+        preflight: {
+          ...result.preflight,
+          blockers: result.preflight.blockers.map((b) =>
+            b.code === "public_repo_auto_commit_refused"
+              ? {
+                  ...b,
+                  message: b.message.replace(
+                    "Pass --allow-public-commit or confirm interactively.",
+                    "Pass --allow-public-commit to allow headless committing.",
+                  ),
+                }
+              : b,
+          ),
+        },
+      };
+    }
+  }
+
+  const exitCode = result.status === "published" || result.status === "dry_run" ? 0 : 1;
+  if (json) {
+    return { exitCode, stdout: `${JSON.stringify(result, null, 2)}\n` };
+  }
+  if (result.status === "blocked") {
+    const lines = [
+      "Preflight blocked publishing:",
+      ...result.preflight.blockers.map(
+        (b) => `- [${escapePlainTextControlChars(b.code)}] ${escapePlainTextControlChars(b.message)}`,
+      ),
+    ];
+    return { exitCode: 1, stderr: `${lines.join("\n")}\n` };
+  }
+  if (result.status === "dry_run") {
+    const plan = result.preflight.plan!;
+    const firstCommitLine = result.commitMessage.split(/\r?\n/u, 1)[0] ?? "";
+    const lines = [
+      `Dry-run OK for ${escapePlainTextControlChars(plan.repoSlug)} (${plan.isPrivate ? "private" : "public"})`,
+      `Branch: ${escapePlainTextControlChars(plan.targetBranch)}${plan.createBranch ? " (new)" : ""} -> ${escapePlainTextControlChars(plan.baseBranch)}`,
+      `Files to stage: ${plan.filesToStage.length} | Commit delta: ${plan.expectedCommitPaths.length} | Ahead commits: ${plan.aheadCount}`,
+      ...(plan.expectedCommitPaths.length > 0
+        ? [`Commit message: ${escapePlainTextControlChars(firstCommitLine)}`]
+        : []),
+      `PR title: ${escapePlainTextControlChars(result.prTitle)}`,
+      ...result.preflight.warnings.map(
+        (w) => `Warning [${escapePlainTextControlChars(w.code)}]: ${escapePlainTextControlChars(w.message)}`,
+      ),
+    ];
+    return { exitCode: 0, stdout: `${lines.join("\n")}\n` };
+  }
+  if (result.status === "published") {
+    const p = result.publish;
+    const lines = [
+      `Published ${escapePlainTextControlChars(p.branch)} (${escapePlainTextControlChars(p.headSha ?? "unknown")})`,
+      ...(p.prUrl ? [`PR #${p.prNumber}: ${escapePlainTextControlChars(p.prUrl)}`] : []),
+    ];
+    return { exitCode: 0, stdout: `${lines.join("\n")}\n` };
+  }
+  if (result.status === "failed") {
+    const p = result.publish;
+    const plan = result.preflight.plan;
+    const branchCreated = plan !== null && plan.createBranch && p.branch === plan.targetBranch;
+    const indexUpdated = plan !== null && plan.filesToStage.length > 0 && p.headSha !== null && !p.committed;
+    const codeTag = p.errorCode ? ` [${escapePlainTextControlChars(p.errorCode)}]` : "";
+    const lines = [`Publish failed${codeTag}: ${escapePlainTextControlChars(p.error ?? "unknown error")}`];
+    if (branchCreated || indexUpdated || p.committed || p.pushed || p.prUrl) {
+      const parts = [
+        `branch=${escapePlainTextControlChars(p.branch)}${branchCreated ? " (created)" : ""}`,
+        `committed=${p.committed}`,
+        ...(indexUpdated ? ["staged=true"] : []),
+        `pushed=${p.pushed}`,
+        ...(p.headSha ? [`head=${escapePlainTextControlChars(p.headSha)}`] : []),
+        ...(p.prUrl ? [`PR #${p.prNumber}: ${escapePlainTextControlChars(p.prUrl)}`] : []),
+      ];
+      lines.push(`Partial progress: ${parts.join(", ")}`);
+    }
+    return { exitCode: 1, stderr: `${lines.join("\n")}\n` };
+  }
+  if (result.status === "unknown") {
+    const lines = [
+      `Publish outcome unknown [${escapePlainTextControlChars(result.errorCode)}]: ${escapePlainTextControlChars(result.reason)}`,
+    ];
+    if (result.observed) {
+      const o = result.observed;
+      const parts = [
+        `committed=${o.committed}`,
+        `pushed=${o.pushed}`,
+        ...(o.headSha ? [`head=${escapePlainTextControlChars(o.headSha)}`] : []),
+        ...(o.remoteHeadSha ? [`remoteHead=${escapePlainTextControlChars(o.remoteHeadSha)}`] : []),
+        ...(o.prUrl ? [`PR #${o.prNumber}: ${escapePlainTextControlChars(o.prUrl)}`] : []),
+      ];
+      lines.push(`Observed: ${parts.join(", ")}`);
+    }
+    return { exitCode: 1, stderr: `${lines.join("\n")}\n` };
+  }
+  return {
+    exitCode: 1,
+    stderr: `Publish ${escapePlainTextControlChars(result.status)}: ${escapePlainTextControlChars(result.reason)}\n`,
+  };
+}
+
+export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) => Promise<void> {
+  const interactiveConfirmEnabled = deps.interactiveConfirmEnabled === true;
+  return async function shipPlugin(bb: BbPluginApi): Promise<void> {
   const settings = bb.settings.define({
     defaultReviewMode: {
       type: "select",
@@ -425,7 +658,180 @@ export default async function shipPlugin(bb: BbPluginApi): Promise<void> {
             return { exitCode: 0, stdout: `${lines.join("\n")}\n` };
           },
         }),
+        publish: cliCommand({
+          summary: "Run safety preflight, confirm, commit/push changes, and open or update a GitHub PR.",
+          options: {
+            path: { type: "string", description: "Absolute path to git checkout on the target host." },
+            host: { type: "string", description: "Cloudroom host id or name." },
+            remote: {
+              type: "string",
+              description: "Git remote name (defaults to origin, or the first GitHub/configured remote).",
+            },
+            branch: {
+              type: "string",
+              description: "Target branch name (auto-created when on the default/base branch or differing from current branch).",
+            },
+            base: {
+              type: "string",
+              description:
+                "Target base branch for the PR (defaults to an existing open PR's base branch when updating it, otherwise the repo default branch).",
+            },
+            file: {
+              type: "string",
+              repeatable: true,
+              description: "Restrict staged/committed files to explicit relative path(s).",
+            },
+            title: { type: "string", description: "PR title hint." },
+            body: { type: "string", description: "PR description hint." },
+            "commit-message": { type: "string", description: "Commit message to use when staging dirty changes." },
+            draft: {
+              type: "boolean",
+              description: "Create the PR as a draft (when omitted on an existing PR, preserves its current draft state).",
+            },
+            "dry-run": { type: "boolean", description: "Run preflight and preview texts without modifying git or GitHub." },
+            confirm: { type: "boolean", description: "Confirm headless publishing without an interactive thread card." },
+            "allow-public-commit": { type: "boolean", description: "Allow non-interactive staging/committing on public repos." },
+            "no-footer": { type: "boolean", description: "Omit the Cloudroom attribution footer from PR description." },
+            json: { type: "boolean", description: "Print JSON output." },
+          },
+          async run({ options }, ctx) {
+            throwIfAborted(ctx.signal);
+            validatePublishCliOptions(options);
+            const threadId = ctx.threadId?.trim() || undefined;
+            if (threadId && !options["dry-run"] && !interactiveConfirmEnabled) {
+              throw new PluginCliError(
+                'Interactive publish confirmation UI ("ship-publish-confirm") is not yet shipped in this plugin build; threaded publishing is unavailable.',
+                {
+                  code: "interactive_confirm_unavailable",
+                  hint: "Use --dry-run to preview headless preflight and PR text, or run outside a thread with --confirm.",
+                },
+              );
+            }
+
+            const { hostId, root } = await resolveHostAndRoot(ctx, options.host, options.path);
+            throwIfAborted(ctx.signal);
+            if (root.length === 0 || root.length > 4096) {
+              throw new PluginCliError("Checkout path exceeds maximum supported length.", { code: "invalid_option" });
+            }
+
+            let cancelledBeforePublishDispatch = false;
+            const callPreMutationHostRpc = async <
+              MethodName extends
+                | "inspectPublishContext"
+                | "computePins"
+                | "verifyPins"
+                | "scanOutboundForLocalSecrets",
+            >(
+              method: MethodName,
+              input: Parameters<typeof hostClient.call<MethodName>>[1],
+              timeoutMs: number,
+            ) => {
+              throwIfAborted(ctx.signal);
+              try {
+                const res = await hostClient.call(method, input, {
+                  hostId,
+                  ...(ctx.signal ? { signal: ctx.signal } : {}),
+                  timeoutMs,
+                });
+                throwIfAborted(ctx.signal);
+                return res;
+              } catch (err) {
+                if (err instanceof PluginCliError) throw err;
+                if (ctx.signal?.aborted || isAbortError(err)) {
+                  throw new PluginCliError("Publish command cancelled.", { code: "cancelled" });
+                }
+                throw err;
+              }
+            };
+
+            const result: ShipPublishResult = await runShipPublish(
+              {
+                hostId,
+                root,
+                threadId,
+                remote: options.remote,
+                requestedBranch: options.branch,
+                baseBranch: options.base,
+                ...(options.file && options.file.length > 0 ? { includeFiles: options.file } : {}),
+                titleHint: options.title,
+                bodyHint: options.body,
+                commitMessageHint: options["commit-message"],
+                ...(options.draft ? { draft: true } : {}),
+                dryRun: options["dry-run"],
+                confirm: options.confirm,
+                ...(options["dry-run"] && !interactiveConfirmEnabled ? { skipConfirmation: true } : {}),
+                allowPublicCommit: options["allow-public-commit"],
+                includeFooter: !options["no-footer"],
+                minDwellMs: deps.minDwellMs,
+                nowMs: deps.nowMs,
+                monotonicMs: deps.monotonicMs,
+              },
+              {
+                inspectPublishContext: (input) =>
+                  callPreMutationHostRpc(
+                    "inspectPublishContext",
+                    {
+                      root: input.root,
+                      ...(input.remote !== undefined ? { remote: input.remote } : {}),
+                      ...(input.baseBranch !== undefined ? { baseBranch: input.baseBranch } : {}),
+                      ...(input.requestedBranch !== undefined ? { requestedBranch: input.requestedBranch } : {}),
+                      ...(input.includeFiles !== undefined ? { includeFiles: [...input.includeFiles] } : {}),
+                    },
+                    HOST_INSPECT_PUBLISH_TIMEOUT_MS,
+                  ),
+                publishChanges: (input) => {
+                  if (ctx.signal?.aborted) {
+                    cancelledBeforePublishDispatch = true;
+                    throw new PluginCliError("Publish command cancelled.", { code: "cancelled" });
+                  }
+                  return hostClient.call("publishChanges", input, {
+                    hostId,
+                    ...(ctx.signal ? { signal: ctx.signal } : {}),
+                    timeoutMs: HOST_PUBLISH_CHANGES_TIMEOUT_MS,
+                  });
+                },
+                computePins: (input) => callPreMutationHostRpc("computePins", input, HOST_AUX_CHECK_TIMEOUT_MS),
+                verifyPins: (input) => callPreMutationHostRpc("verifyPins", input, HOST_AUX_CHECK_TIMEOUT_MS),
+                scanOutboundForLocalSecrets: (input) =>
+                  callPreMutationHostRpc("scanOutboundForLocalSecrets", input, HOST_AUX_CHECK_TIMEOUT_MS),
+                requestInput: async (req) => {
+                  if (!interactiveConfirmEnabled) {
+                    throw new PluginCliError(
+                      'Interactive publish confirmation UI ("ship-publish-confirm") is not yet shipped in this plugin build; threaded publishing is unavailable.',
+                      { code: "interactive_confirm_unavailable" },
+                    );
+                  }
+                  throwIfAborted(ctx.signal);
+                  const res = await bb.ui.requestInput(req, ctx.signal ? { signal: ctx.signal } : undefined);
+                  if (ctx.signal?.aborted) {
+                    return { outcome: "cancelled", reason: "request-aborted" };
+                  }
+                  return res;
+                },
+                store: {
+                  appendAudit: (entry) => {
+                    if (cancelledBeforePublishDispatch && entry.action === "publish.unknown_outcome") {
+                      return 0;
+                    }
+                    return store.appendAudit(entry);
+                  },
+                },
+              },
+            );
+
+            if (cancelledBeforePublishDispatch) {
+              throw new PluginCliError("Publish command cancelled.", { code: "cancelled" });
+            }
+
+            return formatPublishCliResult(result, Boolean(options.json), interactiveConfirmEnabled);
+          },
+        }),
       },
     }),
   );
+  };
+}
+
+export default async function shipPlugin(bb: BbPluginApi): Promise<void> {
+  return createShipPlugin()(bb);
 }
