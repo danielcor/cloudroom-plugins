@@ -12,6 +12,37 @@ export type AutoStewardMode = z.infer<typeof autoStewardSchema>;
 export type ApprovalsMode = z.infer<typeof approvalsModeSchema>;
 
 export const repoSlugSchema = z.string().regex(/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/u, "Must be owner/repo");
+export const gitOidSchema = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u, "Must be a 40- or 64-char hex git OID");
+
+export const repoMetaSchema = z
+  .object({
+    slug: z.string(),
+    owner: z.string(),
+    name: z.string(),
+    defaultBranch: z.string(),
+    isPrivate: z.boolean(),
+    isFork: z.boolean(),
+    parentSlug: z.string().nullable(),
+    viewerLogin: z.string(),
+    viewerPermission: z.string(),
+  })
+  .strict();
+
+export const pullRequestSummarySchema = z
+  .object({
+    number: z.number().int(),
+    url: z.string(),
+    title: z.string(),
+    state: z.string(),
+    isDraft: z.boolean(),
+    headRefName: z.string(),
+    headRefOid: z.string(),
+    baseRefName: z.string(),
+    authorLogin: z.string(),
+    labels: z.array(z.string()),
+    isCrossRepository: z.boolean(),
+  })
+  .strict();
 
 export const remoteEntrySchema = z
   .object({
@@ -40,6 +71,16 @@ export const inspectCheckoutOutputSchema = z
   .strict();
 
 export type CheckoutInspection = z.infer<typeof inspectCheckoutOutputSchema>;
+
+export const inspectPublishContextInputSchema = z
+  .object({
+    root: z.string().min(1).max(4096),
+    remote: z.string().min(1).max(512).optional(),
+    baseBranch: z.string().min(1).max(512).optional(),
+    requestedBranch: z.string().min(1).max(512).optional(),
+    includeFiles: z.array(z.string().max(4096)).max(50_000).optional(),
+  })
+  .strict();
 
 export const safeStringRecordSchema = z
   .custom<Record<string, string>>(
@@ -71,11 +112,42 @@ export const safeStringRecordSchema = z
     return out;
   });
 
+export const inspectPublishContextOutputSchema = z
+  .object({
+    inspection: inspectCheckoutOutputSchema,
+    remoteName: z.string(),
+    rawPushRemoteUrl: z.string(),
+    pushUrlCount: z.number().int().min(0),
+    repoMeta: repoMetaSchema.nullable(),
+    existingPr: pullRequestSummarySchema.nullable(),
+    inspectedBaseBranch: z.string(),
+    inspectedBaseSha: gitOidSchema.nullable(),
+    aheadCount: z.number().int(),
+    commitSubjects: z.array(z.string()),
+    diffText: z.string(),
+    diffSecretFinding: z.object({ kind: z.string(), line: z.number().int() }).strict().nullable(),
+    localSecretMatchSource: z.string().nullable(),
+    fileFingerprints: safeStringRecordSchema,
+    directoryPaths: z.array(z.string()),
+    trackedIndexPaths: z.array(z.string()),
+    stagedFiles: z.array(z.string()),
+    candidateCommitPaths: z.array(z.string()),
+    candidateTreeOid: z.string().nullable(),
+    indexTreeOid: z.string(),
+    hasInvalidUtf8Paths: z.boolean(),
+  })
+  .strict();
+
 export const hostContract = defineRpcContract({
   inspectCheckout: {
     experimental_retryable: true,
     input: z.object({ root: z.string().min(1).max(4096) }).strict(),
     output: inspectCheckoutOutputSchema,
+  },
+  inspectPublishContext: {
+    experimental_retryable: true,
+    input: inspectPublishContextInputSchema,
+    output: inspectPublishContextOutputSchema,
   },
   computePins: {
     experimental_retryable: true,

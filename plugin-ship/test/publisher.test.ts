@@ -516,6 +516,7 @@ function baseContext(overrides: Partial<InspectPublishContextOutput> = {}): Insp
     repoMeta: baseRepoMeta(),
     existingPr: null,
     inspectedBaseBranch: "main",
+    inspectedBaseSha: "e".repeat(oidLen),
     aheadCount: 1,
     commitSubjects: ["Add ship publisher workflow"],
     diffText: "+ export const publisherReady = true;\n",
@@ -5498,5 +5499,96 @@ describe("runShipPublish orchestration & security invariants", () => {
       expect(commitRequiredPushFailMissingCommit.status).toBe("unknown");
       expect(store.listAudit({ limit: 1 })[0]!.action).toBe("publish.unknown_outcome");
     }
+  });
+
+  it("does not retry inspection or echo selected paths on incomplete-scan refusal (S9)", async () => {
+    const store = createTestStore();
+    let inspectCalls = 0;
+    const incompleteRefusalCtx: InspectPublishContextOutput = {
+      inspection: {
+        root: "",
+        gitDir: "",
+        commonDir: "",
+        headSha: null,
+        branch: null,
+        isDetached: false,
+        isClean: false,
+        inProgressOp: null,
+        remotes: [],
+        changedFiles: [],
+        hardLinks: [],
+        submodules: [],
+        gitDirLinkIssue: null,
+      },
+      remoteName: "",
+      rawPushRemoteUrl: "",
+      pushUrlCount: 0,
+      repoMeta: null,
+      existingPr: null,
+      inspectedBaseBranch: "",
+      inspectedBaseSha: null,
+      aheadCount: 0,
+      commitSubjects: [],
+      diffText: "",
+      diffSecretFinding: null,
+      localSecretMatchSource: "local_secrets_incomplete:non_regular",
+      fileFingerprints: {},
+      directoryPaths: [],
+      trackedIndexPaths: [],
+      stagedFiles: [],
+      candidateCommitPaths: [],
+      candidateTreeOid: null,
+      indexTreeOid: "",
+      hasInvalidUtf8Paths: false,
+    };
+
+    const res = await runShipPublish(
+      {
+        hostId: "host_1",
+        root: "/tmp/repo",
+        dryRun: true,
+        baseBranch: "main",
+        includeFiles: ["secret-selected-path.ts"],
+      },
+      makeDeps(store, {
+        inspectPublishContext: async () => {
+          inspectCalls += 1;
+          if (inspectCalls === 1) {
+            return incompleteRefusalCtx;
+          }
+          return baseContext();
+        },
+      }).deps,
+    );
+
+    expect(inspectCalls).toBe(1);
+    expect(res.status).toBe("blocked");
+    if (res.status !== "blocked") throw new Error("expected blocked");
+    expect(res.preflight.resolvedBaseBranch).toBeNull();
+    expect(res.preflight.plan).toBeNull();
+    expect(res.preflight.blockers).toEqual([
+      {
+        code: "secret_content_detected",
+        message: "Potential secret detected in changes: local credential match (local_secrets_incomplete:non_regular)",
+      },
+    ]);
+    expect(JSON.stringify(res)).not.toContain("secret-selected-path.ts");
+
+    const unsanitizedPf = runPreflight({
+      ...incompleteRefusalCtx,
+      localSecretMatchSource: "local_secrets_incomplete:unreadable_dir:/tmp/raw-secret-dir",
+      baseBranch: "main",
+      includeFiles: ["secret-selected-path.ts"],
+    });
+    expect(unsanitizedPf.ok).toBe(false);
+    expect(unsanitizedPf.resolvedBaseBranch).toBeNull();
+    expect(unsanitizedPf.blockers).toEqual([
+      {
+        code: "secret_content_detected",
+        message: "Potential secret detected in changes: local credential match (local_secrets_incomplete:unknown)",
+      },
+    ]);
+    expect(JSON.stringify(unsanitizedPf)).not.toContain("raw-secret-dir");
+    expect(JSON.stringify(unsanitizedPf)).not.toContain("secret-selected-path.ts");
   });
 });
