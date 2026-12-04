@@ -141,10 +141,19 @@ export function hasConfiguredPrePushHook(entries: readonly ValidatedConfigEntry[
   const disabledByHook = new Map<string, boolean>();
 
   for (const entry of entries) {
-    const match = /^hook\.(.*)\.(event|enabled)$/iu.exec(entry.key);
-    if (!match) continue;
-    const hookName = match[1]!;
-    const prop = match[2]!.toLowerCase();
+    const keyLower = entry.key.toLowerCase();
+    if (!keyLower.startsWith("hook.")) continue;
+    let hookName: string;
+    let prop: "event" | "enabled";
+    if (keyLower.endsWith(".event") && entry.key.length >= "hook.".length + ".event".length) {
+      hookName = entry.key.slice("hook.".length, -".event".length);
+      prop = "event";
+    } else if (keyLower.endsWith(".enabled") && entry.key.length >= "hook.".length + ".enabled".length) {
+      hookName = entry.key.slice("hook.".length, -".enabled".length);
+      prop = "enabled";
+    } else {
+      continue;
+    }
 
     if (prop === "event") {
       if (entry.value === null || entry.value === "") {
@@ -230,11 +239,25 @@ export function hasActiveLfsFilterAttribute(text: string): boolean {
 }
 
 function hasOnBranchInclude(entries: readonly ValidatedConfigEntry[]): boolean {
-  return entries.some((e) => /^includeif\.onbranch:.*\.path$/iu.test(e.key));
+  return entries.some((e) => {
+    const k = e.key.toLowerCase();
+    return (
+      k.startsWith("includeif.onbranch:") &&
+      k.endsWith(".path") &&
+      e.key.length >= "includeif.onbranch:".length + ".path".length
+    );
+  });
 }
 
 function hasGitDirInclude(entries: readonly ValidatedConfigEntry[]): boolean {
-  return entries.some((e) => /^includeif\.gitdir(?:\/i)?:.*\.path$/iu.test(e.key));
+  return entries.some((e) => {
+    const k = e.key.toLowerCase();
+    return (
+      k.endsWith(".path") &&
+      ((k.startsWith("includeif.gitdir:") && e.key.length >= "includeif.gitdir:".length + ".path".length) ||
+        (k.startsWith("includeif.gitdir/i:") && e.key.length >= "includeif.gitdir/i:".length + ".path".length))
+    );
+  });
 }
 
 function isAbsoluteOrHomeConfigPath(value: string | null): boolean {
@@ -242,16 +265,25 @@ function isAbsoluteOrHomeConfigPath(value: string | null): boolean {
 }
 
 function hasRelativeWorktreeInclude(entries: readonly ValidatedConfigEntry[]): boolean {
-  return entries.some(
-    (e) =>
-      e.scope === "worktree" &&
-      /^(?:include|includeif\..+)\.path$/iu.test(e.key) &&
-      !isAbsoluteOrHomeConfigPath(e.value),
-  );
+  return entries.some((e) => {
+    if (e.scope !== "worktree" || isAbsoluteOrHomeConfigPath(e.value)) return false;
+    const k = e.key.toLowerCase();
+    return (
+      k === "include.path" ||
+      (k.startsWith("includeif.") && k.endsWith(".path") && e.key.length > "includeif.".length + ".path".length)
+    );
+  });
 }
 
 function hasAmbiguousDisabledPrefixHook(entries: readonly ValidatedConfigEntry[]): boolean {
-  return entries.some((e) => /^hook\.disabled\t.*\.event$/iu.test(e.key));
+  return entries.some((e) => {
+    const k = e.key.toLowerCase();
+    return (
+      k.startsWith("hook.disabled\t") &&
+      k.endsWith(".event") &&
+      e.key.length >= "hook.disabled\t".length + ".event".length
+    );
+  });
 }
 
 async function checkGitHookListNoActivePrePush(
@@ -320,31 +352,62 @@ function decodeStrictUtf8NoNul(buf: Uint8Array): string | null {
   }
 }
 
-/** Determine whether a bounded buffer matches the canonical Git LFS v1 pointer specification. */
+const LFS_POINTER_VERSION_URLS = new Set([
+  "http://git-media.io/v/2",
+  "https://hawser.github.com/spec/v1",
+  "https://git-lfs.github.com/spec/v1",
+]);
+const LFS_POINTER_KEYS = ["version", "oid", "size"] as const;
+const LFS_OID_VALUE_RE = /^sha256:[0-9a-f]{64}$/u;
+const LFS_EXT_KEY_RE = /^ext-\d-[0-9A-Za-z_]+$/u;
+const MAX_LFS_SIZE_INT64 = 9223372036854775807n;
+
+/** Determine whether a bounded buffer matches a Git LFS v1 pointer accepted by upstream `git-lfs/lfs/pointer.go`. */
 export function isGitLfsPointerBuffer(buf: Uint8Array): boolean {
   if (buf.length === 0 || buf.length > MAX_LFS_POINTER_BYTES) return false;
-  const text = decodeStrictUtf8NoNul(buf);
-  if (text === null) return false;
-  const lines = text.split(/\r?\n/u);
-  if (lines.at(-1) === "") {
-    lines.pop();
-  }
-  if (lines[0] !== "version https://git-lfs.github.com/spec/v1") {
-    return false;
-  }
-  let hasOid = false;
-  let hasSize = false;
-  for (const line of lines) {
-    if (!/^[a-z0-9.-]+ [^\r\n]+$/u.test(line)) {
-      return false;
+  const raw = decodeStrictUtf8NoNul(buf);
+  if (raw === null) return false;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return false;
+
+  const kvps: Partial<Record<(typeof LFS_POINTER_KEYS)[number], string>> = {};
+  const exts = new Map<string, string>();
+  let keyIdx = 0;
+
+  for (const line of trimmed.split(/\r?\n/u)) {
+    if (line.length === 0) continue;
+    const sp = line.indexOf(" ");
+    if (sp === -1) return false;
+    const key = line.slice(0, sp);
+    const value = line.slice(sp + 1);
+    if (keyIdx >= LFS_POINTER_KEYS.length) return false;
+    const expected = LFS_POINTER_KEYS[keyIdx]!;
+    if (key !== expected) {
+      if (!LFS_EXT_KEY_RE.test(key) || exts.has(key)) return false;
+      exts.set(key, value);
+      continue;
     }
-    if (/^oid sha256:[0-9a-f]{64}$/u.test(line)) {
-      hasOid = true;
-    } else if (/^size \d+$/u.test(line)) {
-      hasSize = true;
-    }
+    kvps[key] = value;
+    keyIdx += 1;
   }
-  return hasOid && hasSize;
+
+  if (keyIdx !== LFS_POINTER_KEYS.length) return false;
+  if (!LFS_POINTER_VERSION_URLS.has(kvps.version!)) return false;
+  if (!LFS_OID_VALUE_RE.test(kvps.oid!)) return false;
+  const sizeStr = kvps.size!;
+  if (!/^\+?\d+$/u.test(sizeStr) || BigInt(sizeStr) > MAX_LFS_SIZE_INT64) return false;
+
+  const seenPriorities = new Set<number>();
+  for (const [extKey, extVal] of exts) {
+    const firstDash = extKey.indexOf("-");
+    const secondDash = extKey.indexOf("-", firstDash + 1);
+    if (firstDash === -1 || secondDash === -1 || secondDash + 1 >= extKey.length) return false;
+    const priority = Number.parseInt(extKey.slice(firstDash + 1, secondDash), 10);
+    if (!Number.isSafeInteger(priority) || priority < 0 || seenPriorities.has(priority)) return false;
+    seenPriorities.add(priority);
+    if (!LFS_OID_VALUE_RE.test(extVal)) return false;
+  }
+  return true;
 }
 
 async function readBoundedFileBytes(fh: Awaited<ReturnType<typeof open>>, maxBytes: number): Promise<Buffer> {
@@ -1589,12 +1652,22 @@ export async function publishChangesAt(
       });
     } catch {
       const hasRecoveryJournal = pathEntryExistsNoFollow(recoveryPath);
+      const currentSym = await readDirectSymrefNoRecurse(topRoot, "HEAD", envs);
+      const currentHead = await readLiveHeadOid();
+      const headMutated =
+        currentHead !== input.expectedHeadSha || currentSym !== `refs/heads/${input.expectedCurrentBranch}`;
+      if (hasRecoveryJournal || headMutated) {
+        return makeFailureOutput({
+          branch: currentSym?.startsWith("refs/heads/") ? currentSym.slice("refs/heads/".length) : preCommitBranch,
+          observedHeadSha: currentHead !== input.expectedHeadSha ? currentHead : null,
+          errorCode: "unknown_outcome",
+          error: "Publish mutation was interrupted while finalizing refs or index; outcome is unknown.",
+        });
+      }
       return makeFailureOutput({
         branch: preCommitBranch,
-        errorCode: hasRecoveryJournal ? "unknown_outcome" : "mutation_failed",
-        error: hasRecoveryJournal
-          ? "Publish mutation was interrupted while finalizing refs or index; outcome is unknown."
-          : "Publish local staging failed.",
+        errorCode: "mutation_failed",
+        error: "Publish local staging failed.",
       });
     }
 

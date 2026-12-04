@@ -511,7 +511,11 @@ export async function fsyncObjectDirs(
       },
     );
   } finally {
-    rmSync(tempIdxDir, { recursive: true, force: true });
+    try {
+      rmSync(tempIdxDir, { recursive: true, force: true });
+    } catch {
+      // Best-effort scratch cleanup.
+    }
   }
   if (diffRes.errorCode !== undefined || diffRes.code !== 0) {
     throw new Error(diffRes.stderr.trim() || "git diff-tree failed while syncing object directories.");
@@ -664,7 +668,11 @@ export async function readFrozenIndexFileTree(
       await scratch.cleanup().catch(() => {});
     }
     if (tempObjDir) {
-      rmSync(tempObjDir, { recursive: true, force: true });
+      try {
+        rmSync(tempObjDir, { recursive: true, force: true });
+      } catch {
+        // Best-effort scratch cleanup.
+      }
     }
   }
 }
@@ -3780,7 +3788,11 @@ export async function runAtomicLockedPublishTransaction(opts: {
       await scratch.cleanup().catch(() => {});
     }
     if (tempObjDir) {
-      rmSync(tempObjDir, { recursive: true, force: true });
+      try {
+        rmSync(tempObjDir, { recursive: true, force: true });
+      } catch {
+        // Best-effort scratch cleanup; never override transaction outcome.
+      }
     }
     if (ownedPublishLock) {
       releaseCheckoutPublishLock(ownedPublishLock);

@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { chmodSync, readFileSync } from "node:fs";
 import { access, appendFile, chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,8 +12,10 @@ import { hostContract, publishChangesInputSchema, publishChangesOutputSchema } f
 import { MIGRATIONS, ShipStore } from "../src/db.js";
 import { defaultAuthorGitExec, type AuthorGitExec } from "../src/github/client.js";
 import {
+  PUBLISH_LOCK_OWNER_FILENAME,
   PUBLISH_RECOVERY_FILENAME,
   acquireCheckoutPublishLock,
+  defaultFsyncDirectory,
   releaseCheckoutPublishLock,
 } from "../src/publish/git-tx.js";
 import {
@@ -275,6 +278,10 @@ describe("host publish mutation & guards (host-publish)", () => {
         { scope: "local", key: "hook.lint.enabled", value: " false " },
       ]),
     ).toBe(true);
+    // S17: Unicode line separators inside subsection name must not bypass detection
+    expect(
+      hasConfiguredPrePushHook([{ scope: "local", key: "hook.a\u2028b.event", value: "pre-push" }]),
+    ).toBe(true);
 
     // 1b. S6: hasActiveLfsFilterAttribute parses non-comment declarations & exact filter=lfs token
     expect(hasActiveLfsFilterAttribute("# *.bin filter=lfs\n")).toBe(false);
@@ -286,9 +293,29 @@ describe("host publish mutation & guards (host-publish)", () => {
     expect(hasActiveLfsFilterAttribute("\uFEFF# *.bin filter=lfs\n")).toBe(false);
     expect(hasActiveLfsFilterAttribute("\uFEFF*.bin filter=lfs\n")).toBe(true);
 
-    // 2. isGitLfsPointerBuffer: canonical v1 pointers only
+    // 2. isGitLfsPointerBuffer: matches upstream git-lfs v1/legacy/extension pointers and rejects malformed ones (S19)
     const validPtr = `version https://git-lfs.github.com/spec/v1\noid sha256:${"a".repeat(64)}\nsize 42\n`;
+    const hawserPtr = `version https://hawser.github.com/spec/v1\noid sha256:${"a".repeat(64)}\nsize 42\n`;
+    const gitMediaPtr = `version http://git-media.io/v/2\noid sha256:${"a".repeat(64)}\nsize 42\n`;
+    const extPtr = `version https://git-lfs.github.com/spec/v1\next-0-foo sha256:${"b".repeat(64)}\noid sha256:${"a".repeat(64)}\nsize 42\n`;
     expect(isGitLfsPointerBuffer(Buffer.from(validPtr, "utf8"))).toBe(true);
+    expect(isGitLfsPointerBuffer(Buffer.from(hawserPtr, "utf8"))).toBe(true);
+    expect(isGitLfsPointerBuffer(Buffer.from(gitMediaPtr, "utf8"))).toBe(true);
+    expect(isGitLfsPointerBuffer(Buffer.from(extPtr, "utf8"))).toBe(true);
+    expect(isGitLfsPointerBuffer(Buffer.from(`\n${validPtr}\n`, "utf8"))).toBe(true);
+    expect(
+      isGitLfsPointerBuffer(
+        Buffer.from(`version https://example.com/spec/v1\noid sha256:${"a".repeat(64)}\nsize 42\n`, "utf8"),
+      ),
+    ).toBe(false);
+    expect(
+      isGitLfsPointerBuffer(
+        Buffer.from(
+          `version https://git-lfs.github.com/spec/v1\next-0-a sha256:${"b".repeat(64)}\next-0-b sha256:${"c".repeat(64)}\noid sha256:${"a".repeat(64)}\nsize 42\n`,
+          "utf8",
+        ),
+      ),
+    ).toBe(false);
     expect(isGitLfsPointerBuffer(Buffer.from(`oid sha256:${"a".repeat(64)}\nsize 42\n`, "utf8"))).toBe(false);
     expect(isGitLfsPointerBuffer(Buffer.from(`${validPtr}\0`, "utf8"))).toBe(false);
     expect(isGitLfsPointerBuffer(Buffer.from(validPtr.padEnd(1025, " "), "utf8"))).toBe(false);
@@ -936,8 +963,8 @@ describe("host publish mutation & guards (host-publish)", () => {
         expect(res).toMatchObject({ ok: false, committed: false, pushed: false, errorCode: "mutation_failed" });
       }
       {
-        // S12: active hook literally named "disabled\t" or "" (empty name) is rejected pre-mutation via `git hook list -z`
-        for (const hookHeader of ['[hook "disabled\t"]', '[hook ""]']) {
+        // S12 / S17: active hook literally named "disabled\t", "", or containing U+2028 after "disabled\t" is rejected pre-mutation
+        for (const hookHeader of ['[hook "disabled\t"]', '[hook ""]', '[hook "disabled\t\u2028evil"]']) {
           const { bare, root, env } = await setupPublishRepo({ prefix: "ship-hp-s12-hook-" });
           await appendFile(join(root, ".git", "config"), `${hookHeader}\n\tevent = pre-push\n\tcommand = true\n`, "utf8");
           await writeFile(join(root, "b.txt"), "b1\n", "utf8");
@@ -1004,14 +1031,18 @@ describe("host publish mutation & guards (host-publish)", () => {
         expect(res).toMatchObject({ ok: false, committed: false, pushed: false, errorCode: "pin_drift" });
       }
 
-      // 2. Git LFS cases: .git/lfs, local lfs.*, active nested .gitattributes, committed/staged LFS pointers
+      // 2. Git LFS cases: .git/lfs, local lfs.*, active nested .gitattributes, committed/staged/legacy LFS pointers
       const lfsPointer = `version https://git-lfs.github.com/spec/v1\noid sha256:${"b".repeat(64)}\nsize 256\n`;
+      const hawserLfsPointer = `version https://hawser.github.com/spec/v1\noid sha256:${"b".repeat(64)}\nsize 256\n`;
+      const gitMediaLfsPointer = `version http://git-media.io/v/2\noid sha256:${"b".repeat(64)}\nsize 256\n`;
       for (const kind of [
         "lfs_dir",
         "lfs_cfg",
         "nested_attr",
         "committed_pointer_no_attr",
         "staged_pointer_no_attr",
+        "committed_hawser_pointer",
+        "staged_gitmedia_pointer",
       ] as const) {
         const { bare, root, env } = await setupPublishRepo({ prefix: `ship-hp-s9-${kind}-` });
         if (kind === "lfs_dir") {
@@ -1032,6 +1063,13 @@ describe("host publish mutation & guards (host-publish)", () => {
           await writeFile(join(root, "model.bin"), lfsPointer, "utf8");
           await git(root, env, "add", "model.bin");
           await git(root, env, "commit", "-m", "commit pointer without attributes");
+        } else if (kind === "committed_hawser_pointer") {
+          await git(root, env, "checkout", "-b", "feat/lfs-hawser-commit");
+          await writeFile(join(root, "legacy-hawser.bin"), hawserLfsPointer, "utf8");
+          await git(root, env, "add", "legacy-hawser.bin");
+          await git(root, env, "commit", "-m", "commit hawser legacy pointer");
+        } else if (kind === "staged_gitmedia_pointer") {
+          await writeFile(join(root, "legacy-gitmedia.bin"), gitMediaLfsPointer, "utf8");
         } else {
           await writeFile(join(root, "staged-model.bin"), lfsPointer, "utf8");
         }
@@ -1691,7 +1729,61 @@ describe("host publish mutation & guards (host-publish)", () => {
             expect(pubStageErr.error).not.toContain(sBase);
             expect(pubStageErr.error).not.toContain("does-not-exist-stage");
             await expect(access(join(sRoot, ".git", "index.lock"))).rejects.toThrow();
-            await expect(access(join(sRoot, ".git", ".ship-publish-owner.json"))).rejects.toThrow();
+            await expect(access(join(sRoot, ".git", PUBLISH_LOCK_OWNER_FILENAME))).rejects.toThrow();
+          }
+
+          // S18: scratch tempObjDir rmSync failure after ref transaction commits preserves completed publish result & target branch
+          {
+            const { base: sBase, bare: sBare, root: sRoot, env: sEnv } = await setupPublishRepo({
+              prefix: "ship-hp-s18-cleanup-",
+            });
+            await writeFile(join(sRoot, "ahead18.ts"), "export const s18 = 1;\n", "utf8");
+            await git(sRoot, sEnv, "add", "ahead18.ts");
+            await git(sRoot, sEnv, "commit", "-m", "ahead commit for branch-only publish");
+            const ctx18 = await inspectPublishContextAt(
+              { root: sRoot },
+              { env: sEnv, execGh: offlineGh, execAuthorGit: makeBareAuthorGit(sBare) },
+            );
+            const pins18 = await computeCheckoutPins(sRoot, { env: sEnv });
+            if (!pins18.ok) throw new Error(pins18.error);
+            const stageTmp = join(sBase, "s18-tmp");
+            await mkdir(stageTmp);
+            const prevTmp18 = process.env.TMPDIR;
+            process.env.TMPDIR = stageTmp;
+            let lockedTmp = false;
+            try {
+              const res18 = await publishChangesAt(
+                buildPublishInput(ctx18, pins18.pins, { targetBranch: "ship/s18-cleanup-err", createBranch: true }),
+                {
+                  env: { ...sEnv, TMPDIR: stageTmp },
+                  execAuthorGit: makeBareAuthorGit(sBare),
+                  fsyncDirectory: (dirPath) => {
+                    defaultFsyncDirectory(dirPath);
+                    if (
+                      !lockedTmp &&
+                      readFileSync(join(sRoot, ".git", "HEAD"), "utf8").trim() === "ref: refs/heads/ship/s18-cleanup-err"
+                    ) {
+                      lockedTmp = true;
+                      chmodSync(stageTmp, 0o555);
+                    }
+                  },
+                },
+              );
+              expect(lockedTmp).toBe(true);
+              expect(res18).toMatchObject({
+                ok: true,
+                branch: "ship/s18-cleanup-err",
+                committed: false,
+                pushed: true,
+              });
+            } finally {
+              chmodSync(stageTmp, 0o755);
+              if (prevTmp18 === undefined) {
+                delete process.env.TMPDIR;
+              } else {
+                process.env.TMPDIR = prevTmp18;
+              }
+            }
           }
         } finally {
           db.close();
