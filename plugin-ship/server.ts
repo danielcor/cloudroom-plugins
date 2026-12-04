@@ -48,7 +48,7 @@ function throwIfAborted(signal?: AbortSignal): void {
   }
 }
 
-function validatePublishCliOptions(options: {
+export function validatePublishCliOptions(options: {
   path?: string;
   host?: string;
   remote?: string;
@@ -684,7 +684,6 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
                 },
               );
             }
-            const effectiveThreadId = interactiveConfirmEnabled ? threadId : undefined;
 
             const { hostId, root } = await resolveHostAndRoot(ctx, options.host, options.path);
             throwIfAborted(ctx.signal);
@@ -726,7 +725,7 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
               {
                 hostId,
                 root,
-                threadId: effectiveThreadId,
+                threadId,
                 remote: options.remote,
                 requestedBranch: options.branch,
                 baseBranch: options.base,
@@ -737,6 +736,7 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
                 ...(options.draft ? { draft: true } : {}),
                 dryRun: options["dry-run"],
                 confirm: options.confirm,
+                ...(options["dry-run"] && !interactiveConfirmEnabled ? { skipConfirmation: true } : {}),
                 allowPublicCommit: options["allow-public-commit"],
                 includeFooter: !options["no-footer"],
                 minDwellMs: deps.minDwellMs,

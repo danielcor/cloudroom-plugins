@@ -4,10 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
+import { PluginCliError } from "@get-bb/plugin-sdk";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { experimental_createHostEntryHarness } from "@get-bb/plugin-sdk/testing/host";
 import hostEntry, { inspectPublishContextAt, publishChangesAt } from "../host.js";
-import shipPlugin, { createShipPlugin, type ShipPluginDeps } from "../server.js";
+import shipPlugin, { createShipPlugin, validatePublishCliOptions, type ShipPluginDeps } from "../server.js";
 import {
   inspectPublishContextInputSchema,
   inspectPublishContextOutputSchema,
@@ -212,6 +213,16 @@ async function setupPublishCliHarness(opts: { pluginDeps?: ShipPluginDeps } = {}
       return res;
     },
   });
+  const pendingWaiters: Array<() => void> = [];
+  const origRequestInput = host.bb.ui.requestInput.bind(host.bb.ui);
+  host.bb.ui.requestInput = (req, reqOpts) => {
+    const res = origRequestInput(req, reqOpts);
+    while (pendingWaiters.length > 0) {
+      pendingWaiters.shift()!();
+    }
+    return res;
+  };
+
   fakeHosts.push(host);
   if (opts.pluginDeps) {
     await createShipPlugin(opts.pluginDeps)(host.bb);
@@ -223,6 +234,45 @@ async function setupPublishCliHarness(opts: { pluginDeps?: ShipPluginDeps } = {}
     repoDir,
     env,
     host,
+    waitForNextInteraction: async (cliPromise: Promise<unknown>): Promise<string> => {
+      const existing = host.harness.inspection.pendingInteractions[0];
+      if (existing) return existing.id;
+      let settledEarly = false;
+      let earlyError: unknown = null;
+      let notifyWaiter: (() => void) | null = null;
+      const waitPromise = new Promise<void>((resolve) => {
+        notifyWaiter = resolve;
+        pendingWaiters.push(resolve);
+      });
+      try {
+        await Promise.race([
+          waitPromise,
+          cliPromise.then(
+            () => {
+              settledEarly = true;
+            },
+            (err) => {
+              settledEarly = true;
+              earlyError = err;
+            },
+          ),
+        ]);
+      } finally {
+        if (notifyWaiter) {
+          const idx = pendingWaiters.indexOf(notifyWaiter);
+          if (idx !== -1) pendingWaiters.splice(idx, 1);
+        }
+      }
+      if (settledEarly) {
+        if (earlyError !== null) throw earlyError;
+        throw new Error("CLI command finished before requesting interactive confirmation");
+      }
+      const next = host.harness.inspection.pendingInteractions[0];
+      if (!next) {
+        throw new Error("requestInput was invoked without leaving a pending interaction");
+      }
+      return next.id;
+    },
     setOpenPr: (next: typeof openPr) => {
       openPr = next;
     },
@@ -683,13 +733,19 @@ describe("ship server plugin", () => {
       const badOpt = await host.harness.runCli(argv, { projectId: "proj_1" });
       expect(badOpt.exitCode).toBe(1);
     }
-    const tooManyFilesArgv = ["publish", ...Array.from({ length: 50_001 }, () => ["--file", "a.ts"]).flat()];
-    const tooManyFilesRes = await host.harness.runCli(tooManyFilesArgv, { projectId: "proj_1" });
-    expect(tooManyFilesRes.exitCode).toBe(1);
-    expect(tooManyFilesRes.stderr).toContain("50,000");
+    expect(() => validatePublishCliOptions({ file: Array.from({ length: 50_000 }, () => "a.ts") })).not.toThrow();
+    let countErr: unknown = null;
+    try {
+      validatePublishCliOptions({ file: Array.from({ length: 50_001 }, () => "a.ts") });
+    } catch (err) {
+      countErr = err;
+    }
+    expect(countErr).toBeInstanceOf(PluginCliError);
+    expect((countErr as PluginCliError).code).toBe("invalid_option");
+    expect((countErr as PluginCliError).message).toContain("50,000");
     expect(host.harness.inspection.experimental_hostRpcCalls).toHaveLength(0);
 
-    // 1b. Threaded publish fails closed until confirmation UI ships; threaded --dry-run uses headless rules (S3, S8)
+    // 1b. Threaded publish fails closed until confirmation UI ships; threaded --dry-run uses headless rules with actor="thread" (S3, S8, S13)
     const threadedDry = await host.harness.runCli(["publish", "--dry-run", "--file", "a.ts"], {
       projectId: "proj_1",
       threadId: "thr_interactive",
@@ -707,6 +763,11 @@ describe("ship server plugin", () => {
     expect(threadedPublicDryBlocked.stderr).toContain("[public_repo_auto_commit_refused]");
     expect(threadedPublicDryBlocked.stderr).toContain("--allow-public-commit");
     expect(threadedPublicDryBlocked.stderr).not.toContain("confirm interactively");
+    const blockedAudit = (await host.harness.callRpc("listAudit", { limit: 1 })) as Array<{
+      actor: string;
+      action: string;
+    }>;
+    expect(blockedAudit[0]).toMatchObject({ actor: "thread", action: "publish.preflight_blocked" });
 
     const threadedPublicDryAllowed = await host.harness.runCli(
       ["publish", "--dry-run", "--file", "a.ts", "--allow-public-commit"],
@@ -762,13 +823,14 @@ describe("ship server plugin", () => {
     expect(dryTextRes.stdout).toContain("Commit message:");
     expect(dryTextRes.stdout).toContain("PR title: Example title");
 
-    const dryJsonRes = await host.harness.runCli(["publish", "--dry-run", "--file", "a.ts", "--no-footer", "--json"], {
-      projectId: "proj_1",
-    });
+    const dryJsonRes = await host.harness.runCli(
+      ["publish", "--dry-run", "--file", "a.ts", "--file", "b.ts", "--no-footer", "--json"],
+      { projectId: "proj_1" },
+    );
     expect(dryJsonRes.exitCode).toBe(0);
     const dryJson = JSON.parse(dryJsonRes.stdout);
     expect(dryJson.status).toBe("dry_run");
-    expect(dryJson.preflight.plan.expectedCommitPaths).toEqual(["a.ts"]);
+    expect(dryJson.preflight.plan.expectedCommitPaths).toEqual(["a.ts", "b.ts"]);
     expect(dryJson.prBody).not.toContain("Cloudroom");
 
     // 4. Headless without --confirm returns exit 1 confirmation_required without pointing to disabled thread UI (S8)
@@ -879,7 +941,7 @@ describe("ship server plugin", () => {
     expect(((await host.harness.callRpc("listAudit", { limit: 1 })) as Array<{ action: string }>)[0]!.action).toBe(
       "publish.unknown_outcome",
     );
-  }, 60_000);
+  }, 25_000);
 
   it("enforces signal abort mid-flight/in-flight (S1) and reports branch-create partial progress without a commit (S6)", async () => {
     const { repoDir, env, host, setGhMode, setOnVerifyPinsResolved, setOnPublishChangesAbort } =
@@ -996,7 +1058,7 @@ describe("ship server plugin", () => {
   it("supports interactive thread confirmation with dwell, cancel, signal abort, and draft preservation when enabled (S3)", async () => {
     let wallTick = 1_700_000_000_000;
     let monotonicTick = 10_000;
-    const { repoDir, env, host, setOpenPr } = await setupPublishCliHarness({
+    const { repoDir, env, host, waitForNextInteraction, setOpenPr } = await setupPublishCliHarness({
       pluginDeps: {
         interactiveConfirmEnabled: true,
         minDwellMs: 50,
@@ -1023,20 +1085,11 @@ describe("ship server plugin", () => {
 
     await writeFile(join(repoDir, "b.ts"), "export const b = 2;\n", "utf8");
 
-    const waitForPendingInteraction = async (): Promise<string> => {
-      for (let i = 0; i < 50; i++) {
-        const pending = host.harness.inspection.pendingInteractions[0];
-        if (pending) return pending.id;
-        await new Promise((r) => setTimeout(r, 10));
-      }
-      throw new Error("Timed out waiting for pending publish confirmation interaction");
-    };
-
     const fastPromise = host.harness.runCli(["publish", "--file", "b.ts", "--json"], {
       projectId: "proj_1",
       threadId: "thr_interactive",
     });
-    const fastId = await waitForPendingInteraction();
+    const fastId = await waitForNextInteraction(fastPromise);
     host.harness.behavior.submitInteraction(fastId, { approved: true });
     const fastRes = await fastPromise;
     expect(fastRes.exitCode).toBe(1);
@@ -1047,7 +1100,7 @@ describe("ship server plugin", () => {
       projectId: "proj_1",
       threadId: "thr_interactive",
     });
-    const cancelId = await waitForPendingInteraction();
+    const cancelId = await waitForNextInteraction(cancelPromise);
     host.harness.behavior.cancelInteraction(cancelId);
     const cancelRes = await cancelPromise;
     expect(cancelRes.exitCode).toBe(1);
@@ -1060,7 +1113,7 @@ describe("ship server plugin", () => {
       threadId: "thr_interactive",
       signal: abortAc.signal,
     });
-    await waitForPendingInteraction();
+    await waitForNextInteraction(abortPendingPromise);
     abortAc.abort();
     const abortPendingRes = await abortPendingPromise;
     expect(abortPendingRes.exitCode).toBe(1);
@@ -1071,7 +1124,7 @@ describe("ship server plugin", () => {
       projectId: "proj_1",
       threadId: "thr_interactive",
     });
-    const okId = await waitForPendingInteraction();
+    const okId = await waitForNextInteraction(okPromise);
     monotonicTick += 100;
     host.harness.behavior.submitInteraction(okId, { approved: true });
     const okRes = await okPromise;
