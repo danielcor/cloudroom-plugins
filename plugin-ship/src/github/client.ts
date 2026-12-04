@@ -1,7 +1,7 @@
 import { runProcess, SAFE_GIT_FLAGS, type ExecResult } from "../safety/git-exec.js";
 
 export type GhExec = (cwd: string, args: readonly string[], stdin?: string) => Promise<ExecResult>;
-export type AuthorGitExec = (cwd: string, args: readonly string[]) => Promise<ExecResult>;
+export type AuthorGitExec = (cwd: string, args: readonly string[], env?: NodeJS.ProcessEnv) => Promise<ExecResult>;
 
 const REPO_REDIRECT_ENV_KEYS = new Set([
   "GIT_DIR",
@@ -43,11 +43,15 @@ export function defaultGhExec(cwd: string, args: readonly string[], stdin?: stri
  * Author-identity Git runner preserving repository hooks/signing config for commit & push,
  * while retaining pager, fsmonitor, bare-repo, and external-diff hardening.
  */
-export function defaultAuthorGitExec(cwd: string, args: readonly string[]): Promise<ExecResult> {
+export function defaultAuthorGitExec(
+  cwd: string,
+  args: readonly string[],
+  env?: NodeJS.ProcessEnv,
+): Promise<ExecResult> {
   return runProcess("git", [...SAFE_GIT_FLAGS, ...args], {
     cwd,
     timeoutMs: 60_000,
-    env: {
+    env: env ?? {
       ...buildSanitizedProcessEnv(),
       GIT_TERMINAL_PROMPT: "0",
       GIT_TEST_COMMIT_GRAPH: "0",

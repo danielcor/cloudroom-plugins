@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { experimental_createHostEntryHarness } from "@get-bb/plugin-sdk/testing/host";
 import hostEntry, { inspectCheckoutAt } from "../host.js";
+import { safeStringRecordSchema } from "../src/contract.js";
 
 const execFileAsync = promisify(execFile);
 const dirs: string[] = [];
@@ -628,5 +629,45 @@ describe("host entry RPC handlers", () => {
     const dirtyInfo = await inspectCheckoutAt(root, env);
     expect(dirtyInfo.isClean).toBe(false);
     expect(dirtyInfo.changedFiles).toContain("index.ts");
+  });
+
+  it("preserves own __proto__ keys in safeStringRecordSchema on computePins and verifyPins over hostContract harness", async () => {
+    const parsed = safeStringRecordSchema.parse(JSON.parse('{"__proto__":"pin-val","a":"b"}'));
+    expect(Object.hasOwn(parsed, "__proto__")).toBe(true);
+    expect(parsed["__proto__"]).toBe("pin-val");
+    expect(parsed.a).toBe("b");
+    expect(Object.getPrototypeOf(parsed)).toBe(Object.prototype);
+
+    expect(safeStringRecordSchema.safeParse(null).success).toBe(false);
+    expect(safeStringRecordSchema.safeParse(["a"]).success).toBe(false);
+    expect(safeStringRecordSchema.safeParse({ a: 1 }).success).toBe(false);
+    const symObj: Record<string | symbol, string> = { [Symbol("s")]: "v" };
+    expect(safeStringRecordSchema.safeParse(symObj).success).toBe(false);
+
+    const { root } = await setupRepo();
+    const harness = experimental_createHostEntryHarness(hostEntry);
+    harnesses.push(harness);
+
+    const pinsRes = await harness.experimental_call("computePins", { root });
+    expect(pinsRes.ok).toBe(true);
+    const okVerify = await harness.experimental_call("verifyPins", {
+      root,
+      expectedPins: JSON.parse(JSON.stringify(pinsRes.pins)),
+    });
+    expect(okVerify).toEqual({ ok: true, driftedKey: null, reason: null });
+
+    const withProto = JSON.parse(JSON.stringify(pinsRes.pins)) as Record<string, string>;
+    Object.defineProperty(withProto, "__proto__", {
+      value: "custom-pin",
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+    const driftVerify = await harness.experimental_call("verifyPins", {
+      root,
+      expectedPins: withProto,
+    });
+    expect(driftVerify.ok).toBe(false);
+    expect(driftVerify.driftedKey).toBe("__proto__");
   });
 });
