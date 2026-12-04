@@ -91,6 +91,62 @@ function stringContainsSecret(text: string, localSecrets: LocalSecretCollection)
   return text !== "" && (findSecrets(text).length > 0 || findLocalSecretMatch(text, localSecrets.secrets) !== null);
 }
 
+const SAFE_INCOMPLETE_REASON_CODES = new Set([
+  "budget_exceeded",
+  "truncated",
+  "non_regular",
+  "unreadable",
+  "unreadable_dir",
+  "parse_error",
+]);
+
+function formatSafeIncompleteReason(reasons: readonly string[]): string {
+  const first = reasons[0] ?? "";
+  const colonIdx = first.indexOf(":");
+  const code = colonIdx === -1 ? first : first.slice(0, colonIdx);
+  return `local_secrets_incomplete:${SAFE_INCOMPLETE_REASON_CODES.has(code) ? code : "unknown"}`;
+}
+
+function buildIncompleteSecretsRefusal(localSecrets: LocalSecretCollection): InspectPublishContextOutput {
+  return {
+    inspection: {
+      root: "",
+      gitDir: "",
+      commonDir: "",
+      headSha: null,
+      branch: null,
+      isDetached: false,
+      isClean: true,
+      inProgressOp: null,
+      remotes: [],
+      changedFiles: [],
+      hardLinks: [],
+      submodules: [],
+      gitDirLinkIssue: null,
+    },
+    remoteName: "",
+    rawPushRemoteUrl: "",
+    pushUrlCount: 0,
+    repoMeta: null,
+    existingPr: null,
+    inspectedBaseBranch: "",
+    inspectedBaseSha: null,
+    aheadCount: 0,
+    commitSubjects: [],
+    diffText: "",
+    diffSecretFinding: null,
+    localSecretMatchSource: formatSafeIncompleteReason(localSecrets.incompleteReasons),
+    fileFingerprints: {},
+    directoryPaths: [],
+    trackedIndexPaths: [],
+    stagedFiles: [],
+    candidateCommitPaths: [],
+    candidateTreeOid: null,
+    indexTreeOid: "",
+    hasInvalidUtf8Paths: false,
+  };
+}
+
 /**
  * Redact every copy of secret-bearing refs, paths, metadata strings, diff previews, and commit subjects
  * across an `InspectPublishContextOutput` response using deterministic collision-free placeholders.
@@ -99,6 +155,9 @@ export function redactInspectPublishContextOutput(
   output: InspectPublishContextOutput,
   localSecrets: LocalSecretCollection,
 ): InspectPublishContextOutput {
+  if (localSecrets.incomplete) {
+    return buildIncompleteSecretsRefusal(localSecrets);
+  }
   const allStrings = new Set<string>();
   const recordString = (s: string | null | undefined): void => {
     if (typeof s === "string" && s !== "") {
@@ -235,13 +294,11 @@ export function redactInspectPublishContextOutput(
   const diffHasSecret =
     output.diffText !== "" &&
     (output.diffText.includes("\0") ||
-      localSecrets.incomplete ||
       stringContainsSecret(output.diffText, localSecrets) ||
       stringContainsSecret(extractAllDiffLineBodies(output.diffText), localSecrets));
   const subjectsHaveSecret =
     output.commitSubjects.length > 0 &&
-    (localSecrets.incomplete ||
-      stringContainsSecret(output.commitSubjects.join("\n"), localSecrets) ||
+    (stringContainsSecret(output.commitSubjects.join("\n"), localSecrets) ||
       output.commitSubjects.some((s) => stringContainsSecret(s, localSecrets)));
 
   return {
@@ -652,6 +709,9 @@ export async function inspectPublishContextAt(
     collectLocalSecrets(inspection.root, secretEnv, secretHome);
 
   const earlyLocalSecrets = await readLocalSecrets();
+  if (earlyLocalSecrets.incomplete) {
+    return buildIncompleteSecretsRefusal(earlyLocalSecrets);
+  }
 
   if (inspection.gitDirLinkIssue !== null) {
     const earlyOutput: InspectPublishContextOutput = {
@@ -667,9 +727,7 @@ export async function inspectPublishContextAt(
       commitSubjects: [],
       diffText: "",
       diffSecretFinding: null,
-      localSecretMatchSource: earlyLocalSecrets.incomplete
-        ? `local_secrets_incomplete:${earlyLocalSecrets.incompleteReasons[0] ?? "unknown"}`
-        : null,
+      localSecretMatchSource: null,
       fileFingerprints: {},
       directoryPaths: [],
       trackedIndexPaths: [],
@@ -697,9 +755,7 @@ export async function inspectPublishContextAt(
     pushUrlSafeForRpc && sanitizedPushRemotes.length === 1
       ? parseGitHubRemoteUrl(rawPushRemoteUrl)
       : null;
-  const remoteUrlHasSecret =
-    rawPushRemoteUrl !== "" &&
-    (stringContainsSecret(rawPushRemoteUrl, earlyLocalSecrets) || earlyLocalSecrets.incomplete);
+  const remoteUrlHasSecret = rawPushRemoteUrl !== "" && stringContainsSecret(rawPushRemoteUrl, earlyLocalSecrets);
 
   let repoMeta: RepoMeta | null = null;
   let existingPr: PullRequestSummary | null = null;
@@ -709,11 +765,12 @@ export async function inspectPublishContextAt(
     try {
       repoMeta = await ghFetchRepoMeta(inspection.root, parsedRawRemote.owner, parsedRawRemote.name, execGh);
       postRepoMetaSecrets = mergeLocalSecretCollections(earlyLocalSecrets, await readLocalSecrets());
+      if (postRepoMetaSecrets.incomplete) {
+        return buildIncompleteSecretsRefusal(postRepoMetaSecrets);
+      }
       const branchHasSecret =
-        inspection.branch !== null &&
-        (stringContainsSecret(inspection.branch, postRepoMetaSecrets) || postRepoMetaSecrets.incomplete);
-      const repoSlugHasSecret =
-        stringContainsSecret(repoMeta.slug, postRepoMetaSecrets) || postRepoMetaSecrets.incomplete;
+        inspection.branch !== null && stringContainsSecret(inspection.branch, postRepoMetaSecrets);
+      const repoSlugHasSecret = stringContainsSecret(repoMeta.slug, postRepoMetaSecrets);
       const requested = input.requestedBranch ?? "";
       if (
         !branchHasSecret &&
@@ -734,6 +791,9 @@ export async function inspectPublishContextAt(
   const postGhSecrets = parsedRawRemote
     ? mergeLocalSecretCollections(postRepoMetaSecrets, await readLocalSecrets())
     : earlyLocalSecrets;
+  if (postGhSecrets.incomplete) {
+    return buildIncompleteSecretsRefusal(postGhSecrets);
+  }
 
   const defaultBranch = repoMeta ? repoMeta.defaultBranch : "main";
   const explicitBase = input.baseBranch ?? "";
@@ -829,7 +889,6 @@ export async function inspectPublishContextAt(
     for (const p of parsed.paths) outgoingRawPaths.add(p);
     for (const p of parsed.invalidUtf8Paths) outgoingRawPaths.add(p);
     for (const pair of parsed.pairs) {
-      if (pair.oldOid === pair.newOid) continue;
       if (allowedNewBlobOids !== undefined && !allowedNewBlobOids.has(pair.newOid)) continue;
       const key = `${pair.oldOid ?? ""}\0${pair.newOid}`;
       if (!seenBlobPairs.has(key)) {
@@ -853,11 +912,12 @@ export async function inspectPublishContextAt(
     }
 
     preLsRemoteSecrets = mergeLocalSecretCollections(postGhSecrets, await readLocalSecrets());
+    if (preLsRemoteSecrets.incomplete) {
+      return buildIncompleteSecretsRefusal(preLsRemoteSecrets);
+    }
     const preLsRemoteUrlHasSecret =
-      rawPushRemoteUrl !== "" &&
-      (stringContainsSecret(rawPushRemoteUrl, preLsRemoteSecrets) || preLsRemoteSecrets.incomplete);
-    const preLsRemoteBaseBranchHasSecret =
-      stringContainsSecret(inspectedBaseBranch, preLsRemoteSecrets) || preLsRemoteSecrets.incomplete;
+      rawPushRemoteUrl !== "" && stringContainsSecret(rawPushRemoteUrl, preLsRemoteSecrets);
+    const preLsRemoteBaseBranchHasSecret = stringContainsSecret(inspectedBaseBranch, preLsRemoteSecrets);
 
     const [statusRawRes, baseShaRes] = await Promise.all([
       runStatusInScratchGitDir(
@@ -1334,6 +1394,9 @@ export async function inspectPublishContextAt(
 
   // Refresh local credentials after async GitHub lookups & scratch Git staging so newly added secrets cannot bypass scanning.
   const finalLocalSecrets = mergeLocalSecretCollections(preLsRemoteSecrets, await readLocalSecrets());
+  if (finalLocalSecrets.incomplete) {
+    return buildIncompleteSecretsRefusal(finalLocalSecrets);
+  }
 
   const combinedDiff = diffChunks.join("\n");
   const addedContent = [outgoingCommitMetadataText, ...outgoingBinaryFallbackTexts]
@@ -1376,9 +1439,6 @@ export async function inspectPublishContextAt(
     if (diffSecretFinding !== null && localSecretMatchSource !== null) break;
   }
 
-  if (localSecretMatchSource === null && finalLocalSecrets.incomplete) {
-    localSecretMatchSource = `local_secrets_incomplete:${finalLocalSecrets.incompleteReasons[0] ?? "unknown"}`;
-  }
   if (diffScanTruncated) {
     localSecretMatchSource ??= "diff_scan_truncated";
   }
@@ -1392,7 +1452,6 @@ export async function inspectPublishContextAt(
     localSecretMatchSource !== null ||
     diffScanTruncated ||
     scanFailureReason !== null ||
-    finalLocalSecrets.incomplete ||
     findSecrets(joinedCommitSubjects).length > 0 ||
     findLocalSecretMatch(joinedCommitSubjects, finalLocalSecrets.secrets) !== null ||
     commitSubjects.some(

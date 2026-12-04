@@ -308,6 +308,46 @@ describe("host publish context inspection (host-inspect)", () => {
     expect(
       inspectPublishContextInputSchema.safeParse({ root: "/tmp/repo", includeFiles: ["x".repeat(4097)] }).success,
     ).toBe(false);
+
+    // Round 3 (S6): incomplete secret collection collapses into a generic refusal without leaking metadata or reason paths
+    const incompleteRefusal = redactInspectPublishContextOutput(rawOutput, {
+      secrets: [],
+      incomplete: true,
+      incompleteReasons: ["non_regular:.env.unread_secret_12345"],
+    });
+    expect(inspectPublishContextOutputSchema.parse(incompleteRefusal)).toEqual(incompleteRefusal);
+    expect(incompleteRefusal.localSecretMatchSource).toBe("local_secrets_incomplete:non_regular");
+    expect(incompleteRefusal.inspection.root).toBe("");
+    expect(incompleteRefusal.inspection.gitDir).toBe("");
+    expect(incompleteRefusal.inspection.commonDir).toBe("");
+    expect(incompleteRefusal.inspection.headSha).toBeNull();
+    expect(incompleteRefusal.inspection.branch).toBeNull();
+    expect(incompleteRefusal.inspection.remotes).toEqual([]);
+    expect(incompleteRefusal.inspection.changedFiles).toEqual([]);
+    expect(incompleteRefusal.remoteName).toBe("");
+    expect(incompleteRefusal.rawPushRemoteUrl).toBe("");
+    expect(incompleteRefusal.pushUrlCount).toBe(0);
+    expect(incompleteRefusal.repoMeta).toBeNull();
+    expect(incompleteRefusal.existingPr).toBeNull();
+    expect(incompleteRefusal.inspectedBaseBranch).toBe("");
+    expect(incompleteRefusal.commitSubjects).toEqual([]);
+    expect(incompleteRefusal.diffText).toBe("");
+    expect(incompleteRefusal.fileFingerprints).toEqual({});
+    expect(incompleteRefusal.candidateCommitPaths).toEqual([]);
+    const refusalJson = JSON.stringify(incompleteRefusal);
+    expect(refusalJson).not.toContain("unread_secret_12345");
+    expect(refusalJson).not.toContain(secA);
+    expect(refusalJson).not.toContain(secB);
+    expect(refusalJson).not.toContain("/tmp/repo");
+    expect(refusalJson).not.toContain("octocat");
+
+    const dirRefusal = redactInspectPublishContextOutput(rawOutput, {
+      secrets: [],
+      incomplete: true,
+      incompleteReasons: ["unreadable_dir:/tmp/secret-dir-xyz"],
+    });
+    expect(dirRefusal.localSecretMatchSource).toBe("local_secrets_incomplete:unreadable_dir");
+    expect(JSON.stringify(dirRefusal)).not.toContain("secret-dir-xyz");
   });
 
   it("fails closed off Linux with ahead commits when fingerprinting returns error:UNSUPPORTED_PLATFORM", async () => {
@@ -480,8 +520,15 @@ describe("host publish context inspection (host-inspect)", () => {
           { root, includeFiles: ["clean.ts"] },
           { env, execGh: offlineGh, execAuthorGit: offlineAuthorGit },
         );
-        expect(incompleteCtx.localSecretMatchSource).toMatch(/^local_secrets_incomplete:/u);
+        expect(incompleteCtx.localSecretMatchSource).toBe("local_secrets_incomplete:non_regular");
+        expect(incompleteCtx.inspection.root).toBe("");
+        expect(incompleteCtx.inspection.branch).toBeNull();
+        expect(incompleteCtx.inspection.changedFiles).toEqual([]);
+        expect(incompleteCtx.repoMeta).toBeNull();
+        expect(incompleteCtx.rawPushRemoteUrl).toBe("");
         expect(incompleteCtx.diffText).toBe("");
+        expect(runPreflight(makePreflightInput(incompleteCtx, { includeFiles: ["clean.ts"] })).ok).toBe(false);
+        await rm(join(root, ".env.local"), { recursive: true, force: true });
 
         await git(root, env, "remote", "set-url", "--add", "--push", "origin", "https://github.com/octocat/mirror1.git");
         await git(root, env, "remote", "set-url", "--add", "--push", "origin", "https://github.com/octocat/mirror2.git");
@@ -1199,9 +1246,10 @@ describe("host publish context inspection (host-inspect)", () => {
         await git(root, env, "checkout", "-b", "feat/s2-late-remote");
         await writeFile(join(root, "index.ts"), "export const ok = 2;\n", "utf8");
 
-        let findPrCalled = false;
+        const ghCalls: string[][] = [];
         let authorGitCalled = false;
         const raceRemoteGh = async (_cwd: string, args: readonly string[]): Promise<ExecResult> => {
+          ghCalls.push([...args]);
           if (args.includes("graphql")) {
             await writeFile(join(root, ".env"), `LATE_REMOTE_SEC=${lateRemoteSec}\n`, "utf8");
             return {
@@ -1222,9 +1270,6 @@ describe("host publish context inspection (host-inspect)", () => {
               }),
             };
           }
-          if (args.includes("pr") && args.includes("list")) {
-            findPrCalled = true;
-          }
           return { code: 0, stderr: "", stdout: "[]" };
         };
 
@@ -1239,7 +1284,8 @@ describe("host publish context inspection (host-inspect)", () => {
             },
           },
         );
-        expect(findPrCalled).toBe(false);
+        expect(ghCalls).toHaveLength(1);
+        expect(ghCalls[0]).toContain("graphql");
         expect(authorGitCalled).toBe(false);
         expect(ctx.inspectedBaseSha).toBeNull();
         expect(ctx.rawPushRemoteUrl).toMatch(/^\[REDACTED_SECRET_PATH_\d+\]$/u);
@@ -1377,6 +1423,103 @@ describe("host publish context inspection (host-inspect)", () => {
         expect(
           runPreflight(makePreflightInput(longCtx, { repoMeta: cleanRepoMeta, includeFiles: [longRelPath] })).ok,
         ).toBe(true);
+      }
+
+      // 6. S6: Early and mid-flight incomplete secret collections return a generic refusal before leaking names/refs/paths
+      {
+        const parentDir = await mkdtemp(join(tmpdir(), "ship-hi-s6-"));
+        dirs.push(parentDir);
+        const unreadTok = ["unread_tok_", "55667788"].join("");
+        const root = join(parentDir, `proj-${unreadTok}`);
+        await mkdir(root, { recursive: true });
+        const env = isolatedGitEnv(parentDir);
+        await git(root, env, "init", "-b", "main");
+        await git(root, env, "config", "user.name", "Test Author");
+        await git(root, env, "config", "user.email", "test@example.com");
+        await git(root, env, "remote", "add", "origin", "https://github.com/octocat/hello-world.git");
+        await writeFile(join(root, "index.ts"), "export const v = 1;\n", "utf8");
+        await git(root, env, "add", "index.ts");
+        await git(root, env, "commit", "-m", "initial");
+
+        await git(root, env, "checkout", "-b", `feat/${unreadTok}`);
+        await writeFile(join(root, `secret-${unreadTok}.ts`), "export const x = 1;\n", "utf8");
+        await mkdir(join(root, `.env.${unreadTok}`), { recursive: true });
+
+        let earlyGhCalls = 0;
+        let earlyAuthorGitCalled = false;
+        const earlyIncCtx = await inspectPublishContextAt(
+          { root },
+          {
+            env,
+            execGh: async () => {
+              earlyGhCalls += 1;
+              return offlineGh();
+            },
+            execAuthorGit: async () => {
+              earlyAuthorGitCalled = true;
+              return { code: 1, stdout: "", stderr: "" };
+            },
+          },
+        );
+        expect(earlyGhCalls).toBe(0);
+        expect(earlyAuthorGitCalled).toBe(false);
+        expect(inspectPublishContextOutputSchema.parse(earlyIncCtx)).toEqual(earlyIncCtx);
+        expect(earlyIncCtx.localSecretMatchSource).toBe("local_secrets_incomplete:non_regular");
+        expect(earlyIncCtx.inspection.root).toBe("");
+        expect(earlyIncCtx.inspection.branch).toBeNull();
+        expect(earlyIncCtx.inspection.changedFiles).toEqual([]);
+        expect(earlyIncCtx.repoMeta).toBeNull();
+        expect(JSON.stringify(earlyIncCtx)).not.toContain(unreadTok);
+        expect(JSON.stringify(earlyIncCtx)).not.toContain("octocat");
+
+        // Mid-flight incomplete during ghFetchRepoMeta aborts before ghFindOpenPr / ls-remote and omits all metadata
+        await rm(join(root, `.env.${unreadTok}`), { recursive: true, force: true });
+        const midGhCalls: string[][] = [];
+        let midAuthorGitCalled = false;
+        const midIncCtx = await inspectPublishContextAt(
+          { root },
+          {
+            env,
+            execGh: async (_cwd, args) => {
+              midGhCalls.push([...args]);
+              if (args.includes("graphql")) {
+                await mkdir(join(root, `.env.mid_${unreadTok}`), { recursive: true });
+                return {
+                  code: 0,
+                  stderr: "",
+                  stdout: JSON.stringify({
+                    data: {
+                      viewer: { login: "octocat" },
+                      repository: {
+                        nameWithOwner: "octocat/hello-world",
+                        isPrivate: true,
+                        isFork: false,
+                        viewerPermission: "WRITE",
+                        defaultBranchRef: { name: "main" },
+                        parent: null,
+                      },
+                    },
+                  }),
+                };
+              }
+              return { code: 0, stderr: "", stdout: "[]" };
+            },
+            execAuthorGit: async () => {
+              midAuthorGitCalled = true;
+              return { code: 1, stdout: "", stderr: "" };
+            },
+          },
+        );
+        expect(midGhCalls).toHaveLength(1);
+        expect(midGhCalls[0]).toContain("graphql");
+        expect(midAuthorGitCalled).toBe(false);
+        expect(inspectPublishContextOutputSchema.parse(midIncCtx)).toEqual(midIncCtx);
+        expect(midIncCtx.localSecretMatchSource).toBe("local_secrets_incomplete:non_regular");
+        expect(midIncCtx.inspection.root).toBe("");
+        expect(midIncCtx.inspection.branch).toBeNull();
+        expect(midIncCtx.repoMeta).toBeNull();
+        expect(JSON.stringify(midIncCtx)).not.toContain(unreadTok);
+        expect(JSON.stringify(midIncCtx)).not.toContain("octocat");
       }
     },
     30_000,
