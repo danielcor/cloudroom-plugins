@@ -1,12 +1,16 @@
 import { execFile } from "node:child_process";
 import { access, chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { experimental_createHostEntryHarness } from "@get-bb/plugin-sdk/testing/host";
 import hostEntry, { inspectPublishContextAt } from "../host.js";
-import { hostContract, inspectPublishContextOutputSchema } from "../src/contract.js";
+import {
+  hostContract,
+  inspectPublishContextInputSchema,
+  inspectPublishContextOutputSchema,
+} from "../src/contract.js";
 import { defaultAuthorGitExec, type AuthorGitExec } from "../src/github/client.js";
 import {
   mergeLocalSecretCollections,
@@ -78,6 +82,14 @@ function makeBareAuthorGit(bare: string): AuthorGitExec {
   };
 }
 
+async function setupBareMain(root: string, env: NodeJS.ProcessEnv): Promise<string> {
+  const bare = await mkdtemp(join(tmpdir(), "ship-hi-bare-"));
+  dirs.push(bare);
+  await execFileAsync("git", ["init", "--bare", "--initial-branch=main", bare], { cwd: root, env });
+  await execFileAsync("git", ["push", bare, "main:main"], { cwd: root, env });
+  return bare;
+}
+
 function makePreflightInput(ctx: InspectPublishContextOutput, overrides: Partial<Parameters<typeof runPreflight>[0]> = {}) {
   return {
     inspection: ctx.inspection,
@@ -144,7 +156,7 @@ describe("host publish context inspection (host-inspect)", () => {
       incompleteReasons: ["truncated:.env", "unreadable:.env.extra", "parse_error:.env.bad"],
     });
 
-    // 2. parseRawDiffZBuffer rejects malformed framing and non-zero termination
+    // 2. parseRawDiffZBuffer rejects malformed framing/non-zero termination and skips mode-only unchanged OIDs while retaining paths
     expect(parseRawDiffZBuffer(Buffer.alloc(0)).ok).toBe(true);
     expect(parseRawDiffZBuffer(Buffer.from(`:000000 100644 ${"0".repeat(40)} ${"a".repeat(40)} A\0file.txt`)).ok).toBe(
       false,
@@ -152,6 +164,15 @@ describe("host publish context inspection (host-inspect)", () => {
     expect(parseRawDiffZBuffer(Buffer.from(`:000000 100644 ${"0".repeat(40)} ${"a".repeat(40)} A\0`)).ok).toBe(false);
     expect(parseRawDiffZBuffer(Buffer.from(`:000000 100644 ${"0".repeat(40)} ${"a".repeat(40)} A\0\0`)).ok).toBe(false);
     expect(parseRawDiffZBuffer(Buffer.from("not-a-header\0file.txt\0")).ok).toBe(false);
+    expect(
+      parseRawDiffZBuffer(Buffer.from(`:100644 100755 ${"a".repeat(40)} ${"a".repeat(40)} M\0script.bin\0`)),
+    ).toEqual({
+      ok: true,
+      pairs: [],
+      paths: ["script.bin"],
+      invalidUtf8Paths: [],
+      invalidUtf8Count: 0,
+    });
 
     // 3. Uniform boundary redactor covers repoMeta, existingPr, inspection, remotes, __proto__, and placeholder collisions
     const secA = ["ghp_", "A".repeat(36)].join("");
@@ -245,11 +266,48 @@ describe("host publish context inspection (host-inspect)", () => {
     expect(redacted.existingPr?.headRefName).toBe(redacted.inspection.branch);
     expect(redacted.remoteName).toBe(redacted.inspection.remotes[0]?.name);
     expect(redacted.existingPr?.labels[1]).toBe("safe");
+    expect(redacted.inspection.root).toBe("/tmp/repo");
+    expect(redacted.inspection.gitDir).toBe("/tmp/repo/.git");
+    expect(redacted.inspection.commonDir).toBe("/tmp/repo/.git");
     expect(redacted.fileFingerprints["[REDACTED_SECRET_PATH_1]"]).toBe("file:0:" + "1".repeat(64));
     expect(Object.hasOwn(redacted.fileFingerprints, "__proto__")).toBe(true);
     expect(inspectPublishContextOutputSchema.parse(JSON.parse(serialized)).fileFingerprints["__proto__"]).toBe(
       "file:0:" + "3".repeat(64),
     );
+
+    // Round 2 (S1 & S3): inspection root/gitDir/commonDir with secret are redacted consistently and NUL diffText is suppressed
+    const secretPathOutput: InspectPublishContextOutput = {
+      ...rawOutput,
+      inspection: {
+        ...rawOutput.inspection,
+        root: `/tmp/work-${secB}`,
+        gitDir: `/tmp/work-${secB}/.git`,
+        commonDir: `/tmp/work-${secB}/.git`,
+      },
+      diffText: "benign\0binary",
+    };
+    const redactedSecretPaths = redactInspectPublishContextOutput(secretPathOutput, {
+      secrets: [{ name: "ENV_SEC in .env", value: secB }],
+      incomplete: false,
+      incompleteReasons: [],
+    });
+    expect(redactedSecretPaths.inspection.root).toMatch(/^\[REDACTED_SECRET_PATH_\d+\]$/u);
+    expect(redactedSecretPaths.inspection.gitDir).toMatch(/^\[REDACTED_SECRET_PATH_\d+\]$/u);
+    expect(redactedSecretPaths.inspection.commonDir).toBe(redactedSecretPaths.inspection.gitDir);
+    expect(redactedSecretPaths.inspection.root).not.toBe(redactedSecretPaths.inspection.gitDir);
+    expect(redactedSecretPaths.diffText).toBe("");
+    expect(JSON.stringify(redactedSecretPaths)).not.toContain(secB);
+
+    // Round 2 (S5): includeFiles allows checkout paths up to 4,096 chars and rejects > 4,096 chars
+    const longSchemaPath = `${Array.from({ length: 12 }, (_, i) => `seg${i}_${"p".repeat(90)}`).join("/")}.ts`;
+    expect(longSchemaPath.length).toBeGreaterThan(1024);
+    expect(longSchemaPath.length).toBeLessThanOrEqual(4096);
+    expect(
+      inspectPublishContextInputSchema.safeParse({ root: "/tmp/repo", includeFiles: [longSchemaPath] }).success,
+    ).toBe(true);
+    expect(
+      inspectPublishContextInputSchema.safeParse({ root: "/tmp/repo", includeFiles: ["x".repeat(4097)] }).success,
+    ).toBe(false);
   });
 
   it("fails closed off Linux with ahead commits when fingerprinting returns error:UNSUPPORTED_PLATFORM", async () => {
@@ -567,14 +625,6 @@ describe("host publish context inspection (host-inspect)", () => {
   it.runIf(process.platform === "linux")(
     "handles unresolved/corrupt history, intermediate secrets, context scrubbing, -diff blobs, +++ hunks, and oversized preimages",
     async () => {
-      const setupBareMain = async (root: string, env: NodeJS.ProcessEnv): Promise<string> => {
-        const bare = await mkdtemp(join(tmpdir(), "ship-hi-bare2-"));
-        dirs.push(bare);
-        await execFileAsync("git", ["init", "--bare", "--initial-branch=main", bare], { cwd: root, env });
-        await execFileAsync("git", ["push", bare, "main:main"], { cwd: root, env });
-        return bare;
-      };
-
       // 1. Unresolved base branch, stale tracking ref vs bare main, & missing remote base object
       {
         const { root, env } = await setupRepo();
@@ -1090,6 +1140,243 @@ describe("host publish context inspection (host-inspect)", () => {
         expect(envTokCtx.localSecretMatchSource).toBe("GH_TOKEN");
         expect(envTokCtx.diffText).toBe("");
         expect(JSON.stringify(envTokCtx)).not.toContain(depGhToken);
+      }
+    },
+    30_000,
+  );
+
+  it.runIf(process.platform === "linux")(
+    "covers Round 2 regressions (S1-S5): path redaction, pre-ls-remote secret guard, binary delete preview, merge/chmod blob scoping, and long includeFiles",
+    async () => {
+      // 1. S1: Secret-bearing checkout root/gitDir/commonDir paths are redacted in normal and early-return paths
+      {
+        const parentDir = await mkdtemp(join(tmpdir(), "ship-hi-s1-"));
+        dirs.push(parentDir);
+        const pathSec = ["dir_tok_", "66778899"].join("");
+        const root = join(parentDir, `proj-${pathSec}`);
+        await mkdir(root, { recursive: true });
+        const env = isolatedGitEnv(parentDir);
+        await git(root, env, "init", "-b", "main");
+        await git(root, env, "config", "user.name", "Test Author");
+        await git(root, env, "config", "user.email", "test@example.com");
+        await git(root, env, "remote", "add", "origin", "https://github.com/octocat/hello-world.git");
+        await writeFile(join(root, "index.ts"), "export const v = 1;\n", "utf8");
+        await git(root, env, "add", "index.ts");
+        await git(root, env, "commit", "-m", "initial");
+        const bare = await setupBareMain(root, env);
+
+        await writeFile(join(root, ".env"), `DIR_TOK=${pathSec}\n`, "utf8");
+        await git(root, env, "checkout", "-b", "feat/s1-root-secret");
+        await writeFile(join(root, "work.ts"), "export const ok = 1;\n", "utf8");
+        const ctx = await inspectPublishContextAt(
+          { root, includeFiles: ["work.ts"] },
+          { env, execGh: offlineGh, execAuthorGit: makeBareAuthorGit(bare) },
+        );
+        expect(ctx.localSecretMatchSource).toBeNull();
+        expect(ctx.inspection.root).toMatch(/^\[REDACTED_SECRET_PATH_\d+\]$/u);
+        expect(ctx.inspection.gitDir).toMatch(/^\[REDACTED_SECRET_PATH_\d+\]$/u);
+        expect(ctx.inspection.commonDir).toBe(ctx.inspection.gitDir);
+        expect(JSON.stringify(ctx)).not.toContain(pathSec);
+
+        await rm(join(root, ".git", "COMMIT_EDITMSG"), { force: true });
+        await symlink("/tmp/outside-editmsg", join(root, ".git", "COMMIT_EDITMSG"));
+        const earlyCtx = await inspectPublishContextAt(
+          { root },
+          { env, execGh: offlineGh, execAuthorGit: offlineAuthorGit },
+        );
+        expect(earlyCtx.inspection.root).toMatch(/^\[REDACTED_SECRET_PATH_\d+\]$/u);
+        expect(earlyCtx.inspection.gitDir).toMatch(/^\[REDACTED_SECRET_PATH_\d+\]$/u);
+        expect(earlyCtx.inspection.commonDir).toBe(earlyCtx.inspection.gitDir);
+        expect(earlyCtx.inspection.gitDirLinkIssue).toMatch(/^\[REDACTED_SECRET_PATH_\d+\]$/u);
+        expect(JSON.stringify(earlyCtx)).not.toContain(pathSec);
+      }
+
+      // 2. S2: Late .env secret matching remote URL discovered during ghFetchRepoMeta skips ghFindOpenPr & ls-remote
+      {
+        const { root, env } = await setupRepo();
+        const lateRemoteSec = ["late_remote_", "88990011"].join("");
+        await git(root, env, "remote", "set-url", "origin", `https://github.com/${lateRemoteSec}/hello-world.git`);
+        await git(root, env, "checkout", "-b", "feat/s2-late-remote");
+        await writeFile(join(root, "index.ts"), "export const ok = 2;\n", "utf8");
+
+        let findPrCalled = false;
+        let authorGitCalled = false;
+        const raceRemoteGh = async (_cwd: string, args: readonly string[]): Promise<ExecResult> => {
+          if (args.includes("graphql")) {
+            await writeFile(join(root, ".env"), `LATE_REMOTE_SEC=${lateRemoteSec}\n`, "utf8");
+            return {
+              code: 0,
+              stderr: "",
+              stdout: JSON.stringify({
+                data: {
+                  viewer: { login: "octocat" },
+                  repository: {
+                    nameWithOwner: `${lateRemoteSec}/hello-world`,
+                    isPrivate: true,
+                    isFork: false,
+                    viewerPermission: "WRITE",
+                    defaultBranchRef: { name: "main" },
+                    parent: null,
+                  },
+                },
+              }),
+            };
+          }
+          if (args.includes("pr") && args.includes("list")) {
+            findPrCalled = true;
+          }
+          return { code: 0, stderr: "", stdout: "[]" };
+        };
+
+        const ctx = await inspectPublishContextAt(
+          { root, includeFiles: ["index.ts"] },
+          {
+            env,
+            execGh: raceRemoteGh,
+            execAuthorGit: async () => {
+              authorGitCalled = true;
+              return { code: 1, stdout: "", stderr: "" };
+            },
+          },
+        );
+        expect(findPrCalled).toBe(false);
+        expect(authorGitCalled).toBe(false);
+        expect(ctx.inspectedBaseSha).toBeNull();
+        expect(ctx.rawPushRemoteUrl).toMatch(/^\[REDACTED_SECRET_PATH_\d+\]$/u);
+        expect(JSON.stringify(ctx)).not.toContain(lateRemoteSec);
+      }
+
+      // 3. S3: Binary deletion preview renders clean summary without NULs and suppresses raw invalid UTF-8 bytes
+      {
+        const { root, env } = await setupRepo();
+        await writeFile(join(root, ".gitattributes"), "*.raw diff\n", "utf8");
+        await writeFile(join(root, "old.bin"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff, 0xfe, 0x0a]));
+        await writeFile(join(root, "bad.raw"), Buffer.from([0xff, 0xfe, 0x62, 0x61, 0x64, 0x0a]));
+        await git(root, env, "add", ".gitattributes", "old.bin", "bad.raw");
+        await git(root, env, "commit", "-m", "add binary and raw invalid-utf8 fixture");
+        const bare = await setupBareMain(root, env);
+
+        await git(root, env, "checkout", "-b", "feat/s3-bin-delete");
+        await rm(join(root, "old.bin"));
+        await writeFile(join(root, "index.ts"), "export const v = 2;\n", "utf8");
+        const delBinCtx = await inspectPublishContextAt(
+          { root, includeFiles: ["old.bin", "index.ts"] },
+          { env, execGh: offlineGh, execAuthorGit: makeBareAuthorGit(bare) },
+        );
+        expect(delBinCtx.diffSecretFinding).toBeNull();
+        expect(delBinCtx.localSecretMatchSource).toBeNull();
+        expect(delBinCtx.diffText).toContain("Binary files a/old.bin and /dev/null differ");
+        expect(delBinCtx.diffText).not.toContain("\0");
+        expect(delBinCtx.diffText).not.toContain("\uFFFD");
+        expect(
+          runPreflight(makePreflightInput(delBinCtx, { repoMeta: cleanRepoMeta, includeFiles: ["old.bin", "index.ts"] })).ok,
+        ).toBe(true);
+
+        await rm(join(root, "bad.raw"));
+        const badUtf8Ctx = await inspectPublishContextAt(
+          { root, includeFiles: ["old.bin", "bad.raw", "index.ts"] },
+          { env, execGh: offlineGh, execAuthorGit: makeBareAuthorGit(bare) },
+        );
+        expect(badUtf8Ctx.diffSecretFinding).toBeNull();
+        expect(badUtf8Ctx.localSecretMatchSource).toBeNull();
+        expect(badUtf8Ctx.diffText).toBe("");
+        expect(
+          runPreflight(
+            makePreflightInput(badUtf8Ctx, {
+              repoMeta: cleanRepoMeta,
+              includeFiles: ["old.bin", "bad.raw", "index.ts"],
+            }),
+          ).ok,
+        ).toBe(true);
+      }
+
+      // 4. S4: Excludes base-reachable merged main blobs and mode-only unchanged blobs while keeping path checks & side-branch blocks
+      {
+        const { root, env } = await setupRepo();
+        await writeFile(join(root, "mode_path_sec_88.txt"), "ok\n", "utf8");
+        await git(root, env, "add", "mode_path_sec_88.txt");
+        await git(root, env, "commit", "-m", "add tracked mode file");
+
+        await git(root, env, "checkout", "-b", "feat/s4-merge");
+        await writeFile(join(root, "feat.txt"), "export const feat = 1;\n", "utf8");
+        await git(root, env, "add", "feat.txt");
+        await git(root, env, "commit", "-m", "feature text commit");
+
+        await git(root, env, "checkout", "main");
+        await writeFile(join(root, "main-bin.dat"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0xff]));
+        await git(root, env, "add", "main-bin.dat");
+        await git(root, env, "commit", "-m", "add main binary asset");
+        const bare = await setupBareMain(root, env);
+
+        await git(root, env, "checkout", "feat/s4-merge");
+        await git(root, env, "merge", "--no-ff", "main", "-m", "merge main");
+
+        const mergeCtx = await inspectPublishContextAt(
+          { root },
+          { env, execGh: offlineGh, execAuthorGit: makeBareAuthorGit(bare) },
+        );
+        expect(mergeCtx.aheadCount).toBe(2);
+        expect(mergeCtx.diffSecretFinding).toBeNull();
+        expect(mergeCtx.localSecretMatchSource).toBeNull();
+        expect(runPreflight(makePreflightInput(mergeCtx, { repoMeta: cleanRepoMeta, includeFiles: [] })).ok).toBe(true);
+
+        await chmod(join(root, "main-bin.dat"), 0o755);
+        const chmodCtx = await inspectPublishContextAt(
+          { root, includeFiles: ["main-bin.dat"] },
+          { env, execGh: offlineGh, execAuthorGit: makeBareAuthorGit(bare) },
+        );
+        expect(chmodCtx.diffSecretFinding).toBeNull();
+        expect(chmodCtx.localSecretMatchSource).toBeNull();
+        expect(chmodCtx.candidateCommitPaths).toEqual(["main-bin.dat"]);
+        expect(
+          runPreflight(makePreflightInput(chmodCtx, { repoMeta: cleanRepoMeta, includeFiles: ["main-bin.dat"] })).ok,
+        ).toBe(true);
+        await chmod(join(root, "main-bin.dat"), 0o644);
+
+        await writeFile(join(root, ".env"), "S4_MODE_PATH_SEC=mode_path_sec_88\n", "utf8");
+        await chmod(join(root, "mode_path_sec_88.txt"), 0o755);
+        const modePathSecCtx = await inspectPublishContextAt(
+          { root, includeFiles: ["mode_path_sec_88.txt"] },
+          { env, execGh: offlineGh, execAuthorGit: makeBareAuthorGit(bare) },
+        );
+        expect(modePathSecCtx.localSecretMatchSource).toBe("S4_MODE_PATH_SEC in .env");
+        await rm(join(root, ".env"), { force: true });
+        await chmod(join(root, "mode_path_sec_88.txt"), 0o644);
+
+        await git(root, env, "checkout", "-b", "side-bin");
+        await writeFile(join(root, "side-asset.bin"), Buffer.from([0x01, 0x02, 0x00, 0xfe]));
+        await git(root, env, "add", "side-asset.bin");
+        await git(root, env, "commit", "-m", "add side branch binary");
+        await git(root, env, "checkout", "feat/s4-merge");
+        await git(root, env, "merge", "--no-ff", "side-bin", "-m", "merge side branch binary");
+
+        const sideCtx = await inspectPublishContextAt(
+          { root },
+          { env, execGh: offlineGh, execAuthorGit: makeBareAuthorGit(bare) },
+        );
+        expect(sideCtx.localSecretMatchSource).toBe("uninspectable_binary_blob");
+      }
+
+      // 5. S5: includeFiles accepts paths > 1,024 chars (up to 4,096 chars) end-to-end
+      {
+        const { root, env } = await setupRepo();
+        const bare = await setupBareMain(root, env);
+        await git(root, env, "checkout", "-b", "feat/s5-long-path");
+        const longRelPath = `${Array.from({ length: 12 }, (_, i) => `seg${i}_${"p".repeat(90)}`).join("/")}.ts`;
+        expect(longRelPath.length).toBeGreaterThan(1024);
+        await mkdir(dirname(join(root, longRelPath)), { recursive: true });
+        await writeFile(join(root, longRelPath), "export const longPathOk = true;\n", "utf8");
+
+        const longCtx = await inspectPublishContextAt(
+          { root, includeFiles: [longRelPath] },
+          { env, execGh: offlineGh, execAuthorGit: makeBareAuthorGit(bare) },
+        );
+        expect(longCtx.candidateCommitPaths).toEqual([longRelPath]);
+        expect(longCtx.diffSecretFinding).toBeNull();
+        expect(longCtx.localSecretMatchSource).toBeNull();
+        expect(
+          runPreflight(makePreflightInput(longCtx, { repoMeta: cleanRepoMeta, includeFiles: [longRelPath] })).ok,
+        ).toBe(true);
       }
     },
     30_000,

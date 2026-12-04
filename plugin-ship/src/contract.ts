@@ -78,7 +78,7 @@ export const inspectPublishContextInputSchema = z
     remote: z.string().min(1).max(512).optional(),
     baseBranch: z.string().min(1).max(512).optional(),
     requestedBranch: z.string().min(1).max(512).optional(),
-    includeFiles: z.array(z.string().max(1024)).max(50_000).optional(),
+    includeFiles: z.array(z.string().max(4096)).max(50_000).optional(),
   })
   .strict();
 

@@ -106,6 +106,9 @@ export function redactInspectPublishContextOutput(
     }
   };
 
+  recordString(output.inspection.root);
+  recordString(output.inspection.gitDir);
+  recordString(output.inspection.commonDir);
   recordString(output.inspection.branch);
   recordString(output.inspection.gitDirLinkIssue);
   for (const p of output.inspection.changedFiles) recordString(p);
@@ -134,6 +137,7 @@ export function redactInspectPublishContextOutput(
     recordString(output.repoMeta.defaultBranch);
     recordString(output.repoMeta.parentSlug);
     recordString(output.repoMeta.viewerLogin);
+    recordString(output.repoMeta.viewerPermission);
   }
   if (output.existingPr !== null) {
     recordString(output.existingPr.url);
@@ -174,6 +178,9 @@ export function redactInspectPublishContextOutput(
 
   const safeInspection: CheckoutInspection = {
     ...output.inspection,
+    root: redact(output.inspection.root),
+    gitDir: redact(output.inspection.gitDir),
+    commonDir: redact(output.inspection.commonDir),
     branch: redactNullable(output.inspection.branch),
     remotes: output.inspection.remotes.map((r) => ({
       ...r,
@@ -197,6 +204,7 @@ export function redactInspectPublishContextOutput(
           defaultBranch: redact(output.repoMeta.defaultBranch),
           parentSlug: redactNullable(output.repoMeta.parentSlug),
           viewerLogin: redact(output.repoMeta.viewerLogin),
+          viewerPermission: redact(output.repoMeta.viewerPermission),
         };
 
   const safeExistingPr: PullRequestSummary | null =
@@ -226,7 +234,8 @@ export function redactInspectPublishContextOutput(
 
   const diffHasSecret =
     output.diffText !== "" &&
-    (localSecrets.incomplete ||
+    (output.diffText.includes("\0") ||
+      localSecrets.incomplete ||
       stringContainsSecret(output.diffText, localSecrets) ||
       stringContainsSecret(extractAllDiffLineBodies(output.diffText), localSecrets));
   const subjectsHaveSecret =
@@ -447,6 +456,9 @@ export function parseRawDiffZBuffer(buf: Buffer): ParsedRawDiffZResult {
       status === "A"
         ? null
         : oldOidRaw;
+    if (oldOid === newOid) {
+      continue;
+    }
     pairs.push({ oldOid, newOid });
   }
 
@@ -700,9 +712,12 @@ export async function inspectPublishContextAt(
       const branchHasSecret =
         inspection.branch !== null &&
         (stringContainsSecret(inspection.branch, postRepoMetaSecrets) || postRepoMetaSecrets.incomplete);
+      const repoSlugHasSecret =
+        stringContainsSecret(repoMeta.slug, postRepoMetaSecrets) || postRepoMetaSecrets.incomplete;
       const requested = input.requestedBranch ?? "";
       if (
         !branchHasSecret &&
+        !repoSlugHasSecret &&
         !inspection.isDetached &&
         inspection.branch &&
         inspection.branch !== repoMeta.defaultBranch &&
@@ -740,8 +755,6 @@ export async function inspectPublishContextAt(
           matchingExistingPr.baseRefName
         ? matchingExistingPr.baseRefName
         : defaultBranch;
-  const baseBranchHasSecret =
-    stringContainsSecret(inspectedBaseBranch, postGhSecrets) || postGhSecrets.incomplete;
 
   const directoryPaths: string[] = [];
   const unreadablePaths = new Set<string>();
@@ -791,7 +804,22 @@ export async function inspectPublishContextAt(
   let scanFailureReason: string | null = null;
   let baseSha: string | null = null;
 
-  const recordRawBlobPairs = (rawBuf: Buffer): void => {
+  const appendStrictPreviewChunk = (res: Awaited<ReturnType<typeof runProcess>>): void => {
+    if (res.errorCode !== undefined || res.code !== 0) {
+      previewUnavailable = true;
+      return;
+    }
+    const buf = res.stdoutBuffer ?? Buffer.alloc(0);
+    if (buf.length === 0) return;
+    const decodedPreview = decodeStrictUtf8NoNul(buf);
+    if (decodedPreview === null) {
+      previewUnavailable = true;
+    } else {
+      diffChunks.push(decodedPreview);
+    }
+  };
+
+  const recordRawBlobPairs = (rawBuf: Buffer, allowedNewBlobOids?: ReadonlySet<string>): void => {
     const parsed = parseRawDiffZBuffer(rawBuf);
     if (!parsed.ok) {
       scanFailureReason ??= "diff_scan_failed";
@@ -801,6 +829,8 @@ export async function inspectPublishContextAt(
     for (const p of parsed.paths) outgoingRawPaths.add(p);
     for (const p of parsed.invalidUtf8Paths) outgoingRawPaths.add(p);
     for (const pair of parsed.pairs) {
+      if (pair.oldOid === pair.newOid) continue;
+      if (allowedNewBlobOids !== undefined && !allowedNewBlobOids.has(pair.newOid)) continue;
       const key = `${pair.oldOid ?? ""}\0${pair.newOid}`;
       if (!seenBlobPairs.has(key)) {
         seenBlobPairs.add(key);
@@ -815,11 +845,19 @@ export async function inspectPublishContextAt(
 
   const tempObjDir = await mkdtemp(join(tmpdir(), "ship-inspect-obj-"));
   let scratch: Awaited<ReturnType<typeof createScratchGitDir>> | null = null;
+  let preLsRemoteSecrets = postGhSecrets;
   try {
     const verErr = await assertSupportedGitVersion(inspection.root, envs);
     if (verErr) {
       throw new Error(verErr.stderr || "Unsupported git version");
     }
+
+    preLsRemoteSecrets = mergeLocalSecretCollections(postGhSecrets, await readLocalSecrets());
+    const preLsRemoteUrlHasSecret =
+      rawPushRemoteUrl !== "" &&
+      (stringContainsSecret(rawPushRemoteUrl, preLsRemoteSecrets) || preLsRemoteSecrets.incomplete);
+    const preLsRemoteBaseBranchHasSecret =
+      stringContainsSecret(inspectedBaseBranch, preLsRemoteSecrets) || preLsRemoteSecrets.incomplete;
 
     const [statusRawRes, baseShaRes] = await Promise.all([
       runStatusInScratchGitDir(
@@ -830,7 +868,10 @@ export async function inspectPublishContextAt(
         envs,
         { binary: true },
       ),
-      inspection.headSha !== null && pushUrlSafeForRpc && !remoteUrlHasSecret && !baseBranchHasSecret
+      inspection.headSha !== null &&
+        pushUrlSafeForRpc &&
+        !preLsRemoteUrlHasSecret &&
+        !preLsRemoteBaseBranchHasSecret
         ? resolveApprovedPushBaseSha({
             topRoot: inspection.root,
             commonDir: inspection.commonDir,
@@ -941,45 +982,53 @@ export async function inspectPublishContextAt(
         if (mergeBaseRes.errorCode !== undefined || mergeBaseRes.code !== 0 || !OID_RE.test(mergeBaseSha)) {
           scanFailureReason ??= "history_merge_base_unresolved";
         } else {
-          const [countRes, logRes, commitMetaRes, committedDiffRes, commitRawRes] = await Promise.all([
-            runScratchGit(["rev-list", "--count", "--end-of-options", `${baseSha}..${inspection.headSha}`]),
-            runScratchGit(["log", "--format=%s", "-n", "20", "--no-color", "--end-of-options", `${baseSha}..${inspection.headSha}`]),
-            runScratchGit(
-              ["log", "--format=%an%n%ae%n%cn%n%ce%n%B", "-z", "--no-color", "--end-of-options", `${baseSha}..${inspection.headSha}`],
-              { binary: true },
-            ),
-            runScratchGit(
-              [
-                "diff",
-                "--text",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--submodule=short",
-                "--unified=2",
-                "--no-color",
-                "--end-of-options",
-                mergeBaseSha,
-                inspection.headSha,
-              ],
-              { maxBuffer: PREVIEW_DIFF_MAX_BUFFER },
-            ),
-            runScratchGit(
-              [
-                "log",
-                "-m",
-                "--root",
-                "--no-renames",
-                "--no-abbrev",
-                "--raw",
-                "-z",
-                "--format=",
-                "--no-color",
+          const [countRes, logRes, commitMetaRes, committedDiffRes, commitRawRes, newHistoryBlobsRes] =
+            await Promise.all([
+              runScratchGit(["rev-list", "--count", "--end-of-options", `${baseSha}..${inspection.headSha}`]),
+              runScratchGit(["log", "--format=%s", "-n", "20", "--no-color", "--end-of-options", `${baseSha}..${inspection.headSha}`]),
+              runScratchGit(
+                ["log", "--format=%an%n%ae%n%cn%n%ce%n%B", "-z", "--no-color", "--end-of-options", `${baseSha}..${inspection.headSha}`],
+                { binary: true },
+              ),
+              runScratchGit(
+                [
+                  "diff",
+                  "--no-ext-diff",
+                  "--no-textconv",
+                  "--submodule=short",
+                  "--unified=2",
+                  "--no-color",
+                  "--end-of-options",
+                  mergeBaseSha,
+                  inspection.headSha,
+                ],
+                { binary: true, maxBuffer: PREVIEW_DIFF_MAX_BUFFER },
+              ),
+              runScratchGit(
+                [
+                  "log",
+                  "-m",
+                  "--root",
+                  "--no-renames",
+                  "--no-abbrev",
+                  "--raw",
+                  "-z",
+                  "--format=",
+                  "--no-color",
+                  "--end-of-options",
+                  `${baseSha}..${inspection.headSha}`,
+                ],
+                { binary: true },
+              ),
+              runScratchGit([
+                "rev-list",
+                "--objects",
+                "--no-object-names",
+                "--filter=object:type=blob",
                 "--end-of-options",
                 `${baseSha}..${inspection.headSha}`,
-              ],
-              { binary: true },
-            ),
-          ]);
+              ]),
+            ]);
           const countTrimmed = countRes.stdout.trim();
           if (countRes.errorCode === undefined && countRes.code === 0 && /^\d+$/u.test(countTrimmed)) {
             const parsedCount = Number.parseInt(countTrimmed, 10);
@@ -1016,17 +1065,35 @@ export async function inspectPublishContextAt(
             }
             outgoingCommitMetadataText = decodedMeta.join("\n");
           }
-          if (committedDiffRes.errorCode !== undefined || committedDiffRes.code !== 0) {
-            previewUnavailable = true;
-          } else if (committedDiffRes.stdout) {
-            diffChunks.push(committedDiffRes.stdout);
+          appendStrictPreviewChunk(committedDiffRes);
+          let newHistoryBlobOids: Set<string> | null = null;
+          if (newHistoryBlobsRes.errorCode === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+            diffScanTruncated = true;
+          } else if (newHistoryBlobsRes.errorCode !== undefined || newHistoryBlobsRes.code !== 0) {
+            scanFailureReason ??= "diff_scan_failed";
+          } else {
+            const parsedOids = new Set<string>();
+            let oidsValid = true;
+            for (const line of newHistoryBlobsRes.stdout.split(/\r?\n/u)) {
+              if (line === "") continue;
+              if (!OID_RE.test(line)) {
+                oidsValid = false;
+                break;
+              }
+              parsedOids.add(line);
+            }
+            if (!oidsValid) {
+              scanFailureReason ??= "diff_scan_failed";
+            } else {
+              newHistoryBlobOids = parsedOids;
+            }
           }
           if (commitRawRes.errorCode === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
             diffScanTruncated = true;
           } else if (commitRawRes.errorCode !== undefined || commitRawRes.code !== 0) {
             scanFailureReason ??= "diff_scan_failed";
           } else {
-            recordRawBlobPairs(commitRawRes.stdoutBuffer ?? Buffer.alloc(0));
+            recordRawBlobPairs(commitRawRes.stdoutBuffer ?? Buffer.alloc(0), newHistoryBlobOids ?? undefined);
           }
         }
       }
@@ -1091,7 +1158,6 @@ export async function inspectPublishContextAt(
             [
               "diff",
               "--cached",
-              "--text",
               "--no-ext-diff",
               "--no-textconv",
               "--submodule=short",
@@ -1103,7 +1169,7 @@ export async function inspectPublishContextAt(
               inspection.headSha,
               "--",
             ],
-            { maxBuffer: PREVIEW_DIFF_MAX_BUFFER },
+            { binary: true, maxBuffer: PREVIEW_DIFF_MAX_BUFFER },
           ),
           runScratchGit(["write-tree"]),
         ]);
@@ -1122,11 +1188,7 @@ export async function inspectPublishContextAt(
         } else {
           recordRawBlobPairs(candRawRes.stdoutBuffer ?? Buffer.alloc(0));
         }
-        if (candDiffRes.errorCode !== undefined || candDiffRes.code !== 0) {
-          previewUnavailable = true;
-        } else if (candDiffRes.stdout) {
-          diffChunks.push(candDiffRes.stdout);
-        }
+        appendStrictPreviewChunk(candDiffRes);
         if (candTreeRes.errorCode !== undefined || candTreeRes.code !== 0) {
           scanFailureReason ??= "diff_scan_failed";
         } else if (candidateCommitPaths.length > 0 && invalidUtf8Count === 0) {
@@ -1271,7 +1333,7 @@ export async function inspectPublishContextAt(
   }
 
   // Refresh local credentials after async GitHub lookups & scratch Git staging so newly added secrets cannot bypass scanning.
-  const finalLocalSecrets = mergeLocalSecretCollections(postGhSecrets, await readLocalSecrets());
+  const finalLocalSecrets = mergeLocalSecretCollections(preLsRemoteSecrets, await readLocalSecrets());
 
   const combinedDiff = diffChunks.join("\n");
   const addedContent = [outgoingCommitMetadataText, ...outgoingBinaryFallbackTexts]
