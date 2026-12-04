@@ -24,6 +24,7 @@ import {
   isGitLfsPointerBuffer,
   parseVerifiedPrView,
 } from "../src/publish/host-publish.js";
+import { computeFileFingerprint } from "../src/publish/host-transport.js";
 import { runPreflight } from "../src/publish/preflight.js";
 import { runShipPublish, type PublishChangesInput } from "../src/publish/publisher.js";
 import { runProcess, type ExecResult } from "../src/safety/git-exec.js";
@@ -307,6 +308,52 @@ describe("host publish mutation & guards (host-publish)", () => {
     expect(isGitLfsPointerBuffer(Buffer.from(hyphenExtPtr, "utf8"))).toBe(true);
     expect(isGitLfsPointerBuffer(Buffer.from(dottedExtPtr, "utf8"))).toBe(true);
     expect(isGitLfsPointerBuffer(Buffer.from(`\n${validPtr}\n`, "utf8"))).toBe(true);
+    // S19 Go parity: leading U+0085 (NEL) + trailing U+3000, size -0/-000/+42, non-UTF-8 ext suffix, reject size -1 / >Int64 / BOM
+    expect(
+      isGitLfsPointerBuffer(
+        Buffer.concat([Buffer.from([0xc2, 0x85]), Buffer.from(validPtr, "utf8"), Buffer.from([0xe3, 0x80, 0x80])]),
+      ),
+    ).toBe(true);
+    expect(
+      isGitLfsPointerBuffer(
+        Buffer.from(`version https://git-lfs.github.com/spec/v1\noid sha256:${"a".repeat(64)}\nsize -0\n`, "utf8"),
+      ),
+    ).toBe(true);
+    expect(
+      isGitLfsPointerBuffer(
+        Buffer.from(`version https://git-lfs.github.com/spec/v1\noid sha256:${"a".repeat(64)}\nsize -000\n`, "utf8"),
+      ),
+    ).toBe(true);
+    expect(
+      isGitLfsPointerBuffer(
+        Buffer.from(`version https://git-lfs.github.com/spec/v1\noid sha256:${"a".repeat(64)}\nsize +42\n`, "utf8"),
+      ),
+    ).toBe(true);
+    expect(
+      isGitLfsPointerBuffer(
+        Buffer.concat([
+          Buffer.from("version https://git-lfs.github.com/spec/v1\next-0-foo", "utf8"),
+          Buffer.from([0xff, 0xfe]),
+          Buffer.from(` sha256:${"b".repeat(64)}\noid sha256:${"a".repeat(64)}\nsize 42\n`, "utf8"),
+        ]),
+      ),
+    ).toBe(true);
+    expect(
+      isGitLfsPointerBuffer(
+        Buffer.from(`version https://git-lfs.github.com/spec/v1\noid sha256:${"a".repeat(64)}\nsize -1\n`, "utf8"),
+      ),
+    ).toBe(false);
+    expect(
+      isGitLfsPointerBuffer(
+        Buffer.from(
+          `version https://git-lfs.github.com/spec/v1\noid sha256:${"a".repeat(64)}\nsize 9223372036854775808\n`,
+          "utf8",
+        ),
+      ),
+    ).toBe(false);
+    expect(
+      isGitLfsPointerBuffer(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(validPtr, "utf8")])),
+    ).toBe(false);
     expect(
       isGitLfsPointerBuffer(
         Buffer.from(`version https://example.com/spec/v1\noid sha256:${"a".repeat(64)}\nsize 42\n`, "utf8"),
@@ -1049,6 +1096,7 @@ describe("host publish mutation & guards (host-publish)", () => {
         "committed_hawser_pointer",
         "staged_gitmedia_pointer",
         "staged_hyphen_ext_pointer",
+        "committed_nel_negzero_pointer",
       ] as const) {
         const { bare, root, env } = await setupPublishRepo({ prefix: `ship-hp-s9-${kind}-` });
         if (kind === "lfs_dir") {
@@ -1074,6 +1122,17 @@ describe("host publish mutation & guards (host-publish)", () => {
           await writeFile(join(root, "legacy-hawser.bin"), hawserLfsPointer, "utf8");
           await git(root, env, "add", "legacy-hawser.bin");
           await git(root, env, "commit", "-m", "commit hawser legacy pointer");
+        } else if (kind === "committed_nel_negzero_pointer") {
+          await git(root, env, "checkout", "-b", "feat/lfs-nel-negzero");
+          await writeFile(
+            join(root, "nel-negzero.bin"),
+            Buffer.concat([
+              Buffer.from([0xc2, 0x85]),
+              Buffer.from(`version https://git-lfs.github.com/spec/v1\noid sha256:${"b".repeat(64)}\nsize -0\n`, "utf8"),
+            ]),
+          );
+          await git(root, env, "add", "nel-negzero.bin");
+          await git(root, env, "commit", "-m", "commit NEL + size -0 pointer");
         } else if (kind === "staged_gitmedia_pointer") {
           await writeFile(join(root, "legacy-gitmedia.bin"), gitMediaLfsPointer, "utf8");
         } else if (kind === "staged_hyphen_ext_pointer") {
@@ -1096,6 +1155,96 @@ describe("host publish mutation & guards (host-publish)", () => {
           { env, execAuthorGit: makeBareAuthorGit(bare) },
         );
         expect(res).toMatchObject({ ok: false, committed: false, pushed: false, errorCode: "mutation_failed" });
+      }
+      {
+        // S19: both outgoing-history and candidate-tree blob scans block pointers with non-UTF-8 ext- key suffixes directly at publishChangesAt
+        const nonUtf8ExtPtrBuf = Buffer.concat([
+          Buffer.from("version https://git-lfs.github.com/spec/v1\next-0-foo", "utf8"),
+          Buffer.from([0xff, 0xfe]),
+          Buffer.from(` sha256:${"c".repeat(64)}\noid sha256:${"b".repeat(64)}\nsize 256\n`, "utf8"),
+        ]);
+        // Outgoing committed blob path
+        {
+          const { bare, root, env } = await setupPublishRepo({ prefix: "ship-hp-s19-commit-" });
+          const baseSha = await git(root, env, "rev-parse", "HEAD");
+          await git(root, env, "checkout", "-b", "feat/lfs-nonutf8-ext");
+          await writeFile(join(root, "nonutf8-ext.bin"), nonUtf8ExtPtrBuf);
+          await git(root, env, "add", "nonutf8-ext.bin");
+          await git(root, env, "commit", "-m", "commit non-utf8 ext pointer");
+          const headSha = await git(root, env, "rev-parse", "HEAD");
+          const indexTreeOid = await git(root, env, "write-tree");
+          const pins = await computeCheckoutPins(root, { env });
+          if (!pins.ok) throw new Error(pins.error);
+          const res = await publishChangesAt(
+            {
+              root,
+              remote: "origin",
+              expectedRemoteUrl: "https://github.com/octocat/hello-world.git",
+              repoSlug: "octocat/hello-world",
+              expectedCurrentBranch: "feat/lfs-nonutf8-ext",
+              targetBranch: "feat/lfs-nonutf8-ext",
+              createBranch: false,
+              baseBranch: "main",
+              expectedBaseSha: baseSha,
+              expectedHeadSha: headSha,
+              expectedIndexTreeOid: indexTreeOid,
+              expectedTreeOid: null,
+              filesToStage: [],
+              expectedCommitPaths: [],
+              expectedFileFingerprints: {},
+              expectedPins: pins.pins,
+              commitMessage: "ship: test",
+              prTitle: "Test",
+              prBody: "## Summary",
+              draft: false,
+              createPr: false,
+            },
+            { env, execAuthorGit: makeBareAuthorGit(bare) },
+          );
+          expect(res).toMatchObject({ ok: false, committed: false, pushed: false, errorCode: "mutation_failed" });
+          expect(res.error).toContain("Git LFS pointer blob detected");
+        }
+        // Staged candidate-tree blob path
+        {
+          const { bare, root, env } = await setupPublishRepo({ prefix: "ship-hp-s19-stage-" });
+          const headSha = await git(root, env, "rev-parse", "HEAD");
+          const indexTreeOid = await git(root, env, "write-tree");
+          await writeFile(join(root, "nonutf8-ext.bin"), nonUtf8ExtPtrBuf);
+          await git(root, env, "add", "nonutf8-ext.bin");
+          const candTreeOid = await git(root, env, "write-tree");
+          await git(root, env, "reset", "-q");
+          const fp = await computeFileFingerprint(root, "nonutf8-ext.bin");
+          const pins = await computeCheckoutPins(root, { env });
+          if (!pins.ok) throw new Error(pins.error);
+          const res = await publishChangesAt(
+            {
+              root,
+              remote: "origin",
+              expectedRemoteUrl: "https://github.com/octocat/hello-world.git",
+              repoSlug: "octocat/hello-world",
+              expectedCurrentBranch: "main",
+              targetBranch: "ship/nonutf8-ext-stage",
+              createBranch: true,
+              baseBranch: "main",
+              expectedBaseSha: headSha,
+              expectedHeadSha: headSha,
+              expectedIndexTreeOid: indexTreeOid,
+              expectedTreeOid: candTreeOid,
+              filesToStage: ["nonutf8-ext.bin"],
+              expectedCommitPaths: ["nonutf8-ext.bin"],
+              expectedFileFingerprints: { "nonutf8-ext.bin": fp.fingerprint },
+              expectedPins: pins.pins,
+              commitMessage: "ship: test",
+              prTitle: "Test",
+              prBody: "## Summary",
+              draft: false,
+              createPr: false,
+            },
+            { env, execAuthorGit: makeBareAuthorGit(bare) },
+          );
+          expect(res).toMatchObject({ ok: false, committed: false, pushed: false, errorCode: "mutation_failed" });
+          expect(res.error).toContain("Git LFS pointer blob detected");
+        }
       }
 
       // 2b. S4/S5/S6: UTF-16LE encoded LFS pointer in candidate tree, 201 clean commits + historical removed attr, non-active .gitattributes comments/names

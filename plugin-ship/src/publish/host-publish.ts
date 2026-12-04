@@ -359,53 +359,161 @@ const LFS_POINTER_VERSION_URLS = new Set([
 ]);
 const LFS_POINTER_KEYS = ["version", "oid", "size"] as const;
 const LFS_OID_VALUE_RE = /^sha256:[0-9a-f]{64}$/u;
-const LFS_EXT_KEY_RE = /^ext-\d-[0-9A-Za-z_]+/u;
 const MAX_LFS_SIZE_INT64 = 9223372036854775807n;
+
+/** Match all 25 Go `unicode.IsSpace` (`White_Space`) UTF-8 sequences at `pos`, returning byte length or 0. */
+function matchGoSpaceForward(buf: Uint8Array, pos: number, end: number): number {
+  if (pos >= end) return 0;
+  const b0 = buf[pos]!;
+  if (b0 === 0x20 || (b0 >= 0x09 && b0 <= 0x0d)) return 1;
+  if (b0 === 0xc2 && pos + 1 < end) {
+    const b1 = buf[pos + 1]!;
+    if (b1 === 0x85 || b1 === 0xa0) return 2;
+  }
+  if (pos + 2 < end) {
+    const b1 = buf[pos + 1]!;
+    const b2 = buf[pos + 2]!;
+    if (b0 === 0xe1 && b1 === 0x9a && b2 === 0x80) return 3;
+    if (b0 === 0xe2 && b1 === 0x80 && ((b2 >= 0x80 && b2 <= 0x8a) || b2 === 0xa8 || b2 === 0xa9 || b2 === 0xaf)) {
+      return 3;
+    }
+    if (b0 === 0xe2 && b1 === 0x81 && b2 === 0x9f) return 3;
+    if (b0 === 0xe3 && b1 === 0x80 && b2 === 0x80) return 3;
+  }
+  return 0;
+}
+
+/** Match all 25 Go `unicode.IsSpace` (`White_Space`) UTF-8 sequences ending at `end`, returning byte length or 0. */
+function matchGoSpaceBackward(buf: Uint8Array, start: number, end: number): number {
+  if (end <= start) return 0;
+  const last = buf[end - 1]!;
+  if (last === 0x20 || (last >= 0x09 && last <= 0x0d)) return 1;
+  if (end - 2 >= start && buf[end - 2] === 0xc2 && (last === 0x85 || last === 0xa0)) return 2;
+  if (end - 3 >= start) {
+    const b0 = buf[end - 3]!;
+    const b1 = buf[end - 2]!;
+    if (b0 === 0xe1 && b1 === 0x9a && last === 0x80) return 3;
+    if (b0 === 0xe2 && b1 === 0x80 && ((last >= 0x80 && last <= 0x8a) || last === 0xa8 || last === 0xa9 || last === 0xaf)) {
+      return 3;
+    }
+    if (b0 === 0xe2 && b1 === 0x81 && last === 0x9f) return 3;
+    if (b0 === 0xe3 && b1 === 0x80 && last === 0x80) return 3;
+  }
+  return 0;
+}
+
+function bytesEqualAscii(bytes: Uint8Array, ascii: string): boolean {
+  if (bytes.length !== ascii.length) return false;
+  for (let i = 0; i < ascii.length; i++) {
+    if (bytes[i] !== ascii.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+function decodeAsciiBytes(bytes: Uint8Array): string | null {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i]!;
+    if (b === 0 || b > 0x7f) return null;
+    out += String.fromCharCode(b);
+  }
+  return out;
+}
+
+function isAsciiWordByte(b: number): boolean {
+  return (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a) || b === 0x5f;
+}
 
 /** Determine whether a bounded buffer matches a Git LFS v1 pointer accepted by upstream `git-lfs/lfs/pointer.go`. */
 export function isGitLfsPointerBuffer(buf: Uint8Array): boolean {
   if (buf.length === 0 || buf.length > MAX_LFS_POINTER_BYTES) return false;
-  const raw = decodeStrictUtf8NoNul(buf);
-  if (raw === null) return false;
-  const trimmed = raw.trim();
-  if (trimmed.length === 0) return false;
 
+  // Match Go `bytes.TrimSpace` directly on raw bytes (stopping at invalid UTF-8 or non-space bytes).
+  let start = 0;
+  let end = buf.length;
+  while (start < end) {
+    const step = matchGoSpaceForward(buf, start, end);
+    if (step === 0) break;
+    start += step;
+  }
+  while (end > start) {
+    const step = matchGoSpaceBackward(buf, start, end);
+    if (step === 0) break;
+    end -= step;
+  }
+  if (start >= end) return false;
+
+  const trimmed = buf.subarray(start, end);
   const kvps: Partial<Record<(typeof LFS_POINTER_KEYS)[number], string>> = {};
-  const exts = new Map<string, string>();
+  const exts = new Map<string, { priority: number; valBytes: Uint8Array }>();
   let keyIdx = 0;
 
-  for (const line of trimmed.split(/\r?\n/u)) {
-    if (line.length === 0) continue;
-    const sp = line.indexOf(" ");
+  // Match Go `bufio.ScanLines`: split on raw 0x0a, drop a single trailing 0x0d, skip empty lines.
+  let lineStart = 0;
+  while (lineStart < trimmed.length) {
+    const nl = trimmed.indexOf(0x0a, lineStart);
+    let lineEnd = nl === -1 ? trimmed.length : nl;
+    const nextStart = nl === -1 ? trimmed.length : nl + 1;
+    if (lineEnd > lineStart && trimmed[lineEnd - 1] === 0x0d) {
+      lineEnd -= 1;
+    }
+    const curStart = lineStart;
+    lineStart = nextStart;
+    if (lineEnd === curStart) continue;
+
+    const line = trimmed.subarray(curStart, lineEnd);
+    const sp = line.indexOf(0x20);
     if (sp === -1) return false;
-    const key = line.slice(0, sp);
-    const value = line.slice(sp + 1);
     if (keyIdx >= LFS_POINTER_KEYS.length) return false;
+
+    const keyBytes = line.subarray(0, sp);
+    const valBytes = line.subarray(sp + 1);
     const expected = LFS_POINTER_KEYS[keyIdx]!;
-    if (key !== expected) {
-      if (!LFS_EXT_KEY_RE.test(key)) return false;
-      exts.set(key, value);
+
+    if (bytesEqualAscii(keyBytes, expected)) {
+      const valAscii = decodeAsciiBytes(valBytes);
+      if (valAscii === null) return false;
+      kvps[expected] = valAscii;
+      keyIdx += 1;
       continue;
     }
-    kvps[key] = value;
-    keyIdx += 1;
+
+    // Match Go `extRE = \Aext-\d{1}-\w+` on raw key bytes; suffix bytes after `\w+` may be arbitrary bytes.
+    if (
+      keyBytes.length < 7 ||
+      keyBytes[0] !== 0x65 ||
+      keyBytes[1] !== 0x78 ||
+      keyBytes[2] !== 0x74 ||
+      keyBytes[3] !== 0x2d ||
+      keyBytes[4]! < 0x30 ||
+      keyBytes[4]! > 0x39 ||
+      keyBytes[5] !== 0x2d ||
+      !isAsciiWordByte(keyBytes[6]!)
+    ) {
+      return false;
+    }
+    const rawKey = Buffer.from(keyBytes).toString("latin1");
+    exts.set(rawKey, { priority: keyBytes[4]! - 0x30, valBytes });
   }
 
   if (keyIdx !== LFS_POINTER_KEYS.length) return false;
   if (!LFS_POINTER_VERSION_URLS.has(kvps.version!)) return false;
   if (!LFS_OID_VALUE_RE.test(kvps.oid!)) return false;
+
+  // Match Go `strconv.ParseInt(size, 10, 64)` with `size >= 0` (accepts `-0`, `-00`, `+0`, `+42`, up to MaxInt64).
   const sizeStr = kvps.size!;
-  if (!/^\+?\d+$/u.test(sizeStr) || BigInt(sizeStr) > MAX_LFS_SIZE_INT64) return false;
+  if (!/^[+-]?\d+$/u.test(sizeStr)) return false;
+  const neg = sizeStr.startsWith("-");
+  const digits = neg || sizeStr.startsWith("+") ? sizeStr.slice(1) : sizeStr;
+  const sizeVal = BigInt(digits);
+  if (neg ? sizeVal !== 0n : sizeVal > MAX_LFS_SIZE_INT64) return false;
 
   const seenPriorities = new Set<number>();
-  for (const [extKey, extVal] of exts) {
-    const firstDash = extKey.indexOf("-");
-    const secondDash = extKey.indexOf("-", firstDash + 1);
-    if (firstDash === -1 || secondDash === -1 || secondDash + 1 >= extKey.length) return false;
-    const priority = Number.parseInt(extKey.slice(firstDash + 1, secondDash), 10);
-    if (!Number.isSafeInteger(priority) || priority < 0 || seenPriorities.has(priority)) return false;
+  for (const { priority, valBytes } of exts.values()) {
+    const valAscii = decodeAsciiBytes(valBytes);
+    if (valAscii === null || !LFS_OID_VALUE_RE.test(valAscii)) return false;
+    if (seenPriorities.has(priority)) return false;
     seenPriorities.add(priority);
-    if (!LFS_OID_VALUE_RE.test(extVal)) return false;
   }
   return true;
 }
