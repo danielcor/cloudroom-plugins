@@ -1,6 +1,17 @@
 import { createHash, type Hash } from "node:crypto";
-import YAML from "yaml";
+import {
+  Composer,
+  CST,
+  isAlias,
+  isMap,
+  isPair,
+  isScalar,
+  isSeq,
+  Lexer,
+  Parser,
+} from "yaml";
 import { z } from "zod";
+import { gitOidSchema } from "../contract.js";
 import { INVISIBLE_SOURCE } from "../safety/invisible.js";
 
 export const MAX_APPROVALS_POLICY_BYTES = 256 * 1024;
@@ -11,14 +22,13 @@ export const MAX_CLASSIFIER_COUNT = 200;
 export const POLICY_BUNDLE_HASH_DOMAIN = "ship-approvals-policy-bundle:v1";
 
 const INVISIBLE_RE = new RegExp(INVISIBLE_SOURCE, "u");
-const SINGLE_LINE_CONTROL_RE = /[\u0000-\u001F\u007F-\u009F]/u;
+const SINGLE_LINE_CONTROL_RE = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/u;
 // Allow \t (0x09), \n (0x0A), and \r (0x0D) in multiline text; reject NUL, ESC, and other C0/C1 controls.
 const MULTILINE_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/u;
 
 const CLASSIFIER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
 const RULE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
 const OUTCOME_LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/u;
-const CLASSIFIER_SHA_RE = /^[A-Za-z0-9_-]{1,128}$/u;
 const AUTHOR_LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,112}[A-Za-z0-9])?(?:\[bot\])?$/u;
 
 const RESERVED_IDENTIFIER_NAMES: ReadonlySet<string> = new Set([
@@ -27,12 +37,42 @@ const RESERVED_IDENTIFIER_NAMES: ReadonlySet<string> = new Set([
   "prototype",
 ]);
 
+const FORBIDDEN_CST_TOKEN_TYPES: ReadonlySet<string> = new Set([
+  "tag",
+  "anchor",
+  "alias",
+  "error",
+  "flow-error-end",
+  "directive",
+  "directive-line",
+]);
+
+function hasLoneSurrogate(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 >= value.length) return true;
+      const next = value.charCodeAt(i + 1);
+      if (next < 0xdc00 || next > 0xdfff) return true;
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isValidGitOid(value: unknown): value is string {
+  return typeof value === "string" && gitOidSchema.safeParse(value).success;
+}
+
 function isSafeIdentifier(value: string, re: RegExp): boolean {
   return re.test(value) && !RESERVED_IDENTIFIER_NAMES.has(value);
 }
 
 function isValidGlobPattern(value: string): boolean {
   if (value.length < 1 || value.length > 300) return false;
+  if (hasLoneSurrogate(value)) return false;
   if (value !== value.trim()) return false;
   if (SINGLE_LINE_CONTROL_RE.test(value) || INVISIBLE_RE.test(value)) return false;
   if (value.includes("\\")) return false;
@@ -43,6 +83,7 @@ function isValidGlobPattern(value: string): boolean {
 
 function isValidBranchName(value: string): boolean {
   if (value.length < 1 || value.length > 200) return false;
+  if (hasLoneSurrogate(value)) return false;
   if (value !== value.trim()) return false;
   if (SINGLE_LINE_CONTROL_RE.test(value) || INVISIBLE_RE.test(value)) return false;
   if (/\s/u.test(value)) return false;
@@ -78,6 +119,7 @@ function isValidBranchName(value: string): boolean {
 function isCanonicalRelativePosixPath(value: string): boolean {
   if (typeof value !== "string") return false;
   if (value.length < 1 || value.length > 512) return false;
+  if (hasLoneSurrogate(value)) return false;
   if (value !== value.trim()) return false;
   if (SINGLE_LINE_CONTROL_RE.test(value) || INVISIBLE_RE.test(value)) return false;
   if (value.includes("\\")) return false;
@@ -90,6 +132,7 @@ function singleLineTextSchema(maxLen: number, label: string) {
     .string()
     .min(1, `${label} must not be empty`)
     .max(maxLen, `${label} exceeds maximum length of ${maxLen}`)
+    .refine((v) => !hasLoneSurrogate(v), `${label} contains malformed Unicode (lone surrogate)`)
     .refine((v) => v === v.trim(), `${label} must not have leading or trailing whitespace`)
     .refine((v) => !SINGLE_LINE_CONTROL_RE.test(v), `${label} contains disallowed control characters`)
     .refine(
@@ -103,6 +146,7 @@ function multilineTextSchema(maxLen: number, label: string) {
     .string()
     .min(1, `${label} must not be empty`)
     .max(maxLen, `${label} exceeds maximum length of ${maxLen}`)
+    .refine((v) => !hasLoneSurrogate(v), `${label} contains malformed Unicode (lone surrogate)`)
     .refine((v) => v.trim().length > 0, `${label} must not be whitespace-only`)
     .refine((v) => !MULTILINE_CONTROL_RE.test(v), `${label} contains disallowed control characters`)
     .refine(
@@ -111,9 +155,25 @@ function multilineTextSchema(maxLen: number, label: string) {
     );
 }
 
+function assertCleanSourceTokens(tokens: readonly CST.Token[] | undefined, label: string): void {
+  if (!tokens) return;
+  for (const tok of tokens) {
+    if (FORBIDDEN_CST_TOKEN_TYPES.has(tok.type)) {
+      if (tok.type === "error") {
+        throw new Error(`${label} has invalid YAML: ${tok.message}`);
+      }
+      throw new Error(`${label} contains disallowed YAML token (${tok.type}).`);
+    }
+  }
+}
+
 function parseStrictYamlMapping(raw: string, label: string, maxBytes: number): unknown {
+  // Stage A: Raw string bounds and Unicode hygiene before touching the lexer.
   if (typeof raw !== "string") {
     throw new Error(`${label} must be a string.`);
+  }
+  if (hasLoneSurrogate(raw)) {
+    throw new Error(`${label} contains malformed Unicode (lone surrogate).`);
   }
   if (Buffer.byteLength(raw, "utf8") > maxBytes) {
     throw new Error(`${label} exceeds maximum size of ${maxBytes} bytes.`);
@@ -125,14 +185,182 @@ function parseStrictYamlMapping(raw: string, label: string, maxBytes: number): u
     throw new Error(`${label} contains disallowed invisible or bidirectional Unicode characters.`);
   }
 
-  const docs = YAML.parseAllDocuments(raw, {
-    uniqueKeys: true,
+  // Stage B: Pre-composition streaming Lexer + Parser with live depth, node, directive, and tag guards.
+  const lexer = new Lexer();
+  const parser = new Parser();
+  const tokens: CST.Token[] = [];
+  let atScalar = false;
+  let structuralCount = 0;
+  let docCount = 0;
+  let yamlDirectiveCount = 0;
+
+  const consumeToken = (tok: CST.Token): void => {
+    if (tok.type === "error") {
+      throw new Error(`${label} has invalid YAML: ${tok.message}`);
+    }
+    if (tok.type === "directive") {
+      if (docCount > 0) {
+        throw new Error(`${label} must not contain YAML directives after the document.`);
+      }
+      if (/^%YAML[ \t]+1\.2$/u.test(tok.source)) {
+        yamlDirectiveCount += 1;
+        if (yamlDirectiveCount > 1) {
+          throw new Error(`${label} must not contain duplicate %YAML directives.`);
+        }
+      } else {
+        throw new Error(`${label} contains disallowed YAML directive "${tok.source}".`);
+      }
+    }
+    if (tok.type === "document") {
+      docCount += 1;
+      if (docCount > 1) {
+        throw new Error(`${label} must contain only a single YAML document.`);
+      }
+    }
+    tokens.push(tok);
+  };
+
+  for (const lexeme of lexer.lex(raw)) {
+    if (atScalar) {
+      atScalar = false;
+    } else if (lexeme === CST.SCALAR) {
+      atScalar = true;
+      structuralCount += 1;
+    } else {
+      const tt = CST.tokenType(lexeme);
+      if (tt === "tag") {
+        throw new Error(`${label} must not contain explicit YAML tags.`);
+      }
+      if (tt === "anchor") {
+        throw new Error(`${label} must not contain YAML anchors.`);
+      }
+      if (tt === "alias") {
+        throw new Error(`${label} must not contain YAML aliases.`);
+      }
+      if (tt === "flow-error-end") {
+        throw new Error(`${label} has invalid YAML flow syntax.`);
+      }
+      if (
+        tt === "flow-map-start" ||
+        tt === "flow-seq-start" ||
+        tt === "seq-item-ind" ||
+        tt === "map-value-ind" ||
+        tt === "explicit-key-ind" ||
+        tt === "comma"
+      ) {
+        structuralCount += 1;
+      }
+    }
+
+    if (structuralCount > MAX_YAML_AST_NODES * 2) {
+      throw new Error(`${label} exceeds maximum YAML AST node count (${MAX_YAML_AST_NODES}).`);
+    }
+
+    for (const tok of parser.next(lexeme)) {
+      consumeToken(tok);
+    }
+
+    if (parser.stack.length > MAX_YAML_AST_DEPTH + 4) {
+      throw new Error(`${label} exceeds maximum YAML nesting depth (${MAX_YAML_AST_DEPTH}).`);
+    }
+  }
+  for (const tok of parser.end()) {
+    consumeToken(tok);
+  }
+
+  if (docCount === 0) {
+    throw new Error(`${label} is empty; expected a single YAML mapping.`);
+  }
+
+  // Stage C: Pre-composition iterative CST walk enforcing exact depth, node count, and token hygiene.
+  const docTokens = tokens.filter((t): t is CST.Document => t.type === "document");
+  if (docTokens.length !== 1) {
+    throw new Error(`${label} must contain only a single YAML document.`);
+  }
+  const docToken = docTokens[0]!;
+  assertCleanSourceTokens(docToken.start, label);
+  assertCleanSourceTokens(docToken.end, label);
+
+  for (const tok of tokens) {
+    if (tok.type === "doc-end") {
+      assertCleanSourceTokens(tok.end, label);
+    }
+  }
+
+  if (
+    !docToken.value ||
+    (docToken.value.type !== "block-map" &&
+      !(docToken.value.type === "flow-collection" && docToken.value.start.type === "flow-map-start"))
+  ) {
+    throw new Error(`${label} root must be a YAML mapping.`);
+  }
+
+  let cstNodes = 0;
+  const cstStack: Array<{ token: CST.Token; depth: number }> = [{ token: docToken.value, depth: 0 }];
+  while (cstStack.length > 0) {
+    const { token, depth } = cstStack.pop()!;
+    cstNodes += 1;
+    if (cstNodes > MAX_YAML_AST_NODES) {
+      throw new Error(`${label} exceeds maximum YAML AST node count (${MAX_YAML_AST_NODES}).`);
+    }
+    if (depth > MAX_YAML_AST_DEPTH) {
+      throw new Error(`${label} exceeds maximum YAML nesting depth (${MAX_YAML_AST_DEPTH}).`);
+    }
+    if (FORBIDDEN_CST_TOKEN_TYPES.has(token.type)) {
+      throw new Error(`${label} contains disallowed YAML construct (${token.type}).`);
+    }
+
+    if (token.type === "block-scalar") {
+      assertCleanSourceTokens(token.props, label);
+    } else if (
+      token.type === "scalar" ||
+      token.type === "single-quoted-scalar" ||
+      token.type === "double-quoted-scalar"
+    ) {
+      assertCleanSourceTokens(token.end, label);
+    } else if (
+      token.type === "block-map" ||
+      token.type === "block-seq" ||
+      token.type === "flow-collection"
+    ) {
+      if (token.type === "flow-collection") {
+        assertCleanSourceTokens([token.start], label);
+        assertCleanSourceTokens(token.end, label);
+      }
+      for (const item of token.items) {
+        cstNodes += 1;
+        if (cstNodes > MAX_YAML_AST_NODES) {
+          throw new Error(`${label} exceeds maximum YAML AST node count (${MAX_YAML_AST_NODES}).`);
+        }
+        assertCleanSourceTokens(item.start, label);
+        assertCleanSourceTokens(item.sep, label);
+        if (item.key) {
+          cstStack.push({ token: item.key, depth: depth + 1 });
+        }
+        if (item.value) {
+          cstStack.push({ token: item.value, depth: depth + 1 });
+        }
+      }
+    }
+  }
+
+  // Stage D: Compose with uniqueKeys: false so Composer does not spend O(N^2) checking keys,
+  // then enforce linear-time per-map Set duplicate checks and decoded-scalar hygiene iteratively.
+  const composer = new Composer({
+    uniqueKeys: false,
     merge: false,
     strict: true,
     schema: "core",
     version: "1.2",
   });
-
+  const docs = Array.from(composer.compose(tokens));
+  const streamInfo = composer.streamInfo();
+  if (streamInfo.errors.length > 0) {
+    throw new Error(`${label} has invalid YAML: ${streamInfo.errors[0]!.message}`);
+  }
+  if (streamInfo.warnings.length > 0) {
+    throw new Error(`${label} has disallowed YAML construct: ${streamInfo.warnings[0]!.message}`);
+  }
   if (docs.length === 0) {
     throw new Error(`${label} is empty; expected a single YAML mapping.`);
   }
@@ -147,51 +375,84 @@ function parseStrictYamlMapping(raw: string, label: string, maxBytes: number): u
   if (doc.warnings.length > 0) {
     throw new Error(`${label} has disallowed YAML construct: ${doc.warnings[0]!.message}`);
   }
-  if (!YAML.isMap(doc.contents)) {
+  if (!isMap(doc.contents)) {
     throw new Error(`${label} root must be a YAML mapping.`);
   }
 
-  let nodeCount = 0;
-  let astViolation: string | null = null;
-  YAML.visit(doc.contents, (_key, node, path) => {
-    nodeCount += 1;
-    if (nodeCount > MAX_YAML_AST_NODES) {
-      astViolation = `${label} exceeds maximum YAML AST node count (${MAX_YAML_AST_NODES}).`;
-      return YAML.visit.BREAK;
+  let astNodes = 0;
+  const astStack: Array<{ node: unknown; depth: number }> = [{ node: doc.contents, depth: 0 }];
+  while (astStack.length > 0) {
+    const { node, depth } = astStack.pop()!;
+    astNodes += 1;
+    if (astNodes > MAX_YAML_AST_NODES) {
+      throw new Error(`${label} exceeds maximum YAML AST node count (${MAX_YAML_AST_NODES}).`);
     }
-    if (path.length > MAX_YAML_AST_DEPTH) {
-      astViolation = `${label} exceeds maximum YAML nesting depth (${MAX_YAML_AST_DEPTH}).`;
-      return YAML.visit.BREAK;
+    if (depth > MAX_YAML_AST_DEPTH) {
+      throw new Error(`${label} exceeds maximum YAML nesting depth (${MAX_YAML_AST_DEPTH}).`);
     }
-    if (YAML.isAlias(node)) {
-      astViolation = `${label} must not contain YAML aliases.`;
-      return YAML.visit.BREAK;
+    if (isAlias(node)) {
+      throw new Error(`${label} must not contain YAML aliases.`);
     }
     if (node !== null && typeof node === "object") {
       if ("anchor" in node && node.anchor) {
-        astViolation = `${label} must not contain YAML anchors.`;
-        return YAML.visit.BREAK;
+        throw new Error(`${label} must not contain YAML anchors.`);
       }
       if ("tag" in node && node.tag) {
-        astViolation = `${label} must not contain explicit YAML tags.`;
-        return YAML.visit.BREAK;
-      }
-      if (YAML.isPair(node)) {
-        if (!YAML.isScalar(node.key) || typeof node.key.value !== "string") {
-          astViolation = `${label} mapping keys must be plain strings.`;
-          return YAML.visit.BREAK;
-        }
-        if (RESERVED_IDENTIFIER_NAMES.has(node.key.value)) {
-          astViolation = `${label} contains forbidden mapping key "${node.key.value}".`;
-          return YAML.visit.BREAK;
-        }
+        throw new Error(`${label} must not contain explicit YAML tags.`);
       }
     }
-    return undefined;
-  });
 
-  if (astViolation) {
-    throw new Error(astViolation);
+    if (isMap(node)) {
+      const seenKeys = new Set<string>();
+      for (const pair of node.items) {
+        astNodes += 1;
+        if (astNodes > MAX_YAML_AST_NODES) {
+          throw new Error(`${label} exceeds maximum YAML AST node count (${MAX_YAML_AST_NODES}).`);
+        }
+        if (!isPair(pair) || !isScalar(pair.key) || typeof pair.key.value !== "string") {
+          throw new Error(`${label} mapping keys must be plain strings.`);
+        }
+        if (("anchor" in pair.key && pair.key.anchor) || ("tag" in pair.key && pair.key.tag)) {
+          throw new Error(`${label} mapping keys must not have YAML anchors or tags.`);
+        }
+        const key = pair.key.value;
+        if (hasLoneSurrogate(key)) {
+          throw new Error(`${label} contains malformed Unicode (lone surrogate).`);
+        }
+        if (SINGLE_LINE_CONTROL_RE.test(key)) {
+          throw new Error(`${label} mapping key contains disallowed control characters.`);
+        }
+        if (INVISIBLE_RE.test(key)) {
+          throw new Error(`${label} contains disallowed invisible or bidirectional Unicode characters.`);
+        }
+        if (RESERVED_IDENTIFIER_NAMES.has(key)) {
+          throw new Error(`${label} contains forbidden mapping key "${key}".`);
+        }
+        if (seenKeys.has(key)) {
+          throw new Error(`${label} contains duplicate mapping key "${key}".`);
+        }
+        seenKeys.add(key);
+        if (pair.value !== null && pair.value !== undefined) {
+          astStack.push({ node: pair.value, depth: depth + 1 });
+        }
+      }
+    } else if (isSeq(node)) {
+      for (const item of node.items) {
+        if (item !== null && item !== undefined) {
+          astStack.push({ node: item, depth: depth + 1 });
+        }
+      }
+    } else if (isScalar(node) && typeof node.value === "string") {
+      if (hasLoneSurrogate(node.value)) {
+        throw new Error(`${label} contains malformed Unicode (lone surrogate).`);
+      }
+      if (MULTILINE_CONTROL_RE.test(node.value)) {
+        throw new Error(`${label} contains disallowed control characters.`);
+      }
+      if (INVISIBLE_RE.test(node.value)) {
+        throw new Error(`${label} contains disallowed invisible or bidirectional Unicode characters.`);
+      }
+    }
   }
 
   return doc.toJS({ maxAliasCount: 0 });
@@ -379,7 +640,7 @@ export function parseClassifierDef(raw: string, expectedName?: string): Classifi
 }
 
 /**
- * Load all default-branch classifier definitions and validate canonical paths, SHAs, and rule references.
+ * Load all default-branch classifier definitions and validate canonical paths, full Git OIDs, and rule references.
  */
 export function loadAndValidateClassifiers(
   policy: ApprovalsPolicy,
@@ -402,8 +663,10 @@ export function loadAndValidateClassifiers(
         `Classifier "${src.name}" path "${src.path}" must equal canonical path "${expectedPath}".`,
       );
     }
-    if (typeof src.sha !== "string" || !CLASSIFIER_SHA_RE.test(src.sha)) {
-      throw new Error(`Invalid classifier blob sha "${String(src.sha)}" for "${src.name}".`);
+    if (!isValidGitOid(src.sha)) {
+      throw new Error(
+        `Invalid classifier blob sha "${String(src.sha)}" for "${src.name}" (expected 40- or 64-char hex Git OID).`,
+      );
     }
     if (map.has(src.name)) {
       throw new Error(`Duplicate classifier definition "${src.name}".`);
@@ -433,15 +696,19 @@ export function loadAndValidateClassifiers(
   return map;
 }
 
-function updateLengthPrefixed(hash: Hash, value: string): void {
-  const bytes = Buffer.from(value, "utf8");
+function updateLengthPrefixedBytes(hash: Hash, bytes: Buffer): void {
   hash.update(`${bytes.length}:`, "utf8");
   hash.update(bytes);
   hash.update("\0", "utf8");
 }
 
+function updateLengthPrefixed(hash: Hash, value: string): void {
+  updateLengthPrefixedBytes(hash, Buffer.from(value, "utf8"));
+}
+
 /**
  * Compute a deterministic, domain-separated, length-prefixed SHA-256 over default-branch policy and classifier sources.
+ * Classifiers are sorted in Unicode code-point (equivalently UTF-8 byte) lexicographic order over `path`.
  */
 export function computePolicyBundleSha(
   policyRaw: string,
@@ -449,6 +716,9 @@ export function computePolicyBundleSha(
 ): string {
   if (typeof policyRaw !== "string") {
     throw new Error("Policy raw content must be a string.");
+  }
+  if (hasLoneSurrogate(policyRaw)) {
+    throw new Error("Policy raw content contains malformed Unicode (lone surrogate).");
   }
   if (Buffer.byteLength(policyRaw, "utf8") > MAX_APPROVALS_POLICY_BYTES) {
     throw new Error(
@@ -466,26 +736,29 @@ export function computePolicyBundleSha(
     if (!isCanonicalRelativePosixPath(c.path)) {
       throw new Error(`Invalid classifier path "${String(c.path)}" in policy bundle hash.`);
     }
-    if (typeof c.sha !== "string" || !CLASSIFIER_SHA_RE.test(c.sha)) {
-      throw new Error(`Invalid classifier sha "${String(c.sha)}" for "${c.path}".`);
+    if (!isValidGitOid(c.sha)) {
+      throw new Error(
+        `Invalid classifier sha "${String(c.sha)}" for "${c.path}" (expected 40- or 64-char hex Git OID).`,
+      );
     }
     if (seenPaths.has(c.path)) {
       throw new Error(`Duplicate classifier path "${c.path}" in policy bundle hash.`);
     }
     seenPaths.add(c.path);
-    return { path: c.path, sha: c.sha };
+    return {
+      pathUtf8: Buffer.from(c.path, "utf8"),
+      sha: c.sha,
+    };
   });
 
-  const sorted = [...validated].sort((a, b) =>
-    a.path < b.path ? -1 : a.path > b.path ? 1 : 0,
-  );
+  const sorted = [...validated].sort((a, b) => Buffer.compare(a.pathUtf8, b.pathUtf8));
 
   const hash = createHash("sha256");
   updateLengthPrefixed(hash, POLICY_BUNDLE_HASH_DOMAIN);
   updateLengthPrefixed(hash, policyRaw);
   updateLengthPrefixed(hash, String(sorted.length));
   for (const c of sorted) {
-    updateLengthPrefixed(hash, c.path);
+    updateLengthPrefixedBytes(hash, c.pathUtf8);
     updateLengthPrefixed(hash, c.sha);
   }
   return hash.digest("hex");
