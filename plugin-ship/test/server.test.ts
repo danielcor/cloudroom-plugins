@@ -745,7 +745,7 @@ describe("ship server plugin", () => {
     expect((countErr as PluginCliError).message).toContain("50,000");
     expect(host.harness.inspection.experimental_hostRpcCalls).toHaveLength(0);
 
-    // 1b. Threaded publish fails closed until confirmation UI ships; threaded --dry-run uses headless rules with actor="thread" (S3, S8, S13)
+    // 1b. Threaded --dry-run on a public repo applies interactive preflight rules by default (interactiveConfirmEnabled defaults true)
     const threadedDry = await host.harness.runCli(["publish", "--dry-run", "--file", "a.ts"], {
       projectId: "proj_1",
       threadId: "thr_interactive",
@@ -755,44 +755,22 @@ describe("ship server plugin", () => {
     expect(host.harness.inspection.experimental_hostRpcCalls.some((c) => c.method === "publishChanges")).toBe(false);
 
     setIsPrivate(false);
-    const threadedPublicDryBlocked = await host.harness.runCli(["publish", "--dry-run", "--file", "a.ts"], {
+    const threadedPublicDryOk = await host.harness.runCli(["publish", "--dry-run", "--file", "a.ts"], {
       projectId: "proj_1",
       threadId: "thr_interactive",
     });
-    expect(threadedPublicDryBlocked.exitCode).toBe(1);
-    expect(threadedPublicDryBlocked.stderr).toContain("[public_repo_auto_commit_refused]");
-    expect(threadedPublicDryBlocked.stderr).toContain("--allow-public-commit");
-    expect(threadedPublicDryBlocked.stderr).not.toContain("confirm interactively");
-    const blockedAudit = (await host.harness.callRpc("listAudit", { limit: 1 })) as Array<{
-      actor: string;
-      action: string;
-    }>;
-    expect(blockedAudit[0]).toMatchObject({ actor: "thread", action: "publish.preflight_blocked" });
+    expect(threadedPublicDryOk.exitCode).toBe(0);
+    expect(await git(repoDir, env, "status", "--porcelain")).toBe("?? a.ts\n?? b.ts");
 
-    const threadedPublicDryAllowed = await host.harness.runCli(
-      ["publish", "--dry-run", "--file", "a.ts", "--allow-public-commit"],
-      { projectId: "proj_1", threadId: "thr_interactive" },
-    );
-    expect(threadedPublicDryAllowed.exitCode).toBe(0);
+    // Headless public dry-run without --allow-public-commit still blocks
+    const headlessPublicDryBlocked = await host.harness.runCli(["publish", "--dry-run", "--file", "a.ts"], {
+      projectId: "proj_1",
+    });
+    expect(headlessPublicDryBlocked.exitCode).toBe(1);
+    expect(headlessPublicDryBlocked.stderr).toContain("[public_repo_auto_commit_refused]");
     setIsPrivate(true);
 
-    const callsBeforeThreadedLive = host.harness.inspection.experimental_hostRpcCalls.length;
-    const threadedLiveNoConfirm = await host.harness.runCli(["publish", "--file", "a.ts"], {
-      projectId: "proj_1",
-      threadId: "thr_interactive",
-    });
-    expect(threadedLiveNoConfirm.exitCode).toBe(1);
-    expect(threadedLiveNoConfirm.stderr).toContain("ship-publish-confirm");
-
-    const threadedLiveJson = await host.harness.runCli(["publish", "--confirm", "--file", "a.ts", "--json"], {
-      projectId: "proj_1",
-      threadId: "thr_interactive",
-    });
-    expect(threadedLiveJson.exitCode).toBe(1);
-    expect(JSON.parse(threadedLiveJson.stdout).error.code).toBe("interactive_confirm_unavailable");
-    expect(host.harness.inspection.pendingInteractions).toHaveLength(0);
-    expect(host.harness.inspection.experimental_hostRpcCalls).toHaveLength(callsBeforeThreadedLive);
-    expect(await git(repoDir, env, "status", "--porcelain")).toBe("?? a.ts\n?? b.ts");
+    const callsBeforePreAbort = host.harness.inspection.experimental_hostRpcCalls.length;
 
     // 1c. Already-aborted signal rejects cleanly before any host RPC (S1)
     const preAborted = new AbortController();
@@ -803,7 +781,7 @@ describe("ship server plugin", () => {
     });
     expect(preAbortedRes.exitCode).toBe(1);
     expect(preAbortedRes.stderr).toContain("Publish command cancelled");
-    expect(host.harness.inspection.experimental_hostRpcCalls).toHaveLength(callsBeforeThreadedLive);
+    expect(host.harness.inspection.experimental_hostRpcCalls).toHaveLength(callsBeforePreAbort);
 
     // 2. Blocked preflight exits 1 (uninspected file path) and escapes control chars in plain text while preserving JSON (S16)
     const blockedRes = await host.harness.runCli(["publish", "--dry-run", "--file", "nonexistent.ts"], {
@@ -854,19 +832,19 @@ describe("ship server plugin", () => {
     expect(dryJson.preflight.plan.expectedCommitPaths).toEqual(["a.ts", "b.ts"]);
     expect(dryJson.prBody).not.toContain("Cloudroom");
 
-    // 4. Headless without --confirm returns exit 1 confirmation_required without pointing to disabled thread UI (S8)
+    // 4. Headless without --confirm returns exit 1 confirmation_required mentioning --confirm and Cloudroom threads
     const needConfirm = await host.harness.runCli(["publish", "--file", "a.ts"], { projectId: "proj_1" });
     expect(needConfirm.exitCode).toBe(1);
     expect(needConfirm.stderr).toContain("Publish confirmation_required:");
     expect(needConfirm.stderr).toContain("--confirm");
-    expect(needConfirm.stderr).not.toContain("run inside a Cloudroom thread");
+    expect(needConfirm.stderr).toContain("run inside a Cloudroom thread");
 
     const needConfirmJson = await host.harness.runCli(["publish", "--file", "a.ts", "--json"], {
       projectId: "proj_1",
     });
     expect(needConfirmJson.exitCode).toBe(1);
     expect(JSON.parse(needConfirmJson.stdout).reason).toContain("--confirm");
-    expect(JSON.parse(needConfirmJson.stdout).reason).not.toContain("run inside a Cloudroom thread");
+    expect(JSON.parse(needConfirmJson.stdout).reason).toContain("run inside a Cloudroom thread");
 
     // 5. Headless --confirm --file a.ts publishes cleanly with budgeted host RPC timeouts (S4) and records audit
     const callsBeforePublish = host.harness.inspection.experimental_hostRpcCalls.length;
@@ -1076,12 +1054,11 @@ describe("ship server plugin", () => {
     expect(auditsAfterInFlight[0]?.action).toBe("publish.unknown_outcome");
   }, 25_000);
 
-  it("supports interactive thread confirmation with dwell, cancel, signal abort, and draft preservation when enabled (S3)", async () => {
+  it("supports interactive thread confirmation by default with dwell, cancel, signal abort, and draft preservation (S3)", async () => {
     let wallTick = 1_700_000_000_000;
     let monotonicTick = 10_000;
     const { repoDir, env, host, waitForNextInteraction, setOpenPr } = await setupPublishCliHarness({
       pluginDeps: {
-        interactiveConfirmEnabled: true,
         minDwellMs: 50,
         nowMs: () => (wallTick += 1000),
         monotonicMs: () => monotonicTick,
@@ -1158,5 +1135,57 @@ describe("ship server plugin", () => {
       .reverse()
       .find((c) => c.method === "publishChanges");
     expect((lastPublishCall?.input as { draft?: boolean })?.draft).toBe(true);
+  }, 25_000);
+
+  it("enforces headless-only fail-closed gate when interactiveConfirmEnabled is false (S8, S13)", async () => {
+    const { repoDir, env, host, setIsPrivate } = await setupPublishCliHarness({
+      pluginDeps: { interactiveConfirmEnabled: false },
+    });
+    await writeFile(join(repoDir, "a.ts"), "export const a = 1;\n", "utf8");
+
+    setIsPrivate(false);
+    const threadedPublicDryBlocked = await host.harness.runCli(["publish", "--dry-run", "--file", "a.ts"], {
+      projectId: "proj_1",
+      threadId: "thr_interactive",
+    });
+    expect(threadedPublicDryBlocked.exitCode).toBe(1);
+    expect(threadedPublicDryBlocked.stderr).toContain("[public_repo_auto_commit_refused]");
+    expect(threadedPublicDryBlocked.stderr).toContain("--allow-public-commit to allow headless committing.");
+    expect(threadedPublicDryBlocked.stderr).not.toContain("confirm interactively");
+    const blockedAudit = (await host.harness.callRpc("listAudit", { limit: 1 })) as Array<{
+      actor: string;
+      action: string;
+    }>;
+    expect(blockedAudit[0]).toMatchObject({ actor: "thread", action: "publish.preflight_blocked" });
+
+    const threadedPublicDryAllowed = await host.harness.runCli(
+      ["publish", "--dry-run", "--file", "a.ts", "--allow-public-commit"],
+      { projectId: "proj_1", threadId: "thr_interactive" },
+    );
+    expect(threadedPublicDryAllowed.exitCode).toBe(0);
+    setIsPrivate(true);
+
+    const callsBeforeLive = host.harness.inspection.experimental_hostRpcCalls.length;
+    const threadedLiveNoConfirm = await host.harness.runCli(["publish", "--file", "a.ts"], {
+      projectId: "proj_1",
+      threadId: "thr_interactive",
+    });
+    expect(threadedLiveNoConfirm.exitCode).toBe(1);
+    expect(threadedLiveNoConfirm.stderr).toContain("ship-publish-confirm");
+
+    const threadedLiveJson = await host.harness.runCli(["publish", "--confirm", "--file", "a.ts", "--json"], {
+      projectId: "proj_1",
+      threadId: "thr_interactive",
+    });
+    expect(threadedLiveJson.exitCode).toBe(1);
+    expect(JSON.parse(threadedLiveJson.stdout).error.code).toBe("interactive_confirm_unavailable");
+    expect(host.harness.inspection.pendingInteractions).toHaveLength(0);
+    expect(host.harness.inspection.experimental_hostRpcCalls).toHaveLength(callsBeforeLive);
+    expect(await git(repoDir, env, "status", "--porcelain")).toBe("?? a.ts");
+
+    const needConfirm = await host.harness.runCli(["publish", "--file", "a.ts"], { projectId: "proj_1" });
+    expect(needConfirm.exitCode).toBe(1);
+    expect(needConfirm.stderr).toContain("--confirm");
+    expect(needConfirm.stderr).not.toContain("run inside a Cloudroom thread");
   }, 25_000);
 });

@@ -1,4 +1,4 @@
-import { stripInvisible } from "./never-edit.js";
+import { stripInvisible } from "./invisible.js";
 
 /**
  * PR 1A-2b (config + HTTP): high-signal, strictly linear-time O(n) fail-closed
@@ -137,17 +137,55 @@ export function referenceLiteral(text: string): string | null {
   return isPureRef(text) ? null : t;
 }
 
-function decodeB64Url(seg: string): Buffer | null {
+const STRICT_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+function b64UrlVal(code: number): number {
+  if (code >= 65 && code <= 90) return code - 65;
+  if (code >= 97 && code <= 122) return code - 71;
+  if (code >= 48 && code <= 57) return code + 4;
+  if (code === 45) return 62;
+  if (code === 95) return 63;
+  return -1;
+}
+
+function decodeB64Url(seg: string): Uint8Array | null {
   if (seg.length < 3 || seg.length % 4 === 1) return null;
-  const b64 = seg.replace(/-/gu, "+").replace(/_/gu, "/"), buf = Buffer.from(b64, "base64");
-  return b64 === buf.toString("base64").replace(/=+$/u, "") ? buf : null;
+  const rem = seg.length % 4;
+  const fullEnd = seg.length - rem;
+  const out = new Uint8Array((fullEnd / 4) * 3 + (rem === 0 ? 0 : rem - 1));
+  let o = 0;
+  for (let i = 0; i < fullEnd; i += 4) {
+    const a = b64UrlVal(seg.charCodeAt(i));
+    const b = b64UrlVal(seg.charCodeAt(i + 1));
+    const c = b64UrlVal(seg.charCodeAt(i + 2));
+    const d = b64UrlVal(seg.charCodeAt(i + 3));
+    if ((a | b | c | d) < 0) return null;
+    out[o++] = (a << 2) | (b >> 4);
+    out[o++] = ((b & 0x0f) << 4) | (c >> 2);
+    out[o++] = ((c & 0x03) << 6) | d;
+  }
+  if (rem === 2) {
+    const a = b64UrlVal(seg.charCodeAt(fullEnd));
+    const b = b64UrlVal(seg.charCodeAt(fullEnd + 1));
+    if ((a | b) < 0 || (b & 0x0f) !== 0) return null;
+    out[o++] = (a << 2) | (b >> 4);
+  } else if (rem === 3) {
+    const a = b64UrlVal(seg.charCodeAt(fullEnd));
+    const b = b64UrlVal(seg.charCodeAt(fullEnd + 1));
+    const c = b64UrlVal(seg.charCodeAt(fullEnd + 2));
+    if ((a | b | c) < 0 || (c & 0x03) !== 0) return null;
+    out[o++] = (a << 2) | (b >> 4);
+    out[o++] = ((b & 0x0f) << 4) | (c >> 2);
+  }
+  return out;
 }
 
 function parseBase64UrlJsonObj(seg: string): Record<string, unknown> | null {
-  const buf = /^[A-Za-z0-9_-]+$/u.test(seg) ? decodeB64Url(seg) : null;
-  if (!buf) return null;
-  const s = buf.toString("utf8");
-  if (!Buffer.from(s, "utf8").equals(buf)) return null;
+  const bytes = decodeB64Url(seg);
+  if (!bytes) return null;
+  let s: string;
+  try { s = STRICT_UTF8_DECODER.decode(bytes); }
+  catch { return null; }
   let i = 0; while (i < s.length && isJsonWsByte(s.charCodeAt(i))) i += 1;
   if (i >= s.length || s[i] !== "{") return null;
   try { const v: unknown = JSON.parse(s); return typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null; }

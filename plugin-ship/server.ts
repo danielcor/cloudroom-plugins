@@ -27,7 +27,7 @@ const HOST_AUX_CHECK_TIMEOUT_MS = 120_000;
 export interface ShipPluginDeps {
   /**
    * Enable interactive `ship-publish-confirm` thread cards.
-   * Defaults to `false` until `bb.app` ships the `ship-publish-confirm` renderer.
+   * Defaults to `true` (backed by `bb.app`); set `false` for headless-only mode.
    */
   interactiveConfirmEnabled?: boolean;
   minDwellMs?: number;
@@ -143,7 +143,7 @@ function formatPublishCliResult(
     if (result.status === "confirmation_required") {
       result = {
         ...result,
-        reason: "Pass --confirm to publish headlessly (interactive thread confirmation UI is not yet shipped in this plugin build).",
+        reason: "Pass --confirm to publish headlessly (interactive thread confirmation is disabled).",
       };
     } else if (
       result.status === "blocked" &&
@@ -251,7 +251,7 @@ function formatPublishCliResult(
 }
 
 export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) => Promise<void> {
-  const interactiveConfirmEnabled = deps.interactiveConfirmEnabled === true;
+  const interactiveConfirmEnabled = deps.interactiveConfirmEnabled ?? true;
   return async function shipPlugin(bb: BbPluginApi): Promise<void> {
   const settings = bb.settings.define({
     defaultReviewMode: {
@@ -700,7 +700,7 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
             const threadId = ctx.threadId?.trim() || undefined;
             if (threadId && !options["dry-run"] && !interactiveConfirmEnabled) {
               throw new PluginCliError(
-                'Interactive publish confirmation UI ("ship-publish-confirm") is not yet shipped in this plugin build; threaded publishing is unavailable.',
+                'Interactive publish confirmation UI ("ship-publish-confirm") is disabled in this plugin configuration; threaded publishing is unavailable.',
                 {
                   code: "interactive_confirm_unavailable",
                   hint: "Use --dry-run to preview headless preflight and PR text, or run outside a thread with --confirm.",
@@ -797,7 +797,7 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
                 requestInput: async (req) => {
                   if (!interactiveConfirmEnabled) {
                     throw new PluginCliError(
-                      'Interactive publish confirmation UI ("ship-publish-confirm") is not yet shipped in this plugin build; threaded publishing is unavailable.',
+                      'Interactive publish confirmation UI ("ship-publish-confirm") is disabled in this plugin configuration; threaded publishing is unavailable.',
                       { code: "interactive_confirm_unavailable" },
                     );
                   }

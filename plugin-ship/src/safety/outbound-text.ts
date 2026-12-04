@@ -1,4 +1,4 @@
-import { stripInvisible } from "./never-edit.js";
+import { stripInvisible } from "./invisible.js";
 import { findSecrets } from "./secrets.js";
 
 export const SHIP_MARKER_PREFIX = "<!-- cloudroom-ship";

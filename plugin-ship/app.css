@@ -1,0 +1,232 @@
+.ship-confirm-card {
+  --ship-line: color-mix(in srgb, currentColor 15%, transparent);
+  --ship-fill: color-mix(in srgb, currentColor 5%, transparent);
+  --ship-warn-bg: color-mix(in srgb, #d9a13b 14%, transparent);
+  --ship-warn-border: color-mix(in srgb, #d9a13b 55%, transparent);
+  --ship-err-bg: color-mix(in srgb, #e5484d 12%, transparent);
+  --ship-err-border: color-mix(in srgb, #e5484d 50%, transparent);
+  --ship-accent: #e8b84a;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--ship-line);
+  border-radius: 10px;
+  background: var(--ship-fill);
+  font-size: 13px;
+}
+
+.ship-confirm-card input,
+.ship-confirm-card textarea,
+.ship-confirm-card button {
+  font: inherit;
+  color: inherit;
+}
+
+.ship-confirm-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ship-confirm-heading {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.ship-confirm-badge {
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--ship-line);
+}
+
+.ship-confirm-badge-private {
+  opacity: 0.8;
+}
+
+.ship-confirm-badge-public {
+  background: var(--ship-warn-bg);
+  border-color: var(--ship-warn-border);
+  color: #d9a13b;
+}
+
+.ship-confirm-badge-danger {
+  background: var(--ship-err-bg);
+  border-color: var(--ship-err-border);
+  color: #e5484d;
+}
+
+.ship-confirm-meta {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 6px 12px;
+  margin: 0;
+}
+
+.ship-confirm-meta > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ship-confirm-meta dt {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  opacity: 0.65;
+}
+
+.ship-confirm-meta dd {
+  margin: 0;
+  word-break: break-word;
+}
+
+.ship-confirm-warnings {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--ship-warn-bg);
+  border: 1px solid var(--ship-warn-border);
+}
+
+.ship-confirm-warnings ul {
+  margin: 0;
+  padding-left: 16px;
+}
+
+.ship-confirm-files-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ship-confirm-section-label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  opacity: 0.68;
+}
+
+.ship-confirm-files {
+  margin: 0;
+  padding: 6px 10px 6px 24px;
+  max-height: 140px;
+  overflow-y: auto;
+  border: 1px solid var(--ship-line);
+  border-radius: 6px;
+  background: var(--ship-fill);
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
+}
+
+.ship-confirm-extra-stage {
+  font-size: 12px;
+  opacity: 0.75;
+}
+
+.ship-confirm-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ship-confirm-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ship-confirm-field-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ship-confirm-field-head label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  opacity: 0.72;
+}
+
+.ship-confirm-count {
+  font-size: 11px;
+  opacity: 0.6;
+  font-variant-numeric: tabular-nums;
+}
+
+.ship-confirm-field input,
+.ship-confirm-field textarea {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--ship-line);
+  border-radius: 6px;
+  padding: 6px 8px;
+  background: var(--ship-fill);
+}
+
+.ship-confirm-field textarea {
+  font-family: ui-monospace, monospace;
+  resize: vertical;
+}
+
+.ship-confirm-field input[aria-invalid="true"],
+.ship-confirm-field textarea[aria-invalid="true"] {
+  border-color: var(--ship-err-border);
+}
+
+.ship-confirm-field-error {
+  font-size: 12px;
+  color: #e5484d;
+}
+
+.ship-confirm-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.ship-confirm-existing-note {
+  margin: 0;
+  font-size: 12px;
+  opacity: 0.78;
+}
+
+.ship-confirm-alert {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--ship-err-border);
+  background: var(--ship-err-bg);
+  color: #e5484d;
+}
+
+.ship-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.ship-confirm-btn {
+  border: 1px solid var(--ship-line);
+  border-radius: 6px;
+  padding: 5px 12px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.ship-confirm-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.ship-confirm-btn-primary {
+  background: var(--ship-accent);
+  border-color: var(--ship-accent);
+  color: #1b1b1b;
+  font-weight: 600;
+}
