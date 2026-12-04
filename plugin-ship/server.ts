@@ -13,13 +13,116 @@ import {
   type ShipStatus,
 } from "./src/contract.js";
 import { MIGRATIONS, ShipStore, type RepoDefaults } from "./src/db.js";
+import { runShipPublish, type ShipPublishResult } from "./src/publish/publisher.js";
 import { isNeverEditPath, isSecretFilename } from "./src/safety/never-edit.js";
 
 export const PLUGIN_VERSION = "0.1.0";
 
 const POSITIVE_INT_SCHEMA = z.number().int();
 
-export default async function shipPlugin(bb: BbPluginApi): Promise<void> {
+export interface ShipPluginDeps {
+  minDwellMs?: number;
+  nowMs?: () => number;
+  monotonicMs?: () => number;
+}
+
+function validatePublishCliOptions(options: {
+  remote?: string;
+  branch?: string;
+  base?: string;
+  file?: string[];
+}): void {
+  for (const [flag, val] of [
+    ["--remote", options.remote],
+    ["--branch", options.branch],
+    ["--base", options.base],
+  ] as const) {
+    if (val !== undefined && (val.length === 0 || val.length > 512)) {
+      throw new PluginCliError(`Invalid ${flag} value: expected 1-512 characters.`, { code: "invalid_option" });
+    }
+  }
+  if (
+    options.file !== undefined &&
+    (options.file.length > 50_000 || options.file.some((f) => f.length > 4096))
+  ) {
+    throw new PluginCliError("Invalid --file value: exceeds maximum path length or count.", {
+      code: "invalid_option",
+    });
+  }
+}
+
+function formatPublishCliResult(
+  result: ShipPublishResult,
+  json: boolean,
+): { exitCode: number; stdout?: string; stderr?: string } {
+  const exitCode = result.status === "published" || result.status === "dry_run" ? 0 : 1;
+  if (json) {
+    return { exitCode, stdout: `${JSON.stringify(result, null, 2)}\n` };
+  }
+  if (result.status === "blocked") {
+    const lines = [
+      "Preflight blocked publishing:",
+      ...result.preflight.blockers.map((b) => `- [${b.code}] ${b.message}`),
+    ];
+    return { exitCode: 1, stderr: `${lines.join("\n")}\n` };
+  }
+  if (result.status === "dry_run") {
+    const plan = result.preflight.plan!;
+    const firstCommitLine = result.commitMessage.split(/\r?\n/u, 1)[0] ?? "";
+    const lines = [
+      `Dry-run OK for ${plan.repoSlug} (${plan.isPrivate ? "private" : "public"})`,
+      `Branch: ${plan.targetBranch} -> ${plan.baseBranch}${plan.createBranch ? " (new)" : ""}`,
+      `Files to stage: ${plan.filesToStage.length} | Commit delta: ${plan.expectedCommitPaths.length} | Ahead commits: ${plan.aheadCount}`,
+      ...(plan.expectedCommitPaths.length > 0 ? [`Commit message: ${firstCommitLine}`] : []),
+      `PR title: ${result.prTitle}`,
+      ...result.preflight.warnings.map((w) => `Warning [${w.code}]: ${w.message}`),
+    ];
+    return { exitCode: 0, stdout: `${lines.join("\n")}\n` };
+  }
+  if (result.status === "published") {
+    const p = result.publish;
+    const lines = [
+      `Published ${p.branch} (${p.headSha ?? "unknown"})`,
+      ...(p.prUrl ? [`PR #${p.prNumber}: ${p.prUrl}`] : []),
+    ];
+    return { exitCode: 0, stdout: `${lines.join("\n")}\n` };
+  }
+  if (result.status === "failed") {
+    const p = result.publish;
+    const codeTag = p.errorCode ? ` [${p.errorCode}]` : "";
+    const lines = [`Publish failed${codeTag}: ${p.error ?? "unknown error"}`];
+    if (p.committed || p.pushed || p.prUrl) {
+      const parts = [
+        `branch=${p.branch}`,
+        `committed=${p.committed}`,
+        `pushed=${p.pushed}`,
+        ...(p.headSha ? [`head=${p.headSha}`] : []),
+        ...(p.prUrl ? [`PR #${p.prNumber}: ${p.prUrl}`] : []),
+      ];
+      lines.push(`Partial progress: ${parts.join(", ")}`);
+    }
+    return { exitCode: 1, stderr: `${lines.join("\n")}\n` };
+  }
+  if (result.status === "unknown") {
+    const lines = [`Publish outcome unknown [${result.errorCode}]: ${result.reason}`];
+    if (result.observed) {
+      const o = result.observed;
+      const parts = [
+        `committed=${o.committed}`,
+        `pushed=${o.pushed}`,
+        ...(o.headSha ? [`head=${o.headSha}`] : []),
+        ...(o.remoteHeadSha ? [`remoteHead=${o.remoteHeadSha}`] : []),
+        ...(o.prUrl ? [`PR #${o.prNumber}: ${o.prUrl}`] : []),
+      ];
+      lines.push(`Observed: ${parts.join(", ")}`);
+    }
+    return { exitCode: 1, stderr: `${lines.join("\n")}\n` };
+  }
+  return { exitCode: 1, stderr: `Publish ${result.status}: ${result.reason}\n` };
+}
+
+export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) => Promise<void> {
+  return async function shipPlugin(bb: BbPluginApi): Promise<void> {
   const settings = bb.settings.define({
     defaultReviewMode: {
       type: "select",
@@ -425,7 +528,88 @@ export default async function shipPlugin(bb: BbPluginApi): Promise<void> {
             return { exitCode: 0, stdout: `${lines.join("\n")}\n` };
           },
         }),
+        publish: cliCommand({
+          summary: "Run safety preflight, confirm, commit/push changes, and open or update a GitHub PR.",
+          options: {
+            path: { type: "string", description: "Absolute path to git checkout on the target host." },
+            host: { type: "string", description: "Cloudroom host id or name." },
+            remote: { type: "string", description: "Git remote name (defaults to origin)." },
+            branch: { type: "string", description: "Target branch name (auto-created when on default branch)." },
+            base: { type: "string", description: "Target base branch for the PR (defaults to repo default branch)." },
+            file: {
+              type: "string",
+              repeatable: true,
+              description: "Restrict staged/committed files to explicit relative path(s).",
+            },
+            title: { type: "string", description: "PR title hint." },
+            body: { type: "string", description: "PR description hint." },
+            "commit-message": { type: "string", description: "Commit message to use when staging dirty changes." },
+            draft: { type: "boolean", description: "Create the PR as a draft." },
+            "dry-run": { type: "boolean", description: "Run preflight and preview texts without modifying git or GitHub." },
+            confirm: { type: "boolean", description: "Confirm headless publishing without an interactive thread card." },
+            "allow-public-commit": { type: "boolean", description: "Allow non-interactive staging/committing on public repos." },
+            "no-footer": { type: "boolean", description: "Omit the Cloudroom attribution footer from PR description." },
+            json: { type: "boolean", description: "Print JSON output." },
+          },
+          async run({ options }, ctx) {
+            validatePublishCliOptions(options);
+            const { hostId, root } = await resolveHostAndRoot(ctx, options.host, options.path);
+            if (root.length === 0 || root.length > 4096) {
+              throw new PluginCliError("Checkout path exceeds maximum supported length.", { code: "invalid_option" });
+            }
+            const result: ShipPublishResult = await runShipPublish(
+              {
+                hostId,
+                root,
+                threadId: ctx.threadId || undefined,
+                remote: options.remote,
+                requestedBranch: options.branch,
+                baseBranch: options.base,
+                ...(options.file && options.file.length > 0 ? { includeFiles: options.file } : {}),
+                titleHint: options.title,
+                bodyHint: options.body,
+                commitMessageHint: options["commit-message"],
+                ...(options.draft ? { draft: true } : {}),
+                dryRun: options["dry-run"],
+                confirm: options.confirm,
+                allowPublicCommit: options["allow-public-commit"],
+                includeFooter: !options["no-footer"],
+                minDwellMs: deps.minDwellMs,
+                nowMs: deps.nowMs,
+                monotonicMs: deps.monotonicMs,
+              },
+              {
+                inspectPublishContext: (input) =>
+                  hostClient.call(
+                    "inspectPublishContext",
+                    {
+                      root: input.root,
+                      ...(input.remote !== undefined ? { remote: input.remote } : {}),
+                      ...(input.baseBranch !== undefined ? { baseBranch: input.baseBranch } : {}),
+                      ...(input.requestedBranch !== undefined ? { requestedBranch: input.requestedBranch } : {}),
+                      ...(input.includeFiles !== undefined ? { includeFiles: [...input.includeFiles] } : {}),
+                    },
+                    { hostId },
+                  ),
+                publishChanges: (input) => hostClient.call("publishChanges", input, { hostId }),
+                computePins: (input) => hostClient.call("computePins", input, { hostId }),
+                verifyPins: (input) => hostClient.call("verifyPins", input, { hostId }),
+                scanOutboundForLocalSecrets: (input) =>
+                  hostClient.call("scanOutboundForLocalSecrets", input, { hostId }),
+                requestInput: (req) => bb.ui.requestInput(req),
+                store,
+              },
+            );
+
+            return formatPublishCliResult(result, Boolean(options.json));
+          },
+        }),
       },
     }),
   );
+  };
+}
+
+export default async function shipPlugin(bb: BbPluginApi): Promise<void> {
+  return createShipPlugin()(bb);
 }
