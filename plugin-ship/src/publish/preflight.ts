@@ -385,8 +385,49 @@ export function isValidFileFingerprint(fp: unknown): fp is string {
   return VALID_FILE_FINGERPRINT_RE.test(fp) || DIR_FINGERPRINT_RE.test(fp);
 }
 
+const SAFE_INCOMPLETE_SECRET_SOURCE_RE =
+  /^local_secrets_incomplete:(?:budget_exceeded|truncated|non_regular|unreadable|unreadable_dir|parse_error|unknown)$/u;
+
+function isIncompleteSecretScanRefusal(input: PreflightInput): boolean {
+  const source = input.localSecretMatchSource;
+  return (
+    typeof source === "string" &&
+    source.startsWith("local_secrets_incomplete:") &&
+    input.inspection.root === "" &&
+    input.inspection.gitDir === "" &&
+    input.inspection.commonDir === "" &&
+    input.inspection.headSha === null &&
+    input.inspection.branch === null &&
+    input.inspection.remotes.length === 0 &&
+    input.inspection.changedFiles.length === 0 &&
+    input.remoteName === "" &&
+    input.rawPushRemoteUrl === "" &&
+    input.pushUrlCount === 0 &&
+    input.repoMeta === null &&
+    input.existingPr === null
+  );
+}
+
 /** Evaluate deterministic safety and repository guardrails to produce a PublishPlan or blockers. */
 export function runPreflight(input: PreflightInput): PreflightResult {
+  if (isIncompleteSecretScanRefusal(input)) {
+    const safeSource = SAFE_INCOMPLETE_SECRET_SOURCE_RE.test(input.localSecretMatchSource!)
+      ? input.localSecretMatchSource!
+      : "local_secrets_incomplete:unknown";
+    return {
+      ok: false,
+      blockers: [
+        {
+          code: "secret_content_detected",
+          message: `Potential secret detected in changes: local credential match (${safeSource})`,
+        },
+      ],
+      warnings: [],
+      resolvedBaseBranch: null,
+      plan: null,
+    };
+  }
+
   const { inspection, repoMeta, existingPr } = input;
   const blockers: PreflightIssue[] = [];
   const warnings: PreflightIssue[] = [];

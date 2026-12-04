@@ -116,7 +116,7 @@ function buildIncompleteSecretsRefusal(localSecrets: LocalSecretCollection): Ins
       headSha: null,
       branch: null,
       isDetached: false,
-      isClean: true,
+      isClean: false,
       inProgressOp: null,
       remotes: [],
       changedFiles: [],

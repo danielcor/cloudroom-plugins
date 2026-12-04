@@ -322,6 +322,7 @@ describe("host publish context inspection (host-inspect)", () => {
     expect(incompleteRefusal.inspection.commonDir).toBe("");
     expect(incompleteRefusal.inspection.headSha).toBeNull();
     expect(incompleteRefusal.inspection.branch).toBeNull();
+    expect(incompleteRefusal.inspection.isClean).toBe(false);
     expect(incompleteRefusal.inspection.remotes).toEqual([]);
     expect(incompleteRefusal.inspection.changedFiles).toEqual([]);
     expect(incompleteRefusal.remoteName).toBe("");
@@ -523,11 +524,22 @@ describe("host publish context inspection (host-inspect)", () => {
         expect(incompleteCtx.localSecretMatchSource).toBe("local_secrets_incomplete:non_regular");
         expect(incompleteCtx.inspection.root).toBe("");
         expect(incompleteCtx.inspection.branch).toBeNull();
+        expect(incompleteCtx.inspection.isClean).toBe(false);
         expect(incompleteCtx.inspection.changedFiles).toEqual([]);
         expect(incompleteCtx.repoMeta).toBeNull();
         expect(incompleteCtx.rawPushRemoteUrl).toBe("");
         expect(incompleteCtx.diffText).toBe("");
-        expect(runPreflight(makePreflightInput(incompleteCtx, { includeFiles: ["clean.ts"] })).ok).toBe(false);
+        const incPf = runPreflight(
+          makePreflightInput(incompleteCtx, { includeFiles: ["clean.ts"], baseBranch: "release" }),
+        );
+        expect(incPf.ok).toBe(false);
+        expect(incPf.resolvedBaseBranch).toBeNull();
+        expect(incPf.plan).toBeNull();
+        expect(incPf.blockers).toHaveLength(1);
+        expect(incPf.blockers[0]!.code).toBe("secret_content_detected");
+        expect(incPf.blockers[0]!.message).toContain("local_secrets_incomplete:non_regular");
+        expect(JSON.stringify(incPf)).not.toContain("clean.ts");
+        expect(JSON.stringify(incPf)).not.toContain("release");
         await rm(join(root, ".env.local"), { recursive: true, force: true });
 
         await git(root, env, "remote", "set-url", "--add", "--push", "origin", "https://github.com/octocat/mirror1.git");
@@ -1467,6 +1479,7 @@ describe("host publish context inspection (host-inspect)", () => {
         expect(earlyIncCtx.localSecretMatchSource).toBe("local_secrets_incomplete:non_regular");
         expect(earlyIncCtx.inspection.root).toBe("");
         expect(earlyIncCtx.inspection.branch).toBeNull();
+        expect(earlyIncCtx.inspection.isClean).toBe(false);
         expect(earlyIncCtx.inspection.changedFiles).toEqual([]);
         expect(earlyIncCtx.repoMeta).toBeNull();
         expect(JSON.stringify(earlyIncCtx)).not.toContain(unreadTok);
@@ -1517,6 +1530,7 @@ describe("host publish context inspection (host-inspect)", () => {
         expect(midIncCtx.localSecretMatchSource).toBe("local_secrets_incomplete:non_regular");
         expect(midIncCtx.inspection.root).toBe("");
         expect(midIncCtx.inspection.branch).toBeNull();
+        expect(midIncCtx.inspection.isClean).toBe(false);
         expect(midIncCtx.repoMeta).toBeNull();
         expect(JSON.stringify(midIncCtx)).not.toContain(unreadTok);
         expect(JSON.stringify(midIncCtx)).not.toContain("octocat");
