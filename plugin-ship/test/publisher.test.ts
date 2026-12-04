@@ -3562,6 +3562,43 @@ describe("runShipPublish orchestration & security invariants", () => {
     expect(store.listAudit({ limit: 1 })[0]!.action).toBe("publish.base_mismatch");
   });
 
+  it("requires valid inspectedBaseSha matching expectedHeadSha OID length and forwards expectedBaseSha to publishChanges", async () => {
+    const store = createTestStore();
+
+    for (const badBaseSha of [null, "not-an-oid", "e".repeat(64)]) {
+      const setup = makeDeps(store, {
+        inspectPublishContext: async () =>
+          baseContext({
+            inspectedBaseSha: badBaseSha,
+          }),
+      });
+      const res = await runShipPublish(
+        { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => 650 },
+        setup.deps,
+      );
+      expect(res.status).toBe("rejected");
+      expect(setup.publishCalls).toHaveLength(0);
+      expect(store.listAudit({ limit: 1 })[0]!.action).toBe("publish.base_mismatch");
+    }
+
+    const expectedSha = "f".repeat(40);
+    const validSetup = makeDeps(store, {
+      inspectPublishContext: async () =>
+        baseContext({
+          inspectedBaseSha: expectedSha,
+        }),
+    });
+    const okRes = await runShipPublish(
+      { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => 700 },
+      validSetup.deps,
+    );
+    expect(okRes.status).toBe("published");
+    expect(validSetup.publishCalls[0]).toMatchObject({
+      baseBranch: "main",
+      expectedBaseSha: expectedSha,
+    });
+  });
+
   it("handles blocked preflight, missing runtime safety deps, invalid commitMessageHint, dry-run, CLI confirmation_required, confirm=true, and publish failure (S5)", async () => {
     const store = createTestStore();
 
@@ -4017,6 +4054,7 @@ describe("runShipPublish orchestration & security invariants", () => {
       targetBranch: "feat/demo",
       createBranch: false,
       baseBranch: "main",
+      expectedBaseSha: "e".repeat(40),
       filesToStage: ["src/index.ts"],
       expectedCommitPaths: ["src/index.ts"],
       expectedTreeOid: "d".repeat(40),
@@ -5590,5 +5628,208 @@ describe("runShipPublish orchestration & security invariants", () => {
     ]);
     expect(JSON.stringify(unsanitizedPf)).not.toContain("raw-secret-dir");
     expect(JSON.stringify(unsanitizedPf)).not.toContain("secret-selected-path.ts");
+  });
+
+  it("preserves validated observed push and PR details on unknown outcomes and enforces S10/S13 validation", async () => {
+    const store = createTestStore();
+    let clock = 60_000;
+    const newHead = "b".repeat(40);
+
+    // 1. Pushed commit observed with matching remoteHeadSha after interrupted push/PR
+    const pushedUnknownSetup = makeDeps(store, {
+      publishChanges: async () =>
+        defaultPublishOutput({
+          ok: false,
+          branch: "feat/demo",
+          headSha: newHead,
+          observedHeadSha: null,
+          committed: true,
+          committedTreeOid: "d".repeat(40),
+          pushed: true,
+          remoteHeadSha: newHead,
+          prNumber: null,
+          prUrl: null,
+          prCreated: false,
+          errorCode: "unknown_outcome",
+          error: "PASSWORD=raw-leak-must-not-appear",
+        }),
+    });
+    const pushedUnknownRes = await runShipPublish(
+      { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => (clock += 500) },
+      pushedUnknownSetup.deps,
+    );
+    expect(pushedUnknownRes).toEqual({
+      status: "unknown",
+      preflight: expect.objectContaining({ ok: true }),
+      errorCode: "unknown_outcome",
+      reason: "Publish mutation was interrupted; outcome is unknown.",
+      observed: {
+        headSha: newHead,
+        committed: true,
+        pushed: true,
+        remoteHeadSha: newHead,
+        prNumber: null,
+        prUrl: null,
+        prCreated: false,
+      },
+    });
+    const pushedAudit = store.listAudit({ limit: 1 })[0]!;
+    expect(pushedAudit.action).toBe("publish.unknown_outcome");
+    expect(JSON.parse(pushedAudit.detailJson)).toMatchObject({
+      headSha: newHead,
+      committed: true,
+      pushed: true,
+      remoteHeadSha: newHead,
+      prCreated: false,
+      errorCode: "unknown_outcome",
+    });
+    expect(pushedAudit.detailJson).not.toContain("raw-leak-must-not-appear");
+
+    // 2. S13: Interrupted gh pr create with matching observable PR keeps prCreated=false while preserving canonicalized PR metadata
+    const recoverablePrUnknownSetup = makeDeps(store, {
+      publishChanges: async () =>
+        defaultPublishOutput({
+          ok: false,
+          branch: "feat/demo",
+          headSha: newHead,
+          observedHeadSha: null,
+          committed: true,
+          committedTreeOid: "d".repeat(40),
+          pushed: true,
+          remoteHeadSha: newHead,
+          prNumber: 77,
+          prUrl: "https://github.com/ACME/Demo/pull/77",
+          prCreated: false,
+          errorCode: "unknown_outcome",
+          error: "raw disconnect",
+        }),
+    });
+    const recoverablePrRes = await runShipPublish(
+      { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => (clock += 500) },
+      recoverablePrUnknownSetup.deps,
+    );
+    expect(recoverablePrRes).toMatchObject({
+      status: "unknown",
+      errorCode: "unknown_outcome",
+      observed: {
+        headSha: newHead,
+        committed: true,
+        pushed: true,
+        remoteHeadSha: newHead,
+        prNumber: 77,
+        prUrl: "https://github.com/acme/demo/pull/77",
+        prCreated: false,
+      },
+    });
+    const prAudit = store.listAudit({ limit: 1 })[0]!;
+    expect(JSON.parse(prAudit.detailJson)).toMatchObject({
+      prNumber: 77,
+      prUrl: "https://github.com/acme/demo/pull/77",
+      prCreated: false,
+    });
+
+    // 3. Created PR observed with verified remoteHeadSha and prCreated=true
+    const createdPrUnknownSetup = makeDeps(store, {
+      publishChanges: async () =>
+        defaultPublishOutput({
+          ok: false,
+          branch: "feat/demo",
+          headSha: newHead,
+          observedHeadSha: null,
+          committed: true,
+          committedTreeOid: "d".repeat(40),
+          pushed: true,
+          remoteHeadSha: newHead,
+          prNumber: 78,
+          prUrl: "https://github.com/acme/demo/pull/78",
+          prCreated: true,
+          errorCode: "unknown_outcome",
+          error: "raw disconnect",
+        }),
+    });
+    const createdPrRes = await runShipPublish(
+      { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => (clock += 500) },
+      createdPrUnknownSetup.deps,
+    );
+    expect(createdPrRes).toMatchObject({
+      status: "unknown",
+      errorCode: "unknown_outcome",
+      observed: {
+        headSha: newHead,
+        committed: true,
+        pushed: true,
+        remoteHeadSha: newHead,
+        prNumber: 78,
+        prUrl: "https://github.com/acme/demo/pull/78",
+        prCreated: true,
+      },
+    });
+
+    // 4. S10 + S13: Unverified remoteHeadSha (null or mismatch), spoofed PR, or unpushed PR drops observed cleanly
+    for (const badObs of [
+      {
+        pushed: true,
+        remoteHeadSha: null,
+        prCreated: false,
+        prNumber: null,
+        prUrl: null,
+      },
+      {
+        pushed: true,
+        remoteHeadSha: "9".repeat(40),
+        prCreated: false,
+        prNumber: null,
+        prUrl: null,
+      },
+      {
+        pushed: false,
+        remoteHeadSha: null,
+        prCreated: true,
+        prNumber: 88,
+        prUrl: "https://github.com/acme/demo/pull/88",
+      },
+      {
+        pushed: true,
+        remoteHeadSha: newHead,
+        prCreated: false,
+        prNumber: 88,
+        prUrl: null,
+      },
+      {
+        pushed: true,
+        remoteHeadSha: newHead,
+        prCreated: true,
+        prNumber: 88,
+        prUrl: "https://evil.example/acme/demo/pull/88",
+      },
+    ]) {
+      const badSetup = makeDeps(store, {
+        publishChanges: async () =>
+          defaultPublishOutput({
+            ok: false,
+            branch: "feat/demo",
+            headSha: newHead,
+            observedHeadSha: null,
+            committed: true,
+            committedTreeOid: "d".repeat(40),
+            errorCode: "unknown_outcome",
+            error: "raw",
+            ...badObs,
+          }),
+      });
+      const badRes = await runShipPublish(
+        { hostId: "host_1", root: "/tmp/repo", confirm: true, nowMs: () => (clock += 500) },
+        badSetup.deps,
+      );
+      expect(badRes).toMatchObject({
+        status: "unknown",
+        errorCode: "unknown_outcome",
+      });
+      expect("observed" in badRes ? badRes.observed : undefined).toBeUndefined();
+      const badAudit = store.listAudit({ limit: 1 })[0]!;
+      expect(badAudit.detailJson).not.toContain("evil.example");
+      expect(badAudit.detailJson).not.toContain("88");
+      expect(badAudit.detailJson).not.toContain(`"pushed":true`);
+    }
   });
 });

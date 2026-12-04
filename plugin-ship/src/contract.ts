@@ -14,6 +14,27 @@ export type ApprovalsMode = z.infer<typeof approvalsModeSchema>;
 export const repoSlugSchema = z.string().regex(/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/u, "Must be owner/repo");
 export const gitOidSchema = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u, "Must be a 40- or 64-char hex git OID");
 
+export const PUBLISH_ERROR_CODES = [
+  "pin_drift",
+  "head_mismatch",
+  "branch_mismatch",
+  "remote_mismatch",
+  "fingerprint_mismatch",
+  "tree_oid_mismatch",
+  "commit_delta_mismatch",
+  "git_stage_failed",
+  "git_commit_failed",
+  "git_push_failed",
+  "pr_create_failed",
+  "transport_disconnected",
+  "timeout",
+  "mutation_failed",
+  "unknown_outcome",
+] as const;
+
+export const publishErrorCodeSchema = z.enum(PUBLISH_ERROR_CODES);
+export type PublishErrorCode = z.infer<typeof publishErrorCodeSchema>;
+
 export const repoMetaSchema = z
   .object({
     slug: z.string(),
@@ -138,6 +159,50 @@ export const inspectPublishContextOutputSchema = z
   })
   .strict();
 
+export const publishChangesInputSchema = z
+  .object({
+    root: z.string().min(1).max(4096),
+    remote: z.string().min(1).max(512),
+    expectedRemoteUrl: z.string().min(1).max(2048),
+    repoSlug: repoSlugSchema,
+    expectedCurrentBranch: z.string().min(1).max(512),
+    targetBranch: z.string().min(1).max(512),
+    createBranch: z.boolean(),
+    baseBranch: z.string().min(1).max(512),
+    expectedBaseSha: gitOidSchema,
+    filesToStage: z.array(z.string().min(1).max(4096)).max(50_000),
+    expectedCommitPaths: z.array(z.string().min(1).max(4096)).max(50_000),
+    expectedTreeOid: gitOidSchema.nullable(),
+    expectedIndexTreeOid: gitOidSchema,
+    expectedFileFingerprints: safeStringRecordSchema,
+    expectedPins: safeStringRecordSchema,
+    commitMessage: z.string().max(8_000),
+    prTitle: z.string().min(1).max(500),
+    prBody: z.string().min(1).max(20_000),
+    draft: z.boolean(),
+    createPr: z.boolean(),
+    expectedHeadSha: gitOidSchema,
+  })
+  .strict();
+
+export const publishChangesOutputSchema = z
+  .object({
+    ok: z.boolean(),
+    branch: z.string(),
+    headSha: gitOidSchema.nullable(),
+    observedHeadSha: gitOidSchema.nullable(),
+    committed: z.boolean(),
+    committedTreeOid: gitOidSchema.nullable(),
+    pushed: z.boolean(),
+    remoteHeadSha: gitOidSchema.nullable(),
+    prNumber: z.number().int().positive().nullable(),
+    prUrl: z.string().nullable(),
+    prCreated: z.boolean(),
+    errorCode: publishErrorCodeSchema.nullable().optional(),
+    error: z.string().nullable(),
+  })
+  .strict();
+
 export const hostContract = defineRpcContract({
   inspectCheckout: {
     experimental_retryable: true,
@@ -148,6 +213,10 @@ export const hostContract = defineRpcContract({
     experimental_retryable: true,
     input: inspectPublishContextInputSchema,
     output: inspectPublishContextOutputSchema,
+  },
+  publishChanges: {
+    input: publishChangesInputSchema,
+    output: publishChangesOutputSchema,
   },
   computePins: {
     experimental_retryable: true,

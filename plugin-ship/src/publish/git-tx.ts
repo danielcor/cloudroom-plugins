@@ -159,6 +159,7 @@ export type AtomicLockedPublishResult =
         | "stage_failed"
         | "commit_delta_mismatch"
         | "candidate_mismatch"
+        | "candidate_rejected"
         | "commit_failed"
         | "object_sync"
         | "head_mismatch"
@@ -510,7 +511,11 @@ export async function fsyncObjectDirs(
       },
     );
   } finally {
-    rmSync(tempIdxDir, { recursive: true, force: true });
+    try {
+      rmSync(tempIdxDir, { recursive: true, force: true });
+    } catch {
+      // Best-effort scratch cleanup.
+    }
   }
   if (diffRes.errorCode !== undefined || diffRes.code !== 0) {
     throw new Error(diffRes.stderr.trim() || "git diff-tree failed while syncing object directories.");
@@ -625,9 +630,10 @@ export async function readFrozenIndexFileTree(
   const verErr = await assertSupportedGitVersion(repoDir, envs);
   if (verErr) return { ok: false, stderr: verErr.stderr };
 
-  const tempObjDir = mkdtempSync(join(tmpdir(), "ship-frozen-obj-"));
+  let tempObjDir: string | null = null;
   let scratch: Awaited<ReturnType<typeof createScratchGitDir>> | null = null;
   try {
+    tempObjDir = mkdtempSync(join(tmpdir(), "ship-frozen-obj-"));
     scratch = await createScratchGitDir(repoDir, gitDir, commonDir, headSha, envs, {
       copyIndexPreservingMtime: true,
       indexSourcePath: sourceIndexPath,
@@ -661,7 +667,13 @@ export async function readFrozenIndexFileTree(
     if (scratch) {
       await scratch.cleanup().catch(() => {});
     }
-    rmSync(tempObjDir, { recursive: true, force: true });
+    if (tempObjDir) {
+      try {
+        rmSync(tempObjDir, { recursive: true, force: true });
+      } catch {
+        // Best-effort scratch cleanup.
+      }
+    }
   }
 }
 
@@ -2972,6 +2984,9 @@ export async function runAtomicLockedPublishTransaction(opts: {
   execCommitTree?: (args: readonly string[], stdin: string) => Promise<ExecResult>;
   checkProcessHoldsOpenInode?: (pid: number, dev: number, ino: number) => boolean | null;
   onBeforePopulateIndexLock?: (ctx: { disposableIdxPath: string }) => void;
+  onBeforeCommit?: (ctx: {
+    candidateTreeOid: string;
+  }) => Promise<{ ok: true } | { ok: false; stderr: string }>;
   onAfterIndexLockAcquired?: () => void;
   onBeforeFinishRenameCommit?: () => void;
   onPrepared?: (ctx: {
@@ -3119,25 +3134,38 @@ export async function runAtomicLockedPublishTransaction(opts: {
       liveIndexPath,
       envs,
     );
-    if (!preStageFrozen.ok || preStageFrozen.treeOid !== opts.expectedIndexTreeOid) {
+    if (!preStageFrozen.ok) {
+      return {
+        ok: false,
+        stage: "stage_failed",
+        stderr: preStageFrozen.stderr,
+      };
+    }
+    if (preStageFrozen.treeOid !== opts.expectedIndexTreeOid) {
       return {
         ok: false,
         stage: "pre_stage_index_drift",
-        ...(preStageFrozen.ok ? { observedIndexTree: preStageFrozen.treeOid } : {}),
-        stderr: preStageFrozen.ok
-          ? `Pre-stage live index drifted: expected ${opts.expectedIndexTreeOid}, got ${preStageFrozen.treeOid}`
-          : preStageFrozen.stderr,
+        observedIndexTree: preStageFrozen.treeOid,
+        stderr: `Pre-stage live index drifted: expected ${opts.expectedIndexTreeOid}, got ${preStageFrozen.treeOid}`,
       };
     }
 
-    if (opts.expectedTreeOid === null) {
-      tempObjDir = mkdtempSync(join(tmpdir(), "ship-empty-stage-obj-"));
+    try {
+      if (opts.expectedTreeOid === null) {
+        tempObjDir = mkdtempSync(join(tmpdir(), "ship-empty-stage-obj-"));
+      }
+      scratch = await createScratchGitDir(opts.repoDir, gitDir, commonDir, opts.expectedHeadSha, envs, {
+        copyIndexPreservingMtime: true,
+        indexSourcePath: liveIndexPath,
+        ...(tempObjDir ? { tempObjectDir: tempObjDir } : {}),
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        stage: "stage_failed",
+        stderr: err instanceof Error ? err.message : String(err),
+      };
     }
-    scratch = await createScratchGitDir(opts.repoDir, gitDir, commonDir, opts.expectedHeadSha, envs, {
-      copyIndexPreservingMtime: true,
-      indexSourcePath: liveIndexPath,
-      ...(tempObjDir ? { tempObjectDir: tempObjDir } : {}),
-    });
     const disposableIdxPath = join(scratch.scratchDir, "index");
 
     let postAddMtimeSec = Number.POSITIVE_INFINITY;
@@ -3294,6 +3322,17 @@ export async function runAtomicLockedPublishTransaction(opts: {
         stage: "candidate_mismatch",
         stderr: `Candidate index tree mismatch: got ${candTree || "none"}, expected ${expectedTargetTree}`,
       };
+    }
+
+    if (opts.onBeforeCommit) {
+      const preCommitCheck = await opts.onBeforeCommit({ candidateTreeOid: candTree });
+      if (!preCommitCheck.ok) {
+        return {
+          ok: false,
+          stage: "candidate_rejected",
+          stderr: preCommitCheck.stderr,
+        };
+      }
     }
 
     let hasPreparedIndex = false;
@@ -3749,7 +3788,11 @@ export async function runAtomicLockedPublishTransaction(opts: {
       await scratch.cleanup().catch(() => {});
     }
     if (tempObjDir) {
-      rmSync(tempObjDir, { recursive: true, force: true });
+      try {
+        rmSync(tempObjDir, { recursive: true, force: true });
+      } catch {
+        // Best-effort scratch cleanup; never override transaction outcome.
+      }
     }
     if (ownedPublishLock) {
       releaseCheckoutPublishLock(ownedPublishLock);

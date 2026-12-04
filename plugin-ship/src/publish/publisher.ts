@@ -1,6 +1,6 @@
 import { performance } from "node:perf_hooks";
 import type { PluginInteractionRequest, PluginInteractionResult } from "@get-bb/plugin-sdk";
-import type { CheckoutInspection } from "../contract.js";
+import { PUBLISH_ERROR_CODES, type CheckoutInspection, type PublishErrorCode } from "../contract.js";
 import type { ShipStore } from "../db.js";
 import type { PullRequestSummary, RepoMeta } from "../github/client.js";
 import { stripInvisible } from "../safety/never-edit.js";
@@ -16,27 +16,9 @@ import {
 } from "./preflight.js";
 import { synthesizeCommitMessage, synthesizePrTexts } from "./pr-texts.js";
 
+export { PUBLISH_ERROR_CODES, type PublishErrorCode };
+
 export const CONFIRM_DWELL_MS = 3500;
-
-export const PUBLISH_ERROR_CODES = [
-  "pin_drift",
-  "head_mismatch",
-  "branch_mismatch",
-  "remote_mismatch",
-  "fingerprint_mismatch",
-  "tree_oid_mismatch",
-  "commit_delta_mismatch",
-  "git_stage_failed",
-  "git_commit_failed",
-  "git_push_failed",
-  "pr_create_failed",
-  "transport_disconnected",
-  "timeout",
-  "mutation_failed",
-  "unknown_outcome",
-] as const;
-
-export type PublishErrorCode = (typeof PUBLISH_ERROR_CODES)[number];
 
 const PUBLISH_ERROR_MESSAGES: Readonly<Record<PublishErrorCode, string>> = {
   pin_drift: "Checkout safety pins drifted before mutation.",
@@ -147,6 +129,7 @@ export interface PublishChangesInput {
   targetBranch: string;
   createBranch: boolean;
   baseBranch: string;
+  expectedBaseSha: string;
   filesToStage: string[];
   /**
    * Exact set of paths permitted in the created commit delta, verified with
@@ -343,6 +326,16 @@ export interface RunShipPublishOptions {
   monotonicMs?: () => number;
 }
 
+export interface UnknownPublishObservation {
+  headSha: string | null;
+  committed: boolean;
+  pushed: boolean;
+  remoteHeadSha: string | null;
+  prNumber: number | null;
+  prUrl: string | null;
+  prCreated: boolean;
+}
+
 export type ShipPublishResult =
   | { status: "blocked"; preflight: PreflightResult }
   | {
@@ -364,7 +357,13 @@ export type ShipPublishResult =
     }
   | { status: "cancelled"; preflight: PreflightResult; reason: string }
   | { status: "rejected"; preflight: PreflightResult; reason: string }
-  | { status: "unknown"; preflight: PreflightResult; errorCode: PublishErrorCode; reason: string }
+  | {
+      status: "unknown";
+      preflight: PreflightResult;
+      errorCode: PublishErrorCode;
+      reason: string;
+      observed?: UnknownPublishObservation;
+    }
   | { status: "failed"; preflight: PreflightResult; publish: PublishChangesOutput }
   | { status: "published"; preflight: PreflightResult; publish: PublishChangesOutput };
 
@@ -513,7 +512,7 @@ function classifyThrownMutationError(err: unknown): PublishErrorCode {
 
 type ValidatedPublishProjection =
   | { kind: "malformed" }
-  | { kind: "unknown"; errorCode: PublishErrorCode }
+  | { kind: "unknown"; errorCode: PublishErrorCode; observed?: UnknownPublishObservation }
   | { kind: "terminal"; publish: PublishChangesOutput; errorCode: PublishErrorCode | null };
 
 function parseOptionalGitOid(
@@ -717,9 +716,6 @@ function validateAndProjectPublishOutput(raw: unknown, plan: PublishPlan): Valid
 
   const errorCode = resolveAllowedErrorCode(rawErrorCode, "mutation_failed");
   const errorPhase = PUBLISH_ERROR_PHASES[errorCode];
-  if (errorPhase === "unknown") {
-    return { kind: "unknown", errorCode };
-  }
 
   if (errorPhase === "pre_commit") {
     if (props.committed || props.pushed || props.prCreated) {
@@ -746,6 +742,10 @@ function validateAndProjectPublishOutput(raw: unknown, plan: PublishPlan): Valid
     }
   } else if (errorPhase === "pr_create") {
     if (props.prCreated || (!props.pushed && !remoteTipVerifiedAtMutation)) {
+      return { kind: "malformed" };
+    }
+  } else if (errorPhase === "unknown") {
+    if (props.pushed && (headSha === null || remoteHeadSha !== headSha)) {
       return { kind: "malformed" };
     }
   }
@@ -796,7 +796,19 @@ function validateAndProjectPublishOutput(raw: unknown, plan: PublishPlan): Valid
     failedPrNumber = rawPrNumber;
     failedPrUrl = buildCanonicalPrUrl(plan.repoSlug, rawPrNumber);
   } else if (expectsCreatePr) {
-    if (rawPrNumber !== null || props.prUrl !== null) {
+    if (errorPhase === "unknown" && (rawPrNumber !== null || props.prUrl !== null)) {
+      if (
+        !props.pushed ||
+        headSha === null ||
+        remoteHeadSha !== headSha ||
+        rawPrNumber === null ||
+        canonicalPrUrl === null
+      ) {
+        return { kind: "malformed" };
+      }
+      failedPrNumber = rawPrNumber;
+      failedPrUrl = canonicalPrUrl;
+    } else if (rawPrNumber !== null || props.prUrl !== null) {
       return { kind: "malformed" };
     }
   } else {
@@ -812,6 +824,22 @@ function validateAndProjectPublishOutput(raw: unknown, plan: PublishPlan): Valid
       failedPrUrl = prUrlCheck.canonicalUrl;
     }
     failedPrNumber = rawPrNumber;
+  }
+
+  if (errorPhase === "unknown") {
+    return {
+      kind: "unknown",
+      errorCode,
+      observed: {
+        headSha,
+        committed: props.committed,
+        pushed: props.pushed,
+        remoteHeadSha,
+        prNumber: failedPrNumber,
+        prUrl: failedPrUrl,
+        prCreated: props.prCreated,
+      },
+    };
   }
 
   return {
@@ -927,6 +955,28 @@ export async function runShipPublish(
   const plan = preflight.plan;
   if (ctx.inspectedBaseBranch !== plan.baseBranch) {
     const reason = `Inspected base branch "${ctx.inspectedBaseBranch}" does not match resolved base branch "${plan.baseBranch}".`;
+    deps.store.appendAudit({
+      ts: nowMs(),
+      actor,
+      action: "publish.base_mismatch",
+      outcome: "rejected",
+      detail: {
+        repo: plan.repoSlug,
+        branch: plan.targetBranch,
+        inspectedBaseBranch: ctx.inspectedBaseBranch,
+        expectedBaseBranch: plan.baseBranch,
+      },
+    });
+    return { status: "rejected", preflight, reason };
+  }
+
+  const expectedBaseSha = ctx.inspectedBaseSha;
+  if (
+    typeof expectedBaseSha !== "string" ||
+    !GIT_OID_RE.test(expectedBaseSha) ||
+    expectedBaseSha.length !== plan.expectedHeadSha.length
+  ) {
+    const reason = `Inspected remote base commit OID for "${plan.baseBranch}" is missing or invalid.`;
     deps.store.appendAudit({
       ts: nowMs(),
       actor,
@@ -1261,7 +1311,10 @@ export async function runShipPublish(
     return { status: "rejected", preflight, reason };
   }
 
-  const recordUnknownOutcome = (errorCode: PublishErrorCode): ShipPublishResult => {
+  const recordUnknownOutcome = (
+    errorCode: PublishErrorCode,
+    observed?: UnknownPublishObservation,
+  ): ShipPublishResult => {
     const reason = PUBLISH_ERROR_MESSAGES[errorCode];
     deps.store.appendAudit({
       ts: nowMs(),
@@ -1272,11 +1325,28 @@ export async function runShipPublish(
         repo: plan.repoSlug,
         branch: plan.targetBranch,
         expectedHeadSha: plan.expectedHeadSha,
+        ...(observed
+          ? {
+              ...(observed.headSha !== null ? { headSha: observed.headSha } : {}),
+              committed: observed.committed,
+              pushed: observed.pushed,
+              ...(observed.remoteHeadSha !== null ? { remoteHeadSha: observed.remoteHeadSha } : {}),
+              ...(observed.prNumber !== null ? { prNumber: observed.prNumber } : {}),
+              ...(observed.prUrl !== null ? { prUrl: observed.prUrl } : {}),
+              prCreated: observed.prCreated,
+            }
+          : {}),
         errorCode,
         error: reason,
       },
     });
-    return { status: "unknown", preflight, errorCode, reason };
+    return {
+      status: "unknown",
+      preflight,
+      errorCode,
+      reason,
+      ...(observed ? { observed } : {}),
+    };
   };
 
   let rawPublish: PublishChangesOutput;
@@ -1290,6 +1360,7 @@ export async function runShipPublish(
       targetBranch: plan.targetBranch,
       createBranch: plan.createBranch,
       baseBranch: plan.baseBranch,
+      expectedBaseSha,
       filesToStage: [...plan.filesToStage],
       expectedCommitPaths: [...plan.expectedCommitPaths],
       expectedTreeOid: plan.expectedTreeOid,
@@ -1317,7 +1388,7 @@ export async function runShipPublish(
     return recordUnknownOutcome("unknown_outcome");
   }
   if (projected.kind === "unknown") {
-    return recordUnknownOutcome(projected.errorCode);
+    return recordUnknownOutcome(projected.errorCode, projected.observed);
   }
 
   const { publish, errorCode: publishErrorCode } = projected;

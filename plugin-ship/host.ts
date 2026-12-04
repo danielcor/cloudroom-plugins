@@ -28,8 +28,9 @@ import { collectLocalSecrets, findLocalSecretMatch } from "./src/safety/local-se
 import { checkGitDirPlain, checkMergeSafe } from "./src/safety/merge-guard.js";
 import { computeCheckoutPins, diffPins } from "./src/safety/pins.js";
 import { inspectPublishContextAt } from "./src/publish/host-inspect.js";
+import { publishChangesAt, recoverPendingPublishAt } from "./src/publish/host-publish.js";
 
-export { inspectPublishContextAt };
+export { inspectPublishContextAt, publishChangesAt, recoverPendingPublishAt };
 
 const MAX_SUBMODULE_DEPTH = 8;
 const MAX_GITFILE_BYTES = 8192;
@@ -628,7 +629,7 @@ function parseRemotes(stdout: string): CheckoutInspection["remotes"] {
   return out;
 }
 
-async function detectInProgressOp(gitDir: string): Promise<string | null> {
+export async function detectInProgressOp(gitDir: string): Promise<string | null> {
   const ops: readonly { marker: string; label: string }[] = [
     { marker: "MERGE_HEAD", label: "merge" },
     { marker: "REBASE_HEAD", label: "rebase" },
@@ -974,6 +975,7 @@ export default experimental_defineHostEntry({
   handlers: {
     inspectCheckout: async ({ root }) => inspectCheckoutAt(root),
     inspectPublishContext: async (input) => inspectPublishContextAt(input),
+    publishChanges: async (input) => publishChangesAt(input),
     computePins: async ({ root }) => {
       const topRoot = await resolveWorktreeRoot(root);
       const snap = await computeCheckoutPins(topRoot);
