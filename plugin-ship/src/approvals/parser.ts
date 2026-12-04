@@ -204,6 +204,11 @@ function assertCleanSourceTokens(
       if (tok.type === "error") {
         throw new Error(formatYamlError(label, "has invalid YAML", raw, tok.message, tok.offset));
       }
+      if (tok.type === "flow-error-end") {
+        throw new Error(
+          formatYamlError(label, "has invalid YAML", raw, "Unexpected end of flow collection.", tok.offset),
+        );
+      }
       throw new Error(`${label} contains disallowed YAML token (${tok.type}).`);
     }
   }
@@ -280,7 +285,15 @@ function parseStrictYamlMapping(raw: string, label: string, maxBytes: number): u
         throw new Error(`${label} must not contain YAML aliases.`);
       }
       if (tt === "flow-error-end") {
-        throw new Error(`${label} has invalid YAML flow syntax.`);
+        throw new Error(
+          formatYamlError(
+            label,
+            "has invalid YAML",
+            raw,
+            "Unexpected end of flow collection.",
+            parser.offset,
+          ),
+        );
       }
       if (
         tt === "flow-map-start" ||

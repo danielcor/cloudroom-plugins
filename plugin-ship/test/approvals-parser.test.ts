@@ -426,6 +426,9 @@ fail_closed: no
     expect(() =>
       parseApprovalsPolicy("version: 1\nrules:\n  - id: a\n   bad: 1\n"),
     ).toThrow(/at line \d+, column \d+:/);
+    expect(() =>
+      parseApprovalsPolicy("version: 1\nrules:\n  - id: {a: 1\naction: comment\n"),
+    ).toThrow(/at line 4, column 1:.*flow collection/i);
 
     // Byte size caps
     const hugePolicy = `version: 1\nstatus_context: "ok"\nrules: []\n#${"a".repeat(MAX_APPROVALS_POLICY_BYTES)}`;
