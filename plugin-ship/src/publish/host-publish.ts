@@ -66,6 +66,7 @@ const MAX_ATTRIBUTE_SCAN_BYTES = 256 * 1024;
 const MAX_LFS_POINTER_BYTES = 1024;
 const MAX_ATTR_SOURCE_COMMITS = 64;
 const MAX_TOUCHED_ATTR_PATHS = 200;
+const MAX_ATTR_LOOKUP_ENTRIES = 20_000;
 const MAX_OUTGOING_LFS_BLOBS = 2000;
 const DIFF_SCAN_MAX_BUFFER = 10 * 1024 * 1024;
 const STRICT_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
@@ -183,7 +184,8 @@ export function hasConfiguredPrePushHook(entries: readonly ValidatedConfigEntry[
 
 /** Determine whether active (non-comment) `.gitattributes` declarations set an exact `filter=lfs` attribute. */
 export function hasActiveLfsFilterAttribute(text: string): boolean {
-  for (const rawLine of text.split(/\r?\n/u)) {
+  const content = text.startsWith("\uFEFF") ? text.slice(1) : text;
+  for (const rawLine of content.split(/\r?\n/u)) {
     const line = rawLine.replace(/^[ \t]+/u, "");
     if (line === "" || line.startsWith("#")) {
       continue;
@@ -251,11 +253,15 @@ function hasRelativeWorktreeInclude(entries: readonly ValidatedConfigEntry[]): b
   );
 }
 
+function hasAmbiguousDisabledPrefixHook(entries: readonly ValidatedConfigEntry[]): boolean {
+  return entries.some((e) => /^hook\.disabled\t.+\.event$/iu.test(e.key));
+}
+
 async function checkGitHookListNoActivePrePush(
   topRoot: string,
   envs: EffectiveGitEnvs,
   gitDirOverride?: string,
-): Promise<{ ok: true } | { ok: false; errorCode: PublishErrorCode; reason: string }> {
+): Promise<{ ok: true; supported: boolean } | { ok: false; errorCode: PublishErrorCode; reason: string }> {
   const locationArgs =
     gitDirOverride !== undefined ? ["--git-dir", gitDirOverride, "--work-tree", topRoot] : ["-C", topRoot];
   const res = await runProcess(
@@ -274,11 +280,11 @@ async function checkGitHookListNoActivePrePush(
   }
   if (res.code === 129) {
     // Git older than `git hook list`: caller falls back to `hasConfiguredPrePushHook` + filesystem check.
-    return { ok: true };
+    return { ok: true, supported: false };
   }
   if (res.code === 1) {
     if ((res.stdoutBuffer?.length ?? 0) === 0 && /no hooks found for event/iu.test(res.stderr)) {
-      return { ok: true };
+      return { ok: true, supported: true };
     }
     return { ok: false, errorCode: "mutation_failed", reason: "Failed to verify configured Git pre-push hooks." };
   }
@@ -302,7 +308,7 @@ async function checkGitHookListNoActivePrePush(
       };
     }
   }
-  return { ok: true };
+  return { ok: true, supported: true };
 }
 
 function decodeStrictUtf8NoNul(buf: Uint8Array): string | null {
@@ -410,9 +416,12 @@ async function verifyTargetBranchEndpointNotRewritten(
   endpointUrl: string,
   envs: EffectiveGitEnvs,
   baseEntries: readonly ValidatedConfigEntry[],
-): Promise<{ ok: true; entries: ValidatedConfigEntry[] } | { ok: false; errorCode: PublishErrorCode; reason: string }> {
-  const scratchDir = await mkdtemp(join(tmpdir(), "ship-branch-url-"));
+): Promise<
+  { ok: true; entries: ValidatedConfigEntry[]; hookListSupported: boolean } | { ok: false; errorCode: PublishErrorCode; reason: string }
+> {
+  let scratchDir: string | null = null;
   try {
+    scratchDir = await mkdtemp(join(tmpdir(), "ship-branch-url-"));
     await writeFile(join(scratchDir, "commondir"), `${commonDir}\n`, "utf8");
     const wtConfigSrc = join(gitDir, "config.worktree");
     if (pathEntryExistsNoFollow(wtConfigSrc)) {
@@ -481,9 +490,17 @@ async function verifyTargetBranchEndpointNotRewritten(
       return hookListRes;
     }
 
-    return endpointRes;
+    return { ok: true, entries: endpointRes.entries, hookListSupported: hookListRes.supported };
+  } catch {
+    return {
+      ok: false,
+      errorCode: "mutation_failed",
+      reason: "Failed to prepare branch-conditional Git configuration probe.",
+    };
   } finally {
-    await rm(scratchDir, { recursive: true, force: true });
+    if (scratchDir !== null) {
+      await rm(scratchDir, { recursive: true, force: true }).catch(() => undefined);
+    }
   }
 }
 
@@ -622,6 +639,9 @@ async function scanObjectOidsForLfsPointers(
       timeoutMs: GIT_TIMEOUT_MS,
     },
   );
+  if (isTimeoutErrorCode(batchCheckRes.errorCode)) {
+    return { ok: false, errorCode: "timeout", reason: "Timed out scanning Git blobs for LFS pointers." };
+  }
   if (batchCheckRes.errorCode !== undefined || batchCheckRes.code !== 0) {
     return { ok: false, errorCode: "mutation_failed", reason: "Failed to inspect outgoing blob sizes for LFS pointer scan." };
   }
@@ -657,6 +677,9 @@ async function scanObjectOidsForLfsPointers(
         timeoutMs: GIT_TIMEOUT_MS,
       },
     );
+    if (isTimeoutErrorCode(batchRes.errorCode)) {
+      return { ok: false, errorCode: "timeout", reason: "Timed out scanning Git blobs for LFS pointers." };
+    }
     if (batchRes.errorCode !== undefined || batchRes.code !== 0) {
       return { ok: false, errorCode: "mutation_failed", reason: "Failed to read outgoing blobs during LFS pointer scan." };
     }
@@ -706,6 +729,9 @@ async function verifyCandidateTreeNoLfsPointers(
       timeoutMs: GIT_TIMEOUT_MS,
     },
   );
+  if (isTimeoutErrorCode(diffRes.errorCode)) {
+    return { ok: false, errorCode: "timeout", reason: "Timed out inspecting candidate tree blobs for LFS pointers." };
+  }
   if (diffRes.errorCode !== undefined || diffRes.code !== 0) {
     return { ok: false, errorCode: "mutation_failed", reason: "Failed to inspect candidate tree blobs for LFS pointers." };
   }
@@ -747,6 +773,78 @@ async function verifyCandidateTreeNoLfsPointers(
     }
   }
   return scanObjectOidsForLfsPointers(topRoot, [...blobOids], envs);
+}
+
+function parseGitLogRawAddedModifiedByCommit(
+  buf: Buffer,
+): { ok: true; pathsByCommit: Map<string, Set<string>> } | { ok: false } {
+  const pathsByCommit = new Map<string, Set<string>>();
+  if (buf.length === 0) {
+    return { ok: true, pathsByCommit };
+  }
+  if (buf[buf.length - 1] !== 0) {
+    return { ok: false };
+  }
+  const slices: Buffer[] = [];
+  let start = 0;
+  for (let i = 0; i < buf.length; i++) {
+    if (buf[i] !== 0) continue;
+    slices.push(buf.subarray(start, i));
+    start = i + 1;
+  }
+
+  let currentCommitOid: string | null = null;
+  for (let idx = 0; idx < slices.length; ) {
+    const tokBuf = slices[idx]!;
+    if (tokBuf.length === 0) {
+      currentCommitOid = null;
+      idx += 1;
+      continue;
+    }
+    const meta = decodeStrictUtf8NoNul(tokBuf);
+    if (meta === null) {
+      return { ok: false };
+    }
+    if (currentCommitOid === null) {
+      const m = /^([0-9a-f]{40}|[0-9a-f]{64})\n:(\d{6}) (\d{6}) [0-9a-f]+ [0-9a-f]+ [A-Z]\d*$/u.exec(meta);
+      if (!m) {
+        return { ok: false };
+      }
+      currentCommitOid = m[1]!;
+    } else if (!/^:(\d{6}) (\d{6}) [0-9a-f]+ [0-9a-f]+ [A-Z]\d*$/u.test(meta)) {
+      return { ok: false };
+    }
+    if (idx + 1 >= slices.length) {
+      return { ok: false };
+    }
+    const relPath = decodeStrictUtf8NoNul(slices[idx + 1]!);
+    if (relPath === null || relPath.length === 0) {
+      return { ok: false };
+    }
+    let set = pathsByCommit.get(currentCommitOid);
+    if (!set) {
+      set = new Set<string>();
+      pathsByCommit.set(currentCommitOid, set);
+    }
+    set.add(relPath);
+    idx += 2;
+  }
+  return { ok: true, pathsByCommit };
+}
+
+function splitNulTerminatedStrictUtf8(buf: Buffer): string[] | null {
+  if (buf.length === 0) return [];
+  if (buf[buf.length - 1] !== 0) return null;
+  const out: string[] = [];
+  let start = 0;
+  for (let i = 0; i < buf.length; i++) {
+    if (buf[i] !== 0) continue;
+    const decoded = decodeStrictUtf8NoNul(buf.subarray(start, i));
+    if (decoded === null) return null;
+    out.push(decoded);
+    start = i + 1;
+  }
+  return out;
 }
 
 async function verifyNoOutgoingLfsObjectsOrPointers(opts: {
@@ -794,7 +892,7 @@ async function verifyNoOutgoingLfsObjectsOrPointers(opts: {
 
     const touchedAttrPaths = [
       ...new Set(decodedPaths.paths.filter((p) => p === ".gitattributes" || p.endsWith("/.gitattributes"))),
-    ];
+    ].sort();
     if (touchedAttrPaths.length > MAX_TOUCHED_ATTR_PATHS) {
       return {
         ok: false,
@@ -803,59 +901,131 @@ async function verifyNoOutgoingLfsObjectsOrPointers(opts: {
       };
     }
     if (touchedAttrPaths.length > 0) {
-      const attrLogRes = await runProcess(
+      const rawLogRes = await runProcess(
         "git",
         [
           ...SAFE_GIT_FLAGS,
           "-C",
           opts.topRoot,
           "log",
-          "--full-history",
+          "-z",
           "-m",
           "--root",
-          "--format=%H %P",
+          "--no-renames",
+          "--diff-filter=AMTC",
+          "--raw",
+          "--format=format:%H",
           "--end-of-options",
           `${opts.expectedBaseSha}..${opts.expectedHeadSha}`,
-          "--",
-          ...touchedAttrPaths,
         ],
-        { cwd: opts.topRoot, env: opts.envs.childEnv, maxBuffer: DIFF_SCAN_MAX_BUFFER, timeoutMs: GIT_TIMEOUT_MS },
+        { cwd: opts.topRoot, env: opts.envs.childEnv, binary: true, maxBuffer: DIFF_SCAN_MAX_BUFFER, timeoutMs: GIT_TIMEOUT_MS },
       );
-      if (attrLogRes.errorCode !== undefined || attrLogRes.code !== 0) {
+      if (rawLogRes.errorCode !== undefined || rawLogRes.code !== 0) {
         return {
           ok: false,
           errorCode: "mutation_failed",
-          reason: "Failed to enumerate attribute-changing commits for LFS verification.",
+          reason: "Failed to enumerate outgoing paths by commit for LFS verification.",
         };
       }
-      const sourceOids = new Set<string>();
-      for (const line of attrLogRes.stdout.split(/\r?\n/u)) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        for (const tok of trimmed.split(/\s+/u)) {
-          if (!OID_RE.test(tok)) {
-            return {
-              ok: false,
-              errorCode: "mutation_failed",
-              reason: "Malformed commit OID while inspecting LFS attributes.",
-            };
-          }
-          if (tok !== opts.expectedHeadSha) {
-            sourceOids.add(tok);
+      const parsedRaw = parseGitLogRawAddedModifiedByCommit(rawLogRes.stdoutBuffer ?? Buffer.alloc(0));
+      if (!parsedRaw.ok) {
+        return {
+          ok: false,
+          errorCode: "mutation_failed",
+          reason: "Malformed commit diff output while verifying historical LFS attributes.",
+        };
+      }
+      const commitsWithPaths = [...parsedRaw.pathsByCommit.keys()];
+      if (commitsWithPaths.length > 0) {
+        const expectedLookups = commitsWithPaths.length * touchedAttrPaths.length;
+        if (expectedLookups > MAX_ATTR_LOOKUP_ENTRIES) {
+          return {
+            ok: false,
+            errorCode: "mutation_failed",
+            reason: "Historical LFS attribute inspection exceeds bounded verification limit.",
+          };
+        }
+        const specs: string[] = [];
+        for (const commitOid of commitsWithPaths) {
+          for (const attrPath of touchedAttrPaths) {
+            specs.push(`${commitOid}:${attrPath}`);
           }
         }
-      }
-      if (sourceOids.size > MAX_ATTR_SOURCE_COMMITS) {
-        return {
-          ok: false,
-          errorCode: "mutation_failed",
-          reason: "Outgoing attribute-change commit count exceeds bounded LFS verification limit.",
-        };
-      }
-      const pathsList = [...stagedAndCommittedPaths];
-      for (const sourceOid of sourceOids) {
-        const attrRes = await checkPathsFilterAttrNotLfs(opts.topRoot, pathsList, opts.envs, [`--source=${sourceOid}`]);
-        if (!attrRes.ok) return attrRes;
+        const batchCheckRes = await runProcess(
+          "git",
+          [...SAFE_GIT_FLAGS, "-C", opts.topRoot, "cat-file", "-Z", "--batch-check=%(objectname) %(objecttype)"],
+          {
+            cwd: opts.topRoot,
+            env: opts.envs.childEnv,
+            stdin: `${specs.join("\0")}\0`,
+            binary: true,
+            maxBuffer: DIFF_SCAN_MAX_BUFFER,
+            timeoutMs: GIT_TIMEOUT_MS,
+          },
+        );
+        if (batchCheckRes.errorCode !== undefined || batchCheckRes.code !== 0) {
+          return {
+            ok: false,
+            errorCode: "mutation_failed",
+            reason: "Failed to inspect historical attribute snapshots for LFS verification.",
+          };
+        }
+        const records = splitNulTerminatedStrictUtf8(batchCheckRes.stdoutBuffer ?? Buffer.alloc(0));
+        if (!records || records.length !== expectedLookups) {
+          return {
+            ok: false,
+            errorCode: "mutation_failed",
+            reason: "Unexpected response while inspecting historical attribute snapshots.",
+          };
+        }
+
+        const groupsByAttrState = new Map<string, { sourceOid: string; paths: Set<string> }>();
+        let recIdx = 0;
+        for (const commitOid of commitsWithPaths) {
+          const stateTokens: string[] = [];
+          for (const attrPath of touchedAttrPaths) {
+            const rec = records[recIdx++]!;
+            if (rec === `${commitOid}:${attrPath} missing`) {
+              stateTokens.push("missing");
+            } else {
+              const m = /^([0-9a-f]+) blob$/u.exec(rec);
+              if (!m || !OID_RE.test(m[1]!)) {
+                return {
+                  ok: false,
+                  errorCode: "mutation_failed",
+                  reason: "Unsupported or malformed attribute entry in historical commit.",
+                };
+              }
+              stateTokens.push(m[1]!);
+            }
+          }
+          const stateKey = stateTokens.join("\0");
+          let group = groupsByAttrState.get(stateKey);
+          if (!group) {
+            group = { sourceOid: commitOid, paths: new Set<string>() };
+            groupsByAttrState.set(stateKey, group);
+          }
+          for (const p of parsedRaw.pathsByCommit.get(commitOid)!) {
+            group.paths.add(p);
+          }
+        }
+
+        if (groupsByAttrState.size > MAX_ATTR_SOURCE_COMMITS) {
+          return {
+            ok: false,
+            errorCode: "mutation_failed",
+            reason: "Outgoing attribute-change commit count exceeds bounded LFS verification limit.",
+          };
+        }
+        for (const group of groupsByAttrState.values()) {
+          const attrRes = await checkPathsFilterAttrNotLfs(
+            opts.topRoot,
+            [...group.paths],
+            opts.envs,
+            [`--source=${group.sourceOid}`],
+          );
+          if (!attrRes.ok) return attrRes;
+        }
       }
     }
 
@@ -898,6 +1068,7 @@ async function verifyNoLfsStaticAndHooks(opts: {
   envs: EffectiveGitEnvs;
   baseEntries: readonly ValidatedConfigEntry[];
   branchEntries: readonly ValidatedConfigEntry[] | null;
+  branchHookListSupported: boolean;
 }): Promise<{ ok: true } | { ok: false; errorCode: PublishErrorCode; reason: string }> {
   if (pathEntryExistsNoFollow(join(opts.commonDir, "lfs"))) {
     return {
@@ -939,14 +1110,25 @@ async function verifyNoLfsStaticAndHooks(opts: {
     }
   }
 
-  const hookListRes = await checkGitHookListNoActivePrePush(opts.topRoot, opts.envs);
-  if (!hookListRes.ok) {
-    return hookListRes;
+  const baseHookListRes = await checkGitHookListNoActivePrePush(opts.topRoot, opts.envs);
+  if (!baseHookListRes.ok) {
+    return baseHookListRes;
   }
 
   if (
-    hasConfiguredPrePushHook(opts.baseEntries) ||
-    (opts.branchEntries !== null && hasConfiguredPrePushHook(opts.branchEntries))
+    hasAmbiguousDisabledPrefixHook(opts.baseEntries) ||
+    (opts.branchEntries !== null && hasAmbiguousDisabledPrefixHook(opts.branchEntries))
+  ) {
+    return {
+      ok: false,
+      errorCode: "mutation_failed",
+      reason: "Ambiguous configured Git pre-push hook name detected; isolated publish refuses to bypass or execute checkout hooks.",
+    };
+  }
+
+  if (
+    (!baseHookListRes.supported && hasConfiguredPrePushHook(opts.baseEntries)) ||
+    (opts.branchEntries !== null && !opts.branchHookListSupported && hasConfiguredPrePushHook(opts.branchEntries))
   ) {
     return {
       ok: false,
@@ -1043,6 +1225,7 @@ async function validateEndpointConfigAndStaticGuards(opts: {
   }
 
   let branchEntries: readonly ValidatedConfigEntry[] | null = null;
+  let branchHookListSupported = false;
   if (opts.targetBranchForOnBranchCheck !== null && hasOnBranchInclude(validated.entries)) {
     if (hasGitDirInclude(validated.entries) || hasRelativeWorktreeInclude(validated.entries)) {
       return {
@@ -1064,6 +1247,7 @@ async function validateEndpointConfigAndStaticGuards(opts: {
       return branchCheck;
     }
     branchEntries = branchCheck.entries;
+    branchHookListSupported = branchCheck.hookListSupported;
   }
 
   const precheckRes = await verifyNoLfsStaticAndHooks({
@@ -1072,6 +1256,7 @@ async function validateEndpointConfigAndStaticGuards(opts: {
     envs: opts.envs,
     baseEntries: validated.entries,
     branchEntries,
+    branchHookListSupported,
   });
   if (!precheckRes.ok) return precheckRes;
 
@@ -1574,6 +1759,7 @@ export async function publishChangesAt(
     }
 
     // 5. Execute locked disposable staging, candidate LFS blob verification, commit-tree, ref tx, durable journal & index install.
+    let candidateRejection: { errorCode: PublishErrorCode; reason: string } | null = null;
     const txRes = await runAtomicLockedPublishTransaction({
       repoDir: topRoot,
       createBranch: input.createBranch,
@@ -1593,7 +1779,9 @@ export async function publishChangesAt(
         ? {
             onBeforeCommit: async ({ candidateTreeOid }: { candidateTreeOid: string }) => {
               const res = await verifyCandidateTreeNoLfsPointers(topRoot, input.expectedHeadSha, candidateTreeOid, envs);
-              return res.ok ? { ok: true } : { ok: false, stderr: res.reason };
+              if (res.ok) return { ok: true };
+              candidateRejection = { errorCode: res.errorCode, reason: res.reason };
+              return { ok: false, stderr: res.reason };
             },
           }
         : {}),
@@ -1615,10 +1803,11 @@ export async function publishChangesAt(
         });
       }
       if (txRes.stage === "candidate_rejected") {
+        const rejected = candidateRejection as { errorCode: PublishErrorCode; reason: string } | null;
         return makeFailureOutput({
           branch: preCommitBranch,
-          errorCode: "mutation_failed",
-          error: "Git LFS pointer blob detected in staged candidate tree; isolated publish transport does not support Git LFS.",
+          errorCode: rejected?.errorCode ?? "mutation_failed",
+          error: rejected?.reason ?? "Failed to verify staged candidate tree before commit.",
         });
       }
       if (txRes.stage === "commit_delta_mismatch") {
@@ -1692,7 +1881,20 @@ export async function publishChangesAt(
     // `receive-pack` on all remotes (including bare remotes), so `--atomic --force-with-lease` enforces exact
     // base equality at `git push` ref-advertisement time while post-advertisement / mid-`receive-pack` base
     // drift on any standard Git remote is detected by post-push `ls-remote` prior to PR creation.
-    await writeFile(join(transport.transportGitDir, "HEAD"), `${targetOid}\n`, "utf8");
+    try {
+      await writeFile(join(transport.transportGitDir, "HEAD"), `${targetOid}\n`, "utf8");
+    } catch {
+      return makeFailureOutput({
+        branch: input.targetBranch,
+        headSha: targetOid,
+        committed,
+        committedTreeOid,
+        pushed: false,
+        remoteHeadSha: null,
+        errorCode: "git_push_failed",
+        error: "Failed to prepare isolated publish transport HEAD.",
+      });
+    }
 
     const prePushCheckRefs = [`refs/heads/${input.baseBranch}`];
     if (input.createBranch) {
