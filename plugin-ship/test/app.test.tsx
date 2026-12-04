@@ -466,7 +466,7 @@ describe("ship app confirmation UI", () => {
     // Preserves canonical base64url, strict UTF-8, and BOM rejection without false positives.
     for (const safeDotToken of [
       "e30.e30.abcdefghij",
-      "eyJhbGciOiJub25lIn0.gH0.",
+      ["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiKAIn0", "c2lnbmF0dXJlMTIz"].join("."),
       "77u_e30.e30.c2lnbmF0dXJlMTIz",
     ]) {
       fireEvent.change(slot.getByLabelText("PR description"), { target: { value: `Text ${safeDotToken}` } });
