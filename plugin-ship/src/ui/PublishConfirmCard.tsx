@@ -16,12 +16,15 @@ function formatUnknownError(err: unknown): string {
   return "Request failed. Check thread status and try again.";
 }
 
-export function PublishConfirmCard({ interaction, submit, cancel }: PluginPendingInteractionProps) {
+export function PublishConfirmCard(props: PluginPendingInteractionProps) {
+  return <PublishConfirmCardInner key={props.interaction.id} {...props} />;
+}
+
+function PublishConfirmCardInner({ interaction, submit, cancel }: PluginPendingInteractionProps) {
   const baseId = useId();
   const parsed = parsePublishConfirmPayload(interaction.payload);
   const initialPayload = parsed.ok ? parsed.payload : null;
 
-  const [activeInteractionId, setActiveInteractionId] = useState(interaction.id);
   const [prTitle, setPrTitle] = useState(initialPayload?.prTitle ?? "");
   const [prBody, setPrBody] = useState(initialPayload?.prBody ?? "");
   const [commitMessage, setCommitMessage] = useState(initialPayload?.commitMessage ?? "");
@@ -30,23 +33,20 @@ export function PublishConfirmCard({ interaction, submit, cancel }: PluginPendin
   const [pendingAction, setPendingAction] = useState<"submit" | "cancel" | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const actionInFlightRef = useRef(false);
+  const mountedRef = useRef(true);
 
-  if (activeInteractionId !== interaction.id) {
-    setActiveInteractionId(interaction.id);
-    setPrTitle(initialPayload?.prTitle ?? "");
-    setPrBody(initialPayload?.prBody ?? "");
-    setCommitMessage(initialPayload?.commitMessage ?? "");
-    setDraft(initialPayload?.draft ?? false);
-    setRemainingMs(initialPayload?.dwellMs ?? 0);
-    setPendingAction(null);
-    setActionError(null);
-    actionInFlightRef.current = false;
-  }
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
+  const hasPayload = initialPayload !== null;
   const dwellMs = initialPayload?.dwellMs ?? 0;
 
   useEffect(() => {
-    if (!initialPayload || dwellMs <= 0) {
+    if (!hasPayload || dwellMs <= 0) {
       setRemainingMs(0);
       return undefined;
     }
@@ -61,7 +61,7 @@ export function PublishConfirmCard({ interaction, submit, cancel }: PluginPendin
       }
     }, 100);
     return () => clearInterval(timer);
-  }, [interaction.id, dwellMs, Boolean(initialPayload)]);
+  }, [hasPayload, dwellMs]);
 
   const handleCancel = async (): Promise<void> => {
     if (actionInFlightRef.current) return;
@@ -71,10 +71,14 @@ export function PublishConfirmCard({ interaction, submit, cancel }: PluginPendin
     try {
       await cancel();
     } catch (err) {
-      setActionError(formatUnknownError(err));
+      if (mountedRef.current) {
+        setActionError(formatUnknownError(err));
+      }
     } finally {
-      actionInFlightRef.current = false;
-      setPendingAction(null);
+      if (mountedRef.current) {
+        actionInFlightRef.current = false;
+        setPendingAction(null);
+      }
     }
   };
 
@@ -111,7 +115,15 @@ export function PublishConfirmCard({ interaction, submit, cancel }: PluginPendin
 
   const payload = parsed.payload;
   const requiresCommit = payload.expectedCommitPaths.length > 0;
-  const validation = validateConfirmEdits({ prTitle, prBody, commitMessage, draft, requiresCommit });
+  const isExistingPr = payload.existingPrNumber !== null && payload.existingPrUrl !== null;
+  const validation = validateConfirmEdits({
+    prTitle,
+    prBody,
+    commitMessage,
+    draft,
+    requiresCommit,
+    isExistingPr,
+  });
   const fieldErrors = validation.ok ? {} : validation.errors;
 
   const commitPathSet = new Set(payload.expectedCommitPaths);
@@ -137,10 +149,14 @@ export function PublishConfirmCard({ interaction, submit, cancel }: PluginPendin
     try {
       await submit(validation.submission as unknown as Parameters<typeof submit>[0]);
     } catch (err) {
-      setActionError(formatUnknownError(err));
+      if (mountedRef.current) {
+        setActionError(formatUnknownError(err));
+      }
     } finally {
-      actionInFlightRef.current = false;
-      setPendingAction(null);
+      if (mountedRef.current) {
+        actionInFlightRef.current = false;
+        setPendingAction(null);
+      }
     }
   };
 
@@ -172,7 +188,7 @@ export function PublishConfirmCard({ interaction, submit, cancel }: PluginPendin
         <div>
           <dt>Pull request</dt>
           <dd>
-            {payload.existingPrNumber !== null && payload.existingPrUrl !== null ? (
+            {isExistingPr && payload.existingPrUrl !== null ? (
               <UrlLink href={payload.existingPrUrl}>PR #{payload.existingPrNumber}</UrlLink>
             ) : (
               "New pull request"
@@ -182,8 +198,8 @@ export function PublishConfirmCard({ interaction, submit, cancel }: PluginPendin
         <div>
           <dt>Changes</dt>
           <dd>
-            Commit delta: {payload.expectedCommitPaths.length} | Files to stage: {payload.filesToStage.length} | Ahead commits:{" "}
-            {payload.aheadCount}
+            Commit delta: {payload.expectedCommitPaths.length} | Files to stage: {payload.filesToStage.length} | Commits ahead of{" "}
+            {escapeDisplayControlChars(payload.baseBranch)}: {payload.aheadCount}
           </dd>
         </div>
       </dl>
@@ -205,7 +221,7 @@ export function PublishConfirmCard({ interaction, submit, cancel }: PluginPendin
         <div className="ship-confirm-section-label">
           {payload.expectedCommitPaths.length > 0
             ? `Files in commit (${payload.expectedCommitPaths.length})`
-            : `Clean working tree — pushing ${payload.aheadCount} ahead commit(s)`}
+            : `No new commit planned — ${payload.aheadCount} ${payload.aheadCount === 1 ? "commit" : "commits"} ahead of ${escapeDisplayControlChars(payload.baseBranch)}`}
         </div>
         {payload.expectedCommitPaths.length > 0 && (
           <ul className="ship-confirm-files">
@@ -250,62 +266,70 @@ export function PublishConfirmCard({ interaction, submit, cancel }: PluginPendin
           </div>
         )}
 
-        <div className="ship-confirm-field">
-          <div className="ship-confirm-field-head">
-            <label htmlFor={titleFieldId}>PR title</label>
-            <span className="ship-confirm-count">
-              {prTitle.trim().length}/{MAX_PR_TITLE_CHARS}
-            </span>
-          </div>
-          <input
-            id={titleFieldId}
-            type="text"
-            value={prTitle}
-            disabled={pendingAction !== null}
-            aria-invalid={fieldErrors.prTitle !== undefined}
-            aria-describedby={fieldErrors.prTitle ? titleErrId : undefined}
-            onChange={(e) => setPrTitle(e.target.value)}
-          />
-          {fieldErrors.prTitle && (
-            <div id={titleErrId} className="ship-confirm-field-error" role="alert">
-              {fieldErrors.prTitle}
+        {isExistingPr ? (
+          <p className="ship-confirm-existing-note">
+            Updating existing PR #{payload.existingPrNumber} — only commits will be pushed; PR title, description, and draft state will not be modified.
+          </p>
+        ) : (
+          <>
+            <div className="ship-confirm-field">
+              <div className="ship-confirm-field-head">
+                <label htmlFor={titleFieldId}>PR title</label>
+                <span className="ship-confirm-count">
+                  {prTitle.trim().length}/{MAX_PR_TITLE_CHARS}
+                </span>
+              </div>
+              <input
+                id={titleFieldId}
+                type="text"
+                value={prTitle}
+                disabled={pendingAction !== null}
+                aria-invalid={fieldErrors.prTitle !== undefined}
+                aria-describedby={fieldErrors.prTitle ? titleErrId : undefined}
+                onChange={(e) => setPrTitle(e.target.value)}
+              />
+              {fieldErrors.prTitle && (
+                <div id={titleErrId} className="ship-confirm-field-error" role="alert">
+                  {fieldErrors.prTitle}
+                </div>
+              )}
             </div>
-          )}
-        </div>
 
-        <div className="ship-confirm-field">
-          <div className="ship-confirm-field-head">
-            <label htmlFor={bodyFieldId}>PR description</label>
-            <span className="ship-confirm-count">
-              {prBody.trim().length}/{MAX_PR_BODY_CHARS}
-            </span>
-          </div>
-          <textarea
-            id={bodyFieldId}
-            rows={5}
-            value={prBody}
-            disabled={pendingAction !== null}
-            aria-invalid={fieldErrors.prBody !== undefined}
-            aria-describedby={fieldErrors.prBody ? bodyErrId : undefined}
-            onChange={(e) => setPrBody(e.target.value)}
-          />
-          {fieldErrors.prBody && (
-            <div id={bodyErrId} className="ship-confirm-field-error" role="alert">
-              {fieldErrors.prBody}
+            <div className="ship-confirm-field">
+              <div className="ship-confirm-field-head">
+                <label htmlFor={bodyFieldId}>PR description</label>
+                <span className="ship-confirm-count">
+                  {prBody.trim().length}/{MAX_PR_BODY_CHARS}
+                </span>
+              </div>
+              <textarea
+                id={bodyFieldId}
+                rows={5}
+                value={prBody}
+                disabled={pendingAction !== null}
+                aria-invalid={fieldErrors.prBody !== undefined}
+                aria-describedby={fieldErrors.prBody ? bodyErrId : undefined}
+                onChange={(e) => setPrBody(e.target.value)}
+              />
+              {fieldErrors.prBody && (
+                <div id={bodyErrId} className="ship-confirm-field-error" role="alert">
+                  {fieldErrors.prBody}
+                </div>
+              )}
             </div>
-          )}
-        </div>
 
-        <label className="ship-confirm-checkbox" htmlFor={draftFieldId}>
-          <input
-            id={draftFieldId}
-            type="checkbox"
-            checked={draft}
-            disabled={pendingAction !== null}
-            onChange={(e) => setDraft(e.target.checked)}
-          />
-          <span>{payload.existingPrNumber !== null ? "Keep as draft PR" : "Open as draft PR"}</span>
-        </label>
+            <label className="ship-confirm-checkbox" htmlFor={draftFieldId}>
+              <input
+                id={draftFieldId}
+                type="checkbox"
+                checked={draft}
+                disabled={pendingAction !== null}
+                onChange={(e) => setDraft(e.target.checked)}
+              />
+              <span>Open as draft PR</span>
+            </label>
+          </>
+        )}
 
         {actionError && (
           <div className="ship-confirm-alert" role="alert">

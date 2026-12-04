@@ -122,7 +122,7 @@ describe("ship app confirmation UI", () => {
     });
   });
 
-  it("omits commit message when expectedCommitPaths is empty (ahead-commits-only push)", async () => {
+  it("omits commit message when expectedCommitPaths is empty and labels base-relative ahead commits", async () => {
     const app = await loadPluginApp(() => import("../app.js"));
     const registration = app.pendingInteractions[0]!;
     const submit = vi.fn<(val: unknown) => Promise<void>>(async () => undefined);
@@ -135,6 +135,7 @@ describe("ship app confirmation UI", () => {
           expectedCommitPaths: [],
           commitMessage: "",
           aheadCount: 2,
+          baseBranch: "main",
           dwellMs: 0,
         }),
       ),
@@ -143,7 +144,9 @@ describe("ship app confirmation UI", () => {
     });
 
     expect(slot.queryByLabelText("Commit message")).toBeNull();
-    expect(slot.getByText(/Clean working tree — pushing 2 ahead commit\(s\)/i)).toBeTruthy();
+    expect(slot.getByText(/No new commit planned — 2 commits ahead of main/i)).toBeTruthy();
+    expect(slot.container.textContent ?? "").toContain("Commits ahead of main: 2");
+    expect(slot.container.textContent ?? "").not.toContain("Clean working tree");
 
     await act(async () => {
       fireEvent.click(slot.getByRole("button", { name: "Approve & Publish" }));
@@ -156,12 +159,35 @@ describe("ship app confirmation UI", () => {
     });
     const firstArg = submit.mock.calls[0]?.[0] as Record<string, unknown> | undefined;
     expect(firstArg && "commitMessage" in firstArg).toBe(false);
+
+    cleanup();
+
+    const dirtyNoDeltaSlot = renderSlot(registration, {
+      interaction: makeInteraction(
+        makePayload({
+          filesToStage: ["dirty.ts"],
+          expectedCommitPaths: [],
+          commitMessage: "",
+          aheadCount: 1,
+          baseBranch: "release/1.0",
+          dwellMs: 0,
+        }),
+      ),
+      submit,
+      cancel,
+    });
+
+    expect(dirtyNoDeltaSlot.getByText(/No new commit planned — 1 commit ahead of release\/1\.0/i)).toBeTruthy();
+    expect(dirtyNoDeltaSlot.container.textContent ?? "").toContain("Commits ahead of release/1.0: 1");
+    expect(dirtyNoDeltaSlot.container.textContent ?? "").toContain("Also staging (1): dirty.ts");
+    expect(dirtyNoDeltaSlot.container.textContent ?? "").not.toContain("Clean working tree");
   });
 
-  it("renders public badge, warnings, existing PR link, and escapes control/BiDi chars safely", async () => {
+  it("renders public badge, warnings, existing PR link without metadata overrides, and escapes control/BiDi chars safely", async () => {
     const app = await loadPluginApp(() => import("../app.js"));
     const registration = app.pendingInteractions[0]!;
     const openUrl = vi.fn(() => true);
+    const submit = vi.fn<(val: unknown) => Promise<void>>(async () => undefined);
 
     const slot = renderSlot(
       registration,
@@ -178,14 +204,18 @@ describe("ship app confirmation UI", () => {
             dwellMs: 0,
           }),
         ),
-        submit: async () => undefined,
+        submit,
         cancel: async () => undefined,
       },
       { openUrl },
     );
 
     expect(slot.getByText("Public repo")).toBeTruthy();
-    expect(slot.getByLabelText("Keep as draft PR")).toBeTruthy();
+    expect(slot.queryByLabelText("PR title")).toBeNull();
+    expect(slot.queryByLabelText("PR description")).toBeNull();
+    expect(slot.queryByLabelText(/draft PR/i)).toBeNull();
+    expect(slot.getByText(/Updating existing PR #55/i)).toBeTruthy();
+
     const textContent = slot.container.textContent ?? "";
     expect(textContent).toContain("dir/evil\\nline\\x1b[31m\\u202e.ts");
     expect(textContent).toContain("[create_branch\\nwarn]");
@@ -199,9 +229,58 @@ describe("ship app confirmation UI", () => {
       method: "openUrl",
       url: "https://github.com/octocat/hello-world/pull/55",
     });
+
+    await act(async () => {
+      fireEvent.click(slot.getByRole("button", { name: "Approve & Publish" }));
+    });
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(submit).toHaveBeenCalledWith({
+      approved: true,
+      commitMessage: "feat: add confirmation UI",
+    });
+    const arg = submit.mock.calls[0]?.[0] as Record<string, unknown> | undefined;
+    expect(arg && "prTitle" in arg).toBe(false);
+    expect(arg && "prBody" in arg).toBe(false);
+    expect(arg && "draft" in arg).toBe(false);
   });
 
-  it("blocks invalid edits client-side without calling submit", async () => {
+  it("omits commit, title, description, and draft overrides when updating an existing PR with no commit delta", async () => {
+    const app = await loadPluginApp(() => import("../app.js"));
+    const registration = app.pendingInteractions[0]!;
+    const submit = vi.fn<(val: unknown) => Promise<void>>(async () => undefined);
+
+    const slot = renderSlot(registration, {
+      interaction: makeInteraction(
+        makePayload({
+          filesToStage: [],
+          expectedCommitPaths: [],
+          commitMessage: "",
+          aheadCount: 1,
+          existingPrNumber: 55,
+          existingPrUrl: "https://github.com/octocat/hello-world/pull/55",
+          draft: true,
+          dwellMs: 0,
+        }),
+      ),
+      submit,
+      cancel: async () => undefined,
+    });
+
+    expect(slot.queryByLabelText("Commit message")).toBeNull();
+    expect(slot.queryByLabelText("PR title")).toBeNull();
+    expect(slot.queryByLabelText("PR description")).toBeNull();
+    expect(slot.queryByLabelText(/draft PR/i)).toBeNull();
+
+    await act(async () => {
+      fireEvent.click(slot.getByRole("button", { name: "Approve & Publish" }));
+    });
+    expect(submit).toHaveBeenCalledTimes(1);
+    const arg = submit.mock.calls[0]?.[0] as Record<string, unknown> | undefined;
+    expect(arg).toEqual({ approved: true });
+    expect(Object.keys(arg ?? {})).toEqual(["approved"]);
+  });
+
+  it("blocks invalid edits and credential-like secrets client-side without calling submit", async () => {
     const app = await loadPluginApp(() => import("../app.js"));
     const registration = app.pendingInteractions[0]!;
     const submit = vi.fn(async () => undefined);
@@ -213,25 +292,40 @@ describe("ship app confirmation UI", () => {
     });
 
     const approveBtn = () => slot.getByRole("button", { name: "Approve & Publish" }) as HTMLButtonElement;
+    const fakeGhToken = "ghp_" + "a".repeat(36);
+    const fakeEnvSecret = "API_TOKEN=" + "supersecretvalue123456";
 
     fireEvent.change(slot.getByLabelText("PR title"), { target: { value: "   " } });
     expect(approveBtn().disabled).toBe(true);
     fireEvent.change(slot.getByLabelText("PR title"), { target: { value: "x".repeat(501) } });
     expect(approveBtn().disabled).toBe(true);
+    fireEvent.change(slot.getByLabelText("PR title"), { target: { value: `Leak ${fakeGhToken}` } });
+    expect(approveBtn().disabled).toBe(true);
+    expect(slot.getByRole("alert").textContent).toMatch(/Potential secret detected in PR title/i);
+    fireEvent.submit(approveBtn().closest("form")!);
+    expect(submit).not.toHaveBeenCalled();
+
     fireEvent.change(slot.getByLabelText("PR title"), { target: { value: "Valid PR title" } });
     expect(approveBtn().disabled).toBe(false);
 
     fireEvent.change(slot.getByLabelText("PR description"), { target: { value: "b".repeat(8001) } });
     expect(approveBtn().disabled).toBe(true);
+    fireEvent.change(slot.getByLabelText("PR description"), { target: { value: fakeEnvSecret } });
+    expect(approveBtn().disabled).toBe(true);
+    expect(slot.getByRole("alert").textContent).toMatch(/Potential secret detected in PR description/i);
+    fireEvent.submit(approveBtn().closest("form")!);
+    expect(submit).not.toHaveBeenCalled();
+
     fireEvent.change(slot.getByLabelText("PR description"), { target: { value: "## Summary\n\n- Ok" } });
     expect(approveBtn().disabled).toBe(false);
 
-    for (const badCommit of ["fixes #12", "ping @alice", "trailing\\"]) {
+    for (const badCommit of ["fixes #12", "ping @alice", "trailing\\", `feat: leak ${fakeGhToken}`]) {
       fireEvent.change(slot.getByLabelText("Commit message"), { target: { value: badCommit } });
       expect(approveBtn().disabled).toBe(true);
       fireEvent.submit(approveBtn().closest("form")!);
       expect(submit).not.toHaveBeenCalled();
     }
+    expect(slot.getByRole("alert").textContent).toMatch(/Invalid commit message: potential secret detected/i);
 
     fireEvent.change(slot.getByLabelText("Commit message"), { target: { value: "feat: clean message" } });
     expect(approveBtn().disabled).toBe(false);
@@ -266,20 +360,29 @@ describe("ship app confirmation UI", () => {
     expect((slot.getByRole("button", { name: "Approve & Publish" }) as HTMLButtonElement).disabled).toBe(false);
   });
 
-  it("fails closed on malformed payload or unsafe existingPrUrl without an Approve button", async () => {
+  it("fails closed on malformed payload, invalid dot-segment repo slugs, or unsafe existingPrUrl without an Approve button", async () => {
     const app = await loadPluginApp(() => import("../app.js"));
     const registration = app.pendingInteractions[0]!;
     const cancel = vi.fn(async () => undefined);
 
-    const badPayloadSlot = renderSlot(registration, {
-      interaction: makeInteraction({ repoSlug: "not-a-repo" }),
+    for (const badRepoSlug of ["not-a-repo", "octocat/..", "octocat/.", "octocat/-bad", "-octocat/repo"]) {
+      const badPayloadSlot = renderSlot(registration, {
+        interaction: makeInteraction(makePayload({ repoSlug: badRepoSlug, dwellMs: 0 })),
+        submit: async () => undefined,
+        cancel,
+      });
+      expect(badPayloadSlot.getByRole("alert").textContent).toContain("missing a valid repository slug");
+      expect(badPayloadSlot.queryByRole("button", { name: /Approve|Wait/i })).toBeNull();
+      cleanup();
+    }
+
+    const cancelableBadSlot = renderSlot(registration, {
+      interaction: makeInteraction({ repoSlug: "octocat/.." }),
       submit: async () => undefined,
       cancel,
     });
-    expect(badPayloadSlot.getByRole("alert").textContent).toContain("missing a valid repository slug");
-    expect(badPayloadSlot.queryByRole("button", { name: /Approve|Wait/i })).toBeNull();
     await act(async () => {
-      fireEvent.click(badPayloadSlot.getByRole("button", { name: "Cancel" }));
+      fireEvent.click(cancelableBadSlot.getByRole("button", { name: "Cancel" }));
     });
     expect(cancel).toHaveBeenCalledTimes(1);
 
@@ -299,7 +402,28 @@ describe("ship app confirmation UI", () => {
     expect(unsafeUrlSlot.queryByRole("button", { name: /Approve|Wait/i })).toBeNull();
   });
 
-  it("resets edits and restarts dwell timer when rerendered with a new interaction id", async () => {
+  it("accepts valid dwell durations longer than one hour", async () => {
+    vi.useFakeTimers();
+    const app = await loadPluginApp(() => import("../app.js"));
+    const registration = app.pendingInteractions[0]!;
+
+    const slot = renderSlot(registration, {
+      interaction: makeInteraction(makePayload({ dwellMs: 7_200_000 })),
+      submit: async () => undefined,
+      cancel: async () => undefined,
+    });
+
+    expect(slot.queryByRole("alert")).toBeNull();
+    const waitBtn = slot.getByRole("button", { name: /Wait 7200\.0s/i }) as HTMLButtonElement;
+    expect(waitBtn.disabled).toBe(true);
+
+    await act(async () => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(waitBtn.textContent).toMatch(/Wait 7199\.0s/i);
+  });
+
+  it("resets edits, restarts dwell timer, and isolates pending action locks when rerendered with a new interaction id", async () => {
     vi.useFakeTimers();
     const app = await loadPluginApp(() => import("../app.js"));
     const registration = app.pendingInteractions[0]!;
@@ -330,5 +454,89 @@ describe("ship app confirmation UI", () => {
     expect((slot.getByLabelText("PR title") as HTMLInputElement).value).toBe("Second PR");
     const btnAfterRerender = slot.getByRole("button", { name: /Wait 2\.0s/i }) as HTMLButtonElement;
     expect(btnAfterRerender.disabled).toBe(true);
+
+    cleanup();
+
+    // Settling a previous interaction's in-flight cancel/reject must not unlock or inject errors into the new interaction.
+    let resolveCancelA!: () => void;
+    let rejectCancelA!: (err: Error) => void;
+    let resolveCancelB!: () => void;
+    const cancelA = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveCancelA = resolve;
+        }),
+    );
+    const cancelAReject = vi.fn(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectCancelA = reject;
+        }),
+    );
+    const submitB = vi.fn(async () => undefined);
+    const cancelB = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveCancelB = resolve;
+        }),
+    );
+
+    const lockSlot = renderSlot(registration, {
+      interaction: makeInteraction(makePayload({ prTitle: "Request A", dwellMs: 0 }), { id: "lock_a" }),
+      submit: vi.fn(async () => undefined),
+      cancel: cancelA,
+    });
+
+    fireEvent.click(lockSlot.getByRole("button", { name: "Cancel" }));
+    expect((lockSlot.getByRole("button", { name: "Cancelling…" }) as HTMLButtonElement).disabled).toBe(true);
+
+    lockSlot.lifecycle.rerender(
+      <Component
+        interaction={makeInteraction(makePayload({ prTitle: "Request B", dwellMs: 0 }), { id: "lock_b" })}
+        submit={submitB}
+        cancel={cancelB}
+      />,
+    );
+
+    expect((lockSlot.getByRole("button", { name: "Approve & Publish" }) as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(lockSlot.getByRole("button", { name: "Cancel" }));
+    expect((lockSlot.getByRole("button", { name: "Cancelling…" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((lockSlot.getByRole("button", { name: "Approve & Publish" }) as HTMLButtonElement).disabled).toBe(true);
+
+    await act(async () => {
+      resolveCancelA();
+    });
+
+    expect((lockSlot.getByRole("button", { name: "Cancelling…" }) as HTMLButtonElement).disabled).toBe(true);
+    const approveBtnB = lockSlot.getByRole("button", { name: "Approve & Publish" }) as HTMLButtonElement;
+    expect(approveBtnB.disabled).toBe(true);
+    fireEvent.submit(approveBtnB.closest("form")!);
+    expect(submitB).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveCancelB();
+    });
+    expect((lockSlot.getByRole("button", { name: "Approve & Publish" }) as HTMLButtonElement).disabled).toBe(false);
+
+    // Also verify late rejection from an unmounted interaction does not show an alert on the active interaction.
+    lockSlot.lifecycle.rerender(
+      <Component
+        interaction={makeInteraction(makePayload({ prTitle: "Request C1", dwellMs: 0 }), { id: "lock_c1" })}
+        submit={vi.fn(async () => undefined)}
+        cancel={cancelAReject}
+      />,
+    );
+    fireEvent.click(lockSlot.getByRole("button", { name: "Cancel" }));
+    lockSlot.lifecycle.rerender(
+      <Component
+        interaction={makeInteraction(makePayload({ prTitle: "Request C2", dwellMs: 0 }), { id: "lock_c2" })}
+        submit={vi.fn(async () => undefined)}
+        cancel={vi.fn(async () => undefined)}
+      />,
+    );
+    await act(async () => {
+      rejectCancelA(new Error("Stale failure from lock_c1"));
+    });
+    expect(lockSlot.queryByRole("alert")).toBeNull();
   });
 });

@@ -191,6 +191,12 @@
   cursor: pointer;
 }
 
+.ship-confirm-existing-note {
+  margin: 0;
+  font-size: 12px;
+  opacity: 0.78;
+}
+
 .ship-confirm-alert {
   padding: 8px 10px;
   border-radius: 8px;

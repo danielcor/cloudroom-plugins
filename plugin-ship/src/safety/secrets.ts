@@ -1,4 +1,4 @@
-import { stripInvisible } from "./never-edit.js";
+import { stripInvisible } from "./invisible.js";
 
 /**
  * PR 1A-2b (config + HTTP): high-signal, strictly linear-time O(n) fail-closed
