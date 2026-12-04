@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { experimental_createHostEntryHarness } from "@get-bb/plugin-sdk/testing/host";
 import hostEntry, { inspectPublishContextAt, publishChangesAt } from "../host.js";
-import shipPlugin, { createShipPlugin } from "../server.js";
+import shipPlugin from "../server.js";
 import {
   inspectPublishContextInputSchema,
   inspectPublishContextOutputSchema,
@@ -43,6 +43,194 @@ function isolatedGitEnv(homeDir: string): NodeJS.ProcessEnv {
 async function git(cwd: string, env: NodeJS.ProcessEnv, ...args: string[]): Promise<string> {
   const { stdout } = await execFileAsync("git", args, { cwd, env });
   return stdout.trim();
+}
+
+async function setupPublishCliHarness() {
+  const baseTmp = await mkdtemp(join(tmpdir(), "ship-pub-cli-"));
+  tempDirs.push(baseTmp);
+  const bare = join(baseTmp, "remote.git");
+  const repoDir = join(baseTmp, "work");
+  const env = isolatedGitEnv(baseTmp);
+
+  await execFileAsync("git", ["init", "--bare", bare], { env });
+  await execFileAsync("git", ["init", "-b", "main", repoDir], { env });
+  await git(repoDir, env, "config", "user.name", "Cli Test");
+  await git(repoDir, env, "config", "user.email", "cli@example.com");
+  await git(repoDir, env, "remote", "add", "origin", "https://github.com/octocat/hello-world.git");
+  await writeFile(join(repoDir, "init.ts"), "export const i = 1;\n", "utf8");
+  await git(repoDir, env, "add", "init.ts");
+  await git(repoDir, env, "commit", "-m", "initial commit");
+  await execFileAsync("git", ["push", bare, "main:main"], { cwd: repoDir, env });
+  await git(repoDir, env, "update-ref", "refs/remotes/origin/main", await git(repoDir, env, "rev-parse", "HEAD"));
+
+  let openPr: {
+    number: number;
+    url: string;
+    title: string;
+    draft: boolean;
+    headRefName: string;
+    headRefOid: string;
+    baseRefName: string;
+  } | null = null;
+  let ghMode: "ok" | "push_fail" | "pr_timeout_observable" | "timeout_throw" | "abort_throw" = "ok";
+  let onVerifyPinsResolved: (() => void) | null = null;
+  let onPublishChangesAbort: (() => void) | null = null;
+
+  const mockGh: GhExec = async (_cwd, args) => {
+    if (args[0] === "api" && args.includes("graphql")) {
+      return {
+        code: 0,
+        stderr: "",
+        stdout: JSON.stringify({
+          data: {
+            viewer: { login: "octocat" },
+            repository: {
+              nameWithOwner: "octocat/hello-world",
+              isPrivate: true,
+              isFork: false,
+              viewerPermission: "WRITE",
+              defaultBranchRef: { name: "main" },
+              parent: null,
+            },
+          },
+        }),
+      };
+    }
+    if (args[0] === "api") {
+      if (!openPr) return { code: 0, stdout: "[]", stderr: "" };
+      return {
+        code: 0,
+        stderr: "",
+        stdout: JSON.stringify([
+          {
+            number: openPr.number,
+            html_url: openPr.url,
+            title: openPr.title,
+            state: "open",
+            draft: openPr.draft,
+            head: { ref: openPr.headRefName, sha: openPr.headRefOid, repo: { full_name: "octocat/hello-world" } },
+            base: { ref: openPr.baseRefName },
+            user: { login: "octocat" },
+            labels: [],
+          },
+        ]),
+      };
+    }
+    if (args[0] === "pr" && args[1] === "create") {
+      if (ghMode === "pr_timeout_observable") {
+        return { code: 1, stdout: "", stderr: "request timed out", errorCode: "ETIMEDOUT" };
+      }
+      return { code: 0, stdout: "https://github.com/octocat/hello-world/pull/55\n", stderr: "" };
+    }
+    if (args[0] === "pr" && args[1] === "view") {
+      const sha = await git(repoDir, env, "rev-parse", "HEAD");
+      const headBranch = await git(repoDir, env, "rev-parse", "--abbrev-ref", "HEAD");
+      const prNum = ghMode === "pr_timeout_observable" ? 56 : 55;
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          number: prNum,
+          url: `https://github.com/octocat/hello-world/pull/${prNum}`,
+          state: "OPEN",
+          headRefName: headBranch,
+          baseRefName: "main",
+          headRefOid: sha,
+          isCrossRepository: false,
+        }),
+        stderr: "",
+      };
+    }
+    return { code: 0, stdout: "{}", stderr: "" };
+  };
+
+  const bareAuthorGit = async (
+    cwd: string,
+    args: readonly string[],
+    callEnv?: NodeJS.ProcessEnv,
+  ): Promise<ExecResult> => {
+    const subcmd = args[0] === "--git-dir" ? args[2] : args[0];
+    if (ghMode === "push_fail" && subcmd === "push") {
+      return { code: 1, stdout: "", stderr: "[remote rejected] protected branch" };
+    }
+    return defaultAuthorGitExec(
+      cwd,
+      args.map((a) => (a.startsWith("https://github.com/") ? bare : a)),
+      callEnv,
+    );
+  };
+
+  const hostWorker = experimental_createHostEntryHarness(hostEntry);
+  hostHarnesses.push(hostWorker);
+
+  const host = createFakePluginHost({
+    pluginId: "ship",
+    sdk: {
+      hosts: {
+        list: async () => [{ id: "host_1", name: "local-box" }] as never,
+      },
+      projects: {
+        get: async () =>
+          ({
+            id: "proj_1",
+            name: "hello-world",
+            kind: "standard",
+            sources: [{ id: "src_1", projectId: "proj_1", hostId: "host_1", path: repoDir, isDefault: true }],
+          }) as never,
+      },
+    },
+    experimental_callHostRpc: async ({ method, input, signal }) => {
+      if (method === "inspectPublishContext") {
+        const parsedIn = inspectPublishContextInputSchema.parse(input);
+        const out = await inspectPublishContextAt(parsedIn, {
+          execGh: mockGh,
+          execAuthorGit: bareAuthorGit,
+        });
+        return inspectPublishContextOutputSchema.parse(out);
+      }
+      if (method === "publishChanges") {
+        const parsedIn = publishChangesInputSchema.parse(input);
+        if (ghMode === "timeout_throw") {
+          const err = Object.assign(new Error("RPC timed out"), { code: "ETIMEDOUT" });
+          return Promise.reject(err);
+        }
+        if (ghMode === "abort_throw") {
+          onPublishChangesAbort?.();
+          const err = Object.assign(new Error("Publish aborted in-flight"), { name: "AbortError" });
+          return Promise.reject(err);
+        }
+        const out = await publishChangesAt(parsedIn, {
+          execGh: mockGh,
+          execAuthorGit: bareAuthorGit,
+        });
+        return publishChangesOutputSchema.parse(out);
+      }
+      const res = await hostWorker.experimental_call(method as never, input as never, { signal });
+      if (method === "verifyPins" && onVerifyPinsResolved) {
+        onVerifyPinsResolved();
+      }
+      return res;
+    },
+  });
+  fakeHosts.push(host);
+  await shipPlugin(host.bb);
+
+  return {
+    repoDir,
+    env,
+    host,
+    setOpenPr: (next: typeof openPr) => {
+      openPr = next;
+    },
+    setGhMode: (next: typeof ghMode) => {
+      ghMode = next;
+    },
+    setOnVerifyPinsResolved: (cb: (() => void) | null) => {
+      onVerifyPinsResolved = cb;
+    },
+    setOnPublishChangesAbort: (cb: (() => void) | null) => {
+      onPublishChangesAbort = cb;
+    },
+  };
 }
 
 describe("ship server plugin", () => {
@@ -443,179 +631,83 @@ describe("ship server plugin", () => {
     }
   });
 
-  it("bridges room-cli ship publish through host RPCs, --dry-run, --confirm, --file, interactive cards, and failure/unknown outcomes", async () => {
-    const baseTmp = await mkdtemp(join(tmpdir(), "ship-pub-cli-"));
-    tempDirs.push(baseTmp);
-    const bare = join(baseTmp, "remote.git");
-    const repoDir = join(baseTmp, "work");
-    const env = isolatedGitEnv(baseTmp);
-
-    await execFileAsync("git", ["init", "--bare", bare], { env });
-    await execFileAsync("git", ["init", "-b", "main", repoDir], { env });
-    await git(repoDir, env, "config", "user.name", "Cli Test");
-    await git(repoDir, env, "config", "user.email", "cli@example.com");
-    await git(repoDir, env, "remote", "add", "origin", "https://github.com/octocat/hello-world.git");
-    await writeFile(join(repoDir, "init.ts"), "export const i = 1;\n", "utf8");
-    await git(repoDir, env, "add", "init.ts");
-    await git(repoDir, env, "commit", "-m", "initial commit");
-    await execFileAsync("git", ["push", bare, "main:main"], { cwd: repoDir, env });
-    await git(repoDir, env, "update-ref", "refs/remotes/origin/main", await git(repoDir, env, "rev-parse", "HEAD"));
-
+  it("bridges room-cli ship publish through host RPCs, --dry-run, --confirm, --file, draft preservation, and failure/unknown outcomes", async () => {
+    const { repoDir, env, host, setOpenPr, setGhMode } = await setupPublishCliHarness();
     await writeFile(join(repoDir, "a.ts"), "export const a = 1;\n", "utf8");
     await writeFile(join(repoDir, "b.ts"), "export const b = 2;\n", "utf8");
 
-    let openPr: {
-      number: number;
-      url: string;
-      title: string;
-      draft: boolean;
-      headRefName: string;
-      headRefOid: string;
-      baseRefName: string;
-    } | null = null;
-    let ghMode: "ok" | "push_fail" | "pr_timeout_observable" | "timeout_throw" = "ok";
+    // 0. Publish help text accurately reflects remote, branch, base, and draft defaults (S7)
+    const helpRes = await host.harness.runCli(["publish", "--help"]);
+    expect(helpRes.exitCode).toBe(0);
+    expect(helpRes.stdout).toContain("defaults to origin, or the first GitHub/configured remote");
+    expect(helpRes.stdout).toContain("existing open PR's base branch when updating it");
+    expect(helpRes.stdout).toContain("preserves its current draft state");
 
-    const mockGh: GhExec = async (_cwd, args) => {
-      if (args[0] === "api" && args.includes("graphql")) {
-        return {
-          code: 0,
-          stderr: "",
-          stdout: JSON.stringify({
-            data: {
-              viewer: { login: "octocat" },
-              repository: {
-                nameWithOwner: "octocat/hello-world",
-                isPrivate: true,
-                isFork: false,
-                viewerPermission: "WRITE",
-                defaultBranchRef: { name: "main" },
-                parent: null,
-              },
-            },
-          }),
-        };
-      }
-      if (args[0] === "api") {
-        if (!openPr) return { code: 0, stdout: "[]", stderr: "" };
-        return {
-          code: 0,
-          stderr: "",
-          stdout: JSON.stringify([
-            {
-              number: openPr.number,
-              html_url: openPr.url,
-              title: openPr.title,
-              state: "open",
-              draft: openPr.draft,
-              head: { ref: openPr.headRefName, sha: openPr.headRefOid, repo: { full_name: "octocat/hello-world" } },
-              base: { ref: openPr.baseRefName },
-              user: { login: "octocat" },
-              labels: [],
-            },
-          ]),
-        };
-      }
-      if (args[0] === "pr" && args[1] === "create") {
-        if (ghMode === "pr_timeout_observable") {
-          return { code: 1, stdout: "", stderr: "request timed out", errorCode: "ETIMEDOUT" };
-        }
-        return { code: 0, stdout: "https://github.com/octocat/hello-world/pull/55\n", stderr: "" };
-      }
-      if (args[0] === "pr" && args[1] === "view") {
-        const sha = await git(repoDir, env, "rev-parse", "HEAD");
-        const headBranch = await git(repoDir, env, "rev-parse", "--abbrev-ref", "HEAD");
-        const prNum = ghMode === "pr_timeout_observable" ? 56 : 55;
-        return {
-          code: 0,
-          stdout: JSON.stringify({
-            number: prNum,
-            url: `https://github.com/octocat/hello-world/pull/${prNum}`,
-            state: "OPEN",
-            headRefName: headBranch,
-            baseRefName: "main",
-            headRefOid: sha,
-            isCrossRepository: false,
-          }),
-          stderr: "",
-        };
-      }
-      return { code: 0, stdout: "{}", stderr: "" };
-    };
-
-    const bareAuthorGit = async (
-      cwd: string,
-      args: readonly string[],
-      callEnv?: NodeJS.ProcessEnv,
-    ): Promise<ExecResult> => {
-      const subcmd = args[0] === "--git-dir" ? args[2] : args[0];
-      if (ghMode === "push_fail" && subcmd === "push") {
-        return { code: 1, stdout: "", stderr: "[remote rejected] protected branch" };
-      }
-      return defaultAuthorGitExec(
-        cwd,
-        args.map((a) => (a.startsWith("https://github.com/") ? bare : a)),
-        callEnv,
-      );
-    };
-
-    const hostWorker = experimental_createHostEntryHarness(hostEntry);
-    hostHarnesses.push(hostWorker);
-
-    let monotonicTick = 10_000;
-    let wallTick = 1_700_000_000_000;
-    const host = createFakePluginHost({
-      pluginId: "ship",
-      sdk: {
-        hosts: {
-          list: async () => [{ id: "host_1", name: "local-box" }] as never,
-        },
-        projects: {
-          get: async () =>
-            ({
-              id: "proj_1",
-              name: "hello-world",
-              kind: "standard",
-              sources: [{ id: "src_1", projectId: "proj_1", hostId: "host_1", path: repoDir, isDefault: true }],
-            }) as never,
-        },
-      },
-      experimental_callHostRpc: async ({ method, input, signal }) => {
-        if (method === "inspectPublishContext") {
-          const parsedIn = inspectPublishContextInputSchema.parse(input);
-          const out = await inspectPublishContextAt(parsedIn, {
-            execGh: mockGh,
-            execAuthorGit: bareAuthorGit,
-          });
-          return inspectPublishContextOutputSchema.parse(out);
-        }
-        if (method === "publishChanges") {
-          const parsedIn = publishChangesInputSchema.parse(input);
-          if (ghMode === "timeout_throw") {
-            const err = Object.assign(new Error("RPC timed out"), { code: "ETIMEDOUT" });
-            return Promise.reject(err);
-          }
-          const out = await publishChangesAt(parsedIn, {
-            execGh: mockGh,
-            execAuthorGit: bareAuthorGit,
-          });
-          return publishChangesOutputSchema.parse(out);
-        }
-        return hostWorker.experimental_call(method as never, input as never, { signal });
-      },
-    });
-    fakeHosts.push(host);
-    await createShipPlugin({
-      minDwellMs: 50,
-      nowMs: () => (wallTick += 1000),
-      monotonicMs: () => monotonicTick,
-    })(host.bb);
-
-    // 1. Invalid empty option flags are rejected cleanly before host RPCs
-    for (const flag of ["--remote", "--branch", "--base"] as const) {
-      const badOpt = await host.harness.runCli(["publish", flag, ""], { projectId: "proj_1" });
-      expect(badOpt.exitCode).not.toBe(0);
+    // 1. Invalid / blank / oversized options are rejected cleanly before host RPCs (S2, S5)
+    const invalidCliCases: string[][] = [
+      ["publish", "--remote", ""],
+      ["publish", "--remote", "   "],
+      ["publish", "--branch", ""],
+      ["publish", "--base", ""],
+      ["publish", "--path", ""],
+      ["publish", "--host", ""],
+      ["publish", "--host", "   "],
+      ["publish", "--file", ""],
+      ["publish", "--title", ""],
+      ["publish", "--title", "   "],
+      ["publish", "--title", "x".repeat(501)],
+      ["publish", "--title", "line1\nline2"],
+      ["publish", "--body", ""],
+      ["publish", "--body", "   "],
+      ["publish", "--body", "b".repeat(8001)],
+      ["publish", "--body", "b".repeat(20_001)],
+      ["publish", "--commit-message", ""],
+      ["publish", "--commit-message", "c".repeat(8001)],
+      ["publish", "--commit-message", "fix: closes #1"],
+    ];
+    for (const argv of invalidCliCases) {
+      const badOpt = await host.harness.runCli(argv, { projectId: "proj_1" });
+      expect(badOpt.exitCode).toBe(1);
     }
     expect(host.harness.inspection.experimental_hostRpcCalls).toHaveLength(0);
+
+    // 1b. Threaded publish fails closed until confirmation UI ships, while threaded --dry-run still works (S3)
+    const threadedDry = await host.harness.runCli(["publish", "--dry-run", "--file", "a.ts"], {
+      projectId: "proj_1",
+      threadId: "thr_interactive",
+    });
+    expect(threadedDry.exitCode).toBe(0);
+    expect(host.harness.inspection.pendingInteractions).toHaveLength(0);
+    expect(host.harness.inspection.experimental_hostRpcCalls.some((c) => c.method === "publishChanges")).toBe(false);
+
+    const callsBeforeThreadedLive = host.harness.inspection.experimental_hostRpcCalls.length;
+    const threadedLiveNoConfirm = await host.harness.runCli(["publish", "--file", "a.ts"], {
+      projectId: "proj_1",
+      threadId: "thr_interactive",
+    });
+    expect(threadedLiveNoConfirm.exitCode).toBe(1);
+    expect(threadedLiveNoConfirm.stderr).toContain("ship-publish-confirm");
+
+    const threadedLiveJson = await host.harness.runCli(["publish", "--confirm", "--file", "a.ts", "--json"], {
+      projectId: "proj_1",
+      threadId: "thr_interactive",
+    });
+    expect(threadedLiveJson.exitCode).toBe(1);
+    expect(JSON.parse(threadedLiveJson.stdout).error.code).toBe("interactive_confirm_unavailable");
+    expect(host.harness.inspection.pendingInteractions).toHaveLength(0);
+    expect(host.harness.inspection.experimental_hostRpcCalls).toHaveLength(callsBeforeThreadedLive);
+    expect(await git(repoDir, env, "status", "--porcelain")).toBe("?? a.ts\n?? b.ts");
+
+    // 1c. Already-aborted signal rejects cleanly before any host RPC (S1)
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const preAbortedRes = await host.harness.runCli(["publish", "--confirm", "--file", "a.ts"], {
+      projectId: "proj_1",
+      signal: preAborted.signal,
+    });
+    expect(preAbortedRes.exitCode).toBe(1);
+    expect(preAbortedRes.stderr).toContain("Publish command cancelled");
+    expect(host.harness.inspection.experimental_hostRpcCalls).toHaveLength(callsBeforeThreadedLive);
 
     // 2. Blocked preflight exits 1 (uninspected file path)
     const blockedRes = await host.harness.runCli(["publish", "--dry-run", "--file", "nonexistent.ts"], {
@@ -647,7 +739,8 @@ describe("ship server plugin", () => {
     expect(needConfirm.exitCode).toBe(1);
     expect(needConfirm.stderr).toContain("Publish confirmation_required:");
 
-    // 5. Headless --confirm --file a.ts publishes cleanly using all 5 host RPCs and records audit
+    // 5. Headless --confirm --file a.ts publishes cleanly with explicit host RPC timeouts (S4) and records audit
+    const callsBeforePublish = host.harness.inspection.experimental_hostRpcCalls.length;
     const headlessOk = await host.harness.runCli(
       ["publish", "--confirm", "--file", "a.ts", "--branch", "ship/cli-pub"],
       { projectId: "proj_1" },
@@ -655,19 +748,26 @@ describe("ship server plugin", () => {
     expect(headlessOk.exitCode).toBe(0);
     expect(headlessOk.stdout).toContain("Published ship/cli-pub");
     expect(headlessOk.stdout).toContain("PR #55: https://github.com/octocat/hello-world/pull/55");
-    expect(host.harness.inspection.experimental_hostRpcCalls.map((c) => c.method)).toEqual(
-      expect.arrayContaining([
-        "inspectPublishContext",
-        "computePins",
-        "verifyPins",
-        "scanOutboundForLocalSecrets",
-        "publishChanges",
-      ]),
-    );
+    const publishCalls = host.harness.inspection.experimental_hostRpcCalls.slice(callsBeforePublish);
+    expect(publishCalls.map((c) => c.method)).toEqual([
+      "inspectPublishContext",
+      "scanOutboundForLocalSecrets",
+      "computePins",
+      "verifyPins",
+      "publishChanges",
+    ]);
+    const timeoutByMethod = Object.fromEntries(publishCalls.map((c) => [c.method, c.timeoutMs]));
+    expect(timeoutByMethod).toEqual({
+      inspectPublishContext: 180_000,
+      scanOutboundForLocalSecrets: 60_000,
+      computePins: 60_000,
+      verifyPins: 60_000,
+      publishChanges: 300_000,
+    });
     expect(await git(repoDir, env, "status", "--porcelain")).toBe("?? b.ts");
 
-    // 6. Interactive thread publish: dwell violation -> rejected, cancel -> cancelled, approved after dwell preserves draft=true
-    openPr = {
+    // 6. Headless update on an existing draft PR preserves draft=true when --draft is omitted
+    setOpenPr({
       number: 55,
       url: "https://github.com/octocat/hello-world/pull/55",
       title: "Draft PR",
@@ -675,45 +775,11 @@ describe("ship server plugin", () => {
       headRefName: "ship/cli-pub",
       headRefOid: await git(repoDir, env, "rev-parse", "HEAD"),
       baseRefName: "main",
-    };
-
-    const waitForPendingInteraction = async (): Promise<string> => {
-      for (let i = 0; i < 50; i++) {
-        const pending = host.harness.inspection.pendingInteractions[0];
-        if (pending) return pending.id;
-        await new Promise((r) => setTimeout(r, 10));
-      }
-      throw new Error("Timed out waiting for pending publish confirmation interaction");
-    };
-
-    const fastPromise = host.harness.runCli(["publish", "--file", "b.ts", "--json"], {
-      projectId: "proj_1",
-      threadId: "thr_interactive",
     });
-    const fastId = await waitForPendingInteraction();
-    host.harness.behavior.submitInteraction(fastId, { approved: true });
-    const fastRes = await fastPromise;
-    expect(fastRes.exitCode).toBe(1);
-    expect(JSON.parse(fastRes.stdout).status).toBe("rejected");
 
-    const cancelPromise = host.harness.runCli(["publish", "--file", "b.ts"], {
+    const okRes = await host.harness.runCli(["publish", "--confirm", "--file", "b.ts", "--json"], {
       projectId: "proj_1",
-      threadId: "thr_interactive",
     });
-    const cancelId = await waitForPendingInteraction();
-    host.harness.behavior.cancelInteraction(cancelId);
-    const cancelRes = await cancelPromise;
-    expect(cancelRes.exitCode).toBe(1);
-    expect(cancelRes.stderr).toContain("Publish cancelled:");
-
-    const okPromise = host.harness.runCli(["publish", "--file", "b.ts", "--json"], {
-      projectId: "proj_1",
-      threadId: "thr_interactive",
-    });
-    const okId = await waitForPendingInteraction();
-    monotonicTick += 100;
-    host.harness.behavior.submitInteraction(okId, { approved: true });
-    const okRes = await okPromise;
     expect(okRes.exitCode).toBe(0);
     expect(JSON.parse(okRes.stdout)).toMatchObject({
       status: "published",
@@ -726,7 +792,7 @@ describe("ship server plugin", () => {
 
     // 7. Failure outcome after local commit reports Partial progress and writes publish.failed audit record
     await writeFile(join(repoDir, "c.ts"), "export const c = 3;\n", "utf8");
-    ghMode = "push_fail";
+    setGhMode("push_fail");
     const pushFailRes = await host.harness.runCli(["publish", "--confirm", "--file", "c.ts"], {
       projectId: "proj_1",
     });
@@ -739,9 +805,9 @@ describe("ship server plugin", () => {
 
     // 8. Unknown outcome with observed PR prints Observed line and writes publish.unknown_outcome audit record
     await git(repoDir, env, "checkout", "main");
-    openPr = null;
+    setOpenPr(null);
     await writeFile(join(repoDir, "e.ts"), "export const e = 5;\n", "utf8");
-    ghMode = "pr_timeout_observable";
+    setGhMode("pr_timeout_observable");
     const prTimeoutRes = await host.harness.runCli(
       ["publish", "--confirm", "--file", "e.ts", "--branch", "ship/pr-timeout"],
       { projectId: "proj_1" },
@@ -758,7 +824,7 @@ describe("ship server plugin", () => {
 
     // 9. Thrown RPC timeout produces Publish outcome unknown [timeout] and publish.unknown_outcome audit record
     await writeFile(join(repoDir, "d.ts"), "export const d = 4;\n", "utf8");
-    ghMode = "timeout_throw";
+    setGhMode("timeout_throw");
     const timeoutRes = await host.harness.runCli(["publish", "--confirm", "--file", "d.ts"], {
       projectId: "proj_1",
     });
@@ -767,5 +833,78 @@ describe("ship server plugin", () => {
     expect(((await host.harness.callRpc("listAudit", { limit: 1 })) as Array<{ action: string }>)[0]!.action).toBe(
       "publish.unknown_outcome",
     );
+  }, 25_000);
+
+  it("enforces signal abort mid-flight/in-flight (S1) and reports branch-create partial progress without a commit (S6)", async () => {
+    const { repoDir, env, host, setGhMode, setOnVerifyPinsResolved, setOnPublishChangesAbort } =
+      await setupPublishCliHarness();
+
+    // 1. S6: Ahead commit on main with clean tree -> create branch + push rejection reports Partial progress
+    await writeFile(join(repoDir, "ahead.ts"), "export const ahead = 1;\n", "utf8");
+    await git(repoDir, env, "add", "ahead.ts");
+    await git(repoDir, env, "commit", "-m", "ahead commit");
+    const aheadOid = await git(repoDir, env, "rev-parse", "HEAD");
+    setGhMode("push_fail");
+
+    const branchOnlyFail = await host.harness.runCli(
+      ["publish", "--confirm", "--branch", "ship/ahead-only"],
+      { projectId: "proj_1" },
+    );
+    expect(branchOnlyFail.exitCode).toBe(1);
+    expect(branchOnlyFail.stderr).toContain("Publish failed [git_push_failed]:");
+    expect(branchOnlyFail.stderr).toContain(
+      `Partial progress: branch=ship/ahead-only (created), committed=false, pushed=false, head=${aheadOid}`,
+    );
+    expect(await git(repoDir, env, "rev-parse", "--abbrev-ref", "HEAD")).toBe("ship/ahead-only");
+
+    // 2. S6 negative check: retrying push on already-checked-out clean branch makes no local change, so no Partial progress line
+    const retryExistingBranchFail = await host.harness.runCli(["publish", "--confirm"], { projectId: "proj_1" });
+    expect(retryExistingBranchFail.exitCode).toBe(1);
+    expect(retryExistingBranchFail.stderr).toContain("Publish failed [git_push_failed]:");
+    expect(retryExistingBranchFail.stderr).not.toContain("Partial progress:");
+
+    // 3. S1 mid-flight abort during verifyPins aborts cleanly BEFORE publishChanges and without unknown_outcome audit
+    await writeFile(join(repoDir, "dirty.ts"), "export const dirty = 1;\n", "utf8");
+    const midAc = new AbortController();
+    setOnVerifyPinsResolved(() => midAc.abort());
+    setGhMode("ok");
+    const callsBeforeMidAbort = host.harness.inspection.experimental_hostRpcCalls.length;
+    const midAbortRes = await host.harness.runCli(["publish", "--confirm", "--file", "dirty.ts"], {
+      projectId: "proj_1",
+      signal: midAc.signal,
+    });
+    setOnVerifyPinsResolved(null);
+    expect(midAbortRes.exitCode).toBe(1);
+    expect(midAbortRes.stderr).toContain("Publish command cancelled");
+    const midCalls = host.harness.inspection.experimental_hostRpcCalls.slice(callsBeforeMidAbort);
+    expect(midCalls.map((c) => c.method)).toEqual([
+      "inspectPublishContext",
+      "scanOutboundForLocalSecrets",
+      "computePins",
+      "verifyPins",
+    ]);
+    expect(midCalls.some((c) => c.method === "publishChanges")).toBe(false);
+    expect(await git(repoDir, env, "status", "--porcelain")).toBe("?? dirty.ts");
+    const auditsAfterMid = (await host.harness.callRpc("listAudit", { limit: 1 })) as Array<{ action: string }>;
+    expect(auditsAfterMid[0]?.action).not.toBe("publish.unknown_outcome");
+
+    // 4. S1 in-flight abort during publishChanges forwards ctx.signal and classifies AbortError as unknown_outcome
+    const inFlightAc = new AbortController();
+    setOnPublishChangesAbort(() => inFlightAc.abort());
+    setGhMode("abort_throw");
+    const callsBeforeInFlight = host.harness.inspection.experimental_hostRpcCalls.length;
+    const inFlightRes = await host.harness.runCli(["publish", "--confirm", "--file", "dirty.ts"], {
+      projectId: "proj_1",
+      signal: inFlightAc.signal,
+    });
+    setOnPublishChangesAbort(null);
+    expect(inFlightRes.exitCode).toBe(1);
+    expect(inFlightRes.stderr).toContain("Publish outcome unknown [unknown_outcome]:");
+    const inFlightPublishCall = host.harness.inspection.experimental_hostRpcCalls
+      .slice(callsBeforeInFlight)
+      .find((c) => c.method === "publishChanges");
+    expect(inFlightPublishCall?.signal).toBe(inFlightAc.signal);
+    const auditsAfterInFlight = (await host.harness.callRpc("listAudit", { limit: 1 })) as Array<{ action: string }>;
+    expect(auditsAfterInFlight[0]?.action).toBe("publish.unknown_outcome");
   }, 25_000);
 });

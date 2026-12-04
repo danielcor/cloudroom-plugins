@@ -14,40 +14,107 @@ import {
 } from "./src/contract.js";
 import { MIGRATIONS, ShipStore, type RepoDefaults } from "./src/db.js";
 import { runShipPublish, type ShipPublishResult } from "./src/publish/publisher.js";
-import { isNeverEditPath, isSecretFilename } from "./src/safety/never-edit.js";
+import { isNeverEditPath, isSecretFilename, stripInvisible } from "./src/safety/never-edit.js";
+import { MAX_OUTBOUND_CHARS, validateCommitMessage } from "./src/safety/outbound-text.js";
 
 export const PLUGIN_VERSION = "0.1.0";
 
 const POSITIVE_INT_SCHEMA = z.number().int();
+const HOST_INSPECT_PUBLISH_TIMEOUT_MS = 180_000;
+const HOST_PUBLISH_CHANGES_TIMEOUT_MS = 300_000;
+const HOST_AUX_CHECK_TIMEOUT_MS = 60_000;
+const TITLE_CTRL_RE = /[\r\n\x00-\x1F\x7F\u2028\u2029]/u;
+const BODY_CTRL_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\u2028\u2029]/u;
 
-export interface ShipPluginDeps {
-  minDwellMs?: number;
-  nowMs?: () => number;
-  monotonicMs?: () => number;
+function isAbortError(err: unknown): boolean {
+  if (typeof err !== "object" || err === null) return false;
+  const name = (err as { name?: unknown }).name;
+  const code = (err as { code?: unknown }).code;
+  return name === "AbortError" || code === "ABORT_ERR";
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new PluginCliError("Publish command cancelled.", { code: "cancelled" });
+  }
 }
 
 function validatePublishCliOptions(options: {
+  path?: string;
+  host?: string;
   remote?: string;
   branch?: string;
   base?: string;
   file?: string[];
+  title?: string;
+  body?: string;
+  "commit-message"?: string;
 }): void {
+  if (options.path !== undefined && (options.path.length === 0 || options.path.length > 4096 || options.path.includes("\0"))) {
+    throw new PluginCliError("Invalid --path value: expected 1-4096 characters.", { code: "invalid_option" });
+  }
+  if (
+    options.host !== undefined &&
+    (options.host.trim().length === 0 || options.host.length > 512 || options.host.includes("\0"))
+  ) {
+    throw new PluginCliError("Invalid --host value: expected a non-empty host id or name (1-512 characters).", {
+      code: "invalid_option",
+    });
+  }
   for (const [flag, val] of [
     ["--remote", options.remote],
     ["--branch", options.branch],
     ["--base", options.base],
   ] as const) {
-    if (val !== undefined && (val.length === 0 || val.length > 512)) {
-      throw new PluginCliError(`Invalid ${flag} value: expected 1-512 characters.`, { code: "invalid_option" });
+    if (val !== undefined && (val.trim().length === 0 || val.length > 512 || val.includes("\0"))) {
+      throw new PluginCliError(`Invalid ${flag} value: expected 1-512 non-blank characters.`, {
+        code: "invalid_option",
+      });
     }
   }
   if (
     options.file !== undefined &&
-    (options.file.length > 50_000 || options.file.some((f) => f.length > 4096))
+    (options.file.length > 50_000 || options.file.some((f) => f.length === 0 || f.length > 4096 || f.includes("\0")))
   ) {
-    throw new PluginCliError("Invalid --file value: exceeds maximum path length or count.", {
+    throw new PluginCliError("Invalid --file value: expected 1-4096 characters per path.", {
       code: "invalid_option",
     });
+  }
+  if (
+    options.title !== undefined &&
+    (options.title.trim().length === 0 ||
+      options.title.length > 500 ||
+      TITLE_CTRL_RE.test(options.title) ||
+      stripInvisible(options.title) !== options.title)
+  ) {
+    throw new PluginCliError(
+      "Invalid --title value: expected 1-500 characters without line breaks, control, or invisible characters.",
+      { code: "invalid_option" },
+    );
+  }
+  if (
+    options.body !== undefined &&
+    (options.body.trim().length === 0 ||
+      options.body.length > MAX_OUTBOUND_CHARS ||
+      BODY_CTRL_RE.test(options.body) ||
+      stripInvisible(options.body) !== options.body)
+  ) {
+    throw new PluginCliError(
+      `Invalid --body value: expected 1-${MAX_OUTBOUND_CHARS} characters without control or invisible characters.`,
+      { code: "invalid_option" },
+    );
+  }
+  if (options["commit-message"] !== undefined) {
+    if (options["commit-message"].trim().length === 0 || options["commit-message"].length > MAX_OUTBOUND_CHARS) {
+      throw new PluginCliError(
+        `Invalid --commit-message value: expected 1-${MAX_OUTBOUND_CHARS} characters.`,
+        { code: "invalid_option" },
+      );
+    }
+    const cmCheck = validateCommitMessage(options["commit-message"].trim());
+    if (!cmCheck.ok) {
+      throw new PluginCliError(`Invalid --commit-message value: ${cmCheck.reason}`, { code: "invalid_option" });
+    }
   }
 }
 
@@ -89,12 +156,16 @@ function formatPublishCliResult(
   }
   if (result.status === "failed") {
     const p = result.publish;
+    const plan = result.preflight.plan;
+    const branchCreated = plan !== null && plan.createBranch && p.branch === plan.targetBranch;
+    const indexUpdated = plan !== null && plan.filesToStage.length > 0 && p.headSha !== null && !p.committed;
     const codeTag = p.errorCode ? ` [${p.errorCode}]` : "";
     const lines = [`Publish failed${codeTag}: ${p.error ?? "unknown error"}`];
-    if (p.committed || p.pushed || p.prUrl) {
+    if (branchCreated || indexUpdated || p.committed || p.pushed || p.prUrl) {
       const parts = [
-        `branch=${p.branch}`,
+        `branch=${p.branch}${branchCreated ? " (created)" : ""}`,
         `committed=${p.committed}`,
+        ...(indexUpdated ? ["staged=true"] : []),
         `pushed=${p.pushed}`,
         ...(p.headSha ? [`head=${p.headSha}`] : []),
         ...(p.prUrl ? [`PR #${p.prNumber}: ${p.prUrl}`] : []),
@@ -121,8 +192,7 @@ function formatPublishCliResult(
   return { exitCode: 1, stderr: `Publish ${result.status}: ${result.reason}\n` };
 }
 
-export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) => Promise<void> {
-  return async function shipPlugin(bb: BbPluginApi): Promise<void> {
+export default async function shipPlugin(bb: BbPluginApi): Promise<void> {
   const settings = bb.settings.define({
     defaultReviewMode: {
       type: "select",
@@ -219,6 +289,16 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
     hostOverride?: string,
     pathOverride?: string,
   ): Promise<{ hostId: string; root: string }> {
+    if (hostOverride !== undefined && hostOverride.trim().length === 0) {
+      throw new PluginCliError("Invalid --host value: expected a non-empty host id or name.", {
+        code: "invalid_option",
+      });
+    }
+    if (pathOverride !== undefined && pathOverride.length === 0) {
+      throw new PluginCliError("Invalid --path value: expected a non-empty path.", {
+        code: "invalid_option",
+      });
+    }
     const explicitHost = hostOverride?.trim() || undefined;
     const explicitPath = pathOverride !== undefined && pathOverride !== "" ? pathOverride : undefined;
     const cwdPath = ctx.cwd !== undefined && ctx.cwd !== "" ? ctx.cwd : undefined;
@@ -533,9 +613,19 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
           options: {
             path: { type: "string", description: "Absolute path to git checkout on the target host." },
             host: { type: "string", description: "Cloudroom host id or name." },
-            remote: { type: "string", description: "Git remote name (defaults to origin)." },
-            branch: { type: "string", description: "Target branch name (auto-created when on default branch)." },
-            base: { type: "string", description: "Target base branch for the PR (defaults to repo default branch)." },
+            remote: {
+              type: "string",
+              description: "Git remote name (defaults to origin, or the first GitHub/configured remote).",
+            },
+            branch: {
+              type: "string",
+              description: "Target branch name (auto-created when on the default/base branch or differing from current branch).",
+            },
+            base: {
+              type: "string",
+              description:
+                "Target base branch for the PR (defaults to an existing open PR's base branch when updating it, otherwise the repo default branch).",
+            },
             file: {
               type: "string",
               repeatable: true,
@@ -544,7 +634,10 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
             title: { type: "string", description: "PR title hint." },
             body: { type: "string", description: "PR description hint." },
             "commit-message": { type: "string", description: "Commit message to use when staging dirty changes." },
-            draft: { type: "boolean", description: "Create the PR as a draft." },
+            draft: {
+              type: "boolean",
+              description: "Create the PR as a draft (when omitted on an existing PR, preserves its current draft state).",
+            },
             "dry-run": { type: "boolean", description: "Run preflight and preview texts without modifying git or GitHub." },
             confirm: { type: "boolean", description: "Confirm headless publishing without an interactive thread card." },
             "allow-public-commit": { type: "boolean", description: "Allow non-interactive staging/committing on public repos." },
@@ -552,16 +645,59 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
             json: { type: "boolean", description: "Print JSON output." },
           },
           async run({ options }, ctx) {
+            throwIfAborted(ctx.signal);
             validatePublishCliOptions(options);
+            const threadId = ctx.threadId?.trim() || undefined;
+            if (threadId && !options["dry-run"]) {
+              throw new PluginCliError(
+                'Interactive publish confirmation UI ("ship-publish-confirm") is not yet shipped in this plugin build; threaded publishing is unavailable.',
+                {
+                  code: "interactive_confirm_unavailable",
+                  hint: "Use --dry-run to preview preflight and PR text in a thread, or run outside a thread with --confirm.",
+                },
+              );
+            }
+
             const { hostId, root } = await resolveHostAndRoot(ctx, options.host, options.path);
+            throwIfAborted(ctx.signal);
             if (root.length === 0 || root.length > 4096) {
               throw new PluginCliError("Checkout path exceeds maximum supported length.", { code: "invalid_option" });
             }
+
+            const callPreMutationHostRpc = async <
+              MethodName extends
+                | "inspectPublishContext"
+                | "computePins"
+                | "verifyPins"
+                | "scanOutboundForLocalSecrets",
+            >(
+              method: MethodName,
+              input: Parameters<typeof hostClient.call<MethodName>>[1],
+              timeoutMs: number,
+            ) => {
+              throwIfAborted(ctx.signal);
+              try {
+                const res = await hostClient.call(method, input, {
+                  hostId,
+                  ...(ctx.signal ? { signal: ctx.signal } : {}),
+                  timeoutMs,
+                });
+                throwIfAborted(ctx.signal);
+                return res;
+              } catch (err) {
+                if (err instanceof PluginCliError) throw err;
+                if (ctx.signal?.aborted || isAbortError(err)) {
+                  throw new PluginCliError("Publish command cancelled.", { code: "cancelled" });
+                }
+                throw err;
+              }
+            };
+
             const result: ShipPublishResult = await runShipPublish(
               {
                 hostId,
                 root,
-                threadId: ctx.threadId || undefined,
+                threadId,
                 remote: options.remote,
                 requestedBranch: options.branch,
                 baseBranch: options.base,
@@ -574,13 +710,10 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
                 confirm: options.confirm,
                 allowPublicCommit: options["allow-public-commit"],
                 includeFooter: !options["no-footer"],
-                minDwellMs: deps.minDwellMs,
-                nowMs: deps.nowMs,
-                monotonicMs: deps.monotonicMs,
               },
               {
                 inspectPublishContext: (input) =>
-                  hostClient.call(
+                  callPreMutationHostRpc(
                     "inspectPublishContext",
                     {
                       root: input.root,
@@ -589,14 +722,26 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
                       ...(input.requestedBranch !== undefined ? { requestedBranch: input.requestedBranch } : {}),
                       ...(input.includeFiles !== undefined ? { includeFiles: [...input.includeFiles] } : {}),
                     },
-                    { hostId },
+                    HOST_INSPECT_PUBLISH_TIMEOUT_MS,
                   ),
-                publishChanges: (input) => hostClient.call("publishChanges", input, { hostId }),
-                computePins: (input) => hostClient.call("computePins", input, { hostId }),
-                verifyPins: (input) => hostClient.call("verifyPins", input, { hostId }),
+                publishChanges: (input) => {
+                  throwIfAborted(ctx.signal);
+                  return hostClient.call("publishChanges", input, {
+                    hostId,
+                    ...(ctx.signal ? { signal: ctx.signal } : {}),
+                    timeoutMs: HOST_PUBLISH_CHANGES_TIMEOUT_MS,
+                  });
+                },
+                computePins: (input) => callPreMutationHostRpc("computePins", input, HOST_AUX_CHECK_TIMEOUT_MS),
+                verifyPins: (input) => callPreMutationHostRpc("verifyPins", input, HOST_AUX_CHECK_TIMEOUT_MS),
                 scanOutboundForLocalSecrets: (input) =>
-                  hostClient.call("scanOutboundForLocalSecrets", input, { hostId }),
-                requestInput: (req) => bb.ui.requestInput(req),
+                  callPreMutationHostRpc("scanOutboundForLocalSecrets", input, HOST_AUX_CHECK_TIMEOUT_MS),
+                requestInput: async () => {
+                  throw new PluginCliError(
+                    'Interactive publish confirmation UI ("ship-publish-confirm") is not yet shipped in this plugin build; threaded publishing is unavailable.',
+                    { code: "interactive_confirm_unavailable" },
+                  );
+                },
                 store,
               },
             );
@@ -607,9 +752,4 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
       },
     }),
   );
-  };
-}
-
-export default async function shipPlugin(bb: BbPluginApi): Promise<void> {
-  return createShipPlugin()(bb);
 }
