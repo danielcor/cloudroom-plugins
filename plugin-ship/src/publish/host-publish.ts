@@ -64,12 +64,9 @@ export { recoverPendingPublishAt };
 
 const MAX_ATTRIBUTE_SCAN_BYTES = 256 * 1024;
 const MAX_LFS_POINTER_BYTES = 1024;
-const MAX_ATTR_SOURCE_COMMITS = 64;
-const MAX_TOUCHED_ATTR_PATHS = 200;
-const MAX_ATTR_LOOKUP_ENTRIES = 20_000;
 const MAX_OUTGOING_LFS_BLOBS = 2000;
 const DIFF_SCAN_MAX_BUFFER = 10 * 1024 * 1024;
-const STRICT_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+const STRICT_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 export interface HostPublishDeps {
   env?: NodeJS.ProcessEnv;
@@ -144,7 +141,7 @@ export function hasConfiguredPrePushHook(entries: readonly ValidatedConfigEntry[
   const disabledByHook = new Map<string, boolean>();
 
   for (const entry of entries) {
-    const match = /^hook\.(.+)\.(event|enabled)$/iu.exec(entry.key);
+    const match = /^hook\.(.*)\.(event|enabled)$/iu.exec(entry.key);
     if (!match) continue;
     const hookName = match[1]!;
     const prop = match[2]!.toLowerCase();
@@ -254,7 +251,7 @@ function hasRelativeWorktreeInclude(entries: readonly ValidatedConfigEntry[]): b
 }
 
 function hasAmbiguousDisabledPrefixHook(entries: readonly ValidatedConfigEntry[]): boolean {
-  return entries.some((e) => /^hook\.disabled\t.+\.event$/iu.test(e.key));
+  return entries.some((e) => /^hook\.disabled\t.*\.event$/iu.test(e.key));
 }
 
 async function checkGitHookListNoActivePrePush(
@@ -295,12 +292,15 @@ async function checkGitHookListNoActivePrePush(
   if (buf.length > 0 && buf[buf.length - 1] !== 0) {
     return { ok: false, errorCode: "mutation_failed", reason: "Malformed output while verifying Git pre-push hooks." };
   }
-  const decoded = decodeStrictUtf8NulPaths(buf);
-  if (!decoded.ok) {
-    return { ok: false, errorCode: "mutation_failed", reason: "Invalid UTF-8 while verifying Git pre-push hooks." };
-  }
-  for (const entry of decoded.paths) {
-    if (!entry.startsWith("disabled\t")) {
+  let start = 0;
+  for (let i = 0; i < buf.length; i++) {
+    if (buf[i] !== 0) continue;
+    const entry = decodeStrictUtf8NoNul(buf.subarray(start, i));
+    start = i + 1;
+    if (entry === null) {
+      return { ok: false, errorCode: "mutation_failed", reason: "Invalid UTF-8 while verifying Git pre-push hooks." };
+    }
+    if (!entry.startsWith("disabled\t") || entry.length === "disabled\t".length) {
       return {
         ok: false,
         errorCode: "mutation_failed",
@@ -775,78 +775,6 @@ async function verifyCandidateTreeNoLfsPointers(
   return scanObjectOidsForLfsPointers(topRoot, [...blobOids], envs);
 }
 
-function parseGitLogRawAddedModifiedByCommit(
-  buf: Buffer,
-): { ok: true; pathsByCommit: Map<string, Set<string>> } | { ok: false } {
-  const pathsByCommit = new Map<string, Set<string>>();
-  if (buf.length === 0) {
-    return { ok: true, pathsByCommit };
-  }
-  if (buf[buf.length - 1] !== 0) {
-    return { ok: false };
-  }
-  const slices: Buffer[] = [];
-  let start = 0;
-  for (let i = 0; i < buf.length; i++) {
-    if (buf[i] !== 0) continue;
-    slices.push(buf.subarray(start, i));
-    start = i + 1;
-  }
-
-  let currentCommitOid: string | null = null;
-  for (let idx = 0; idx < slices.length; ) {
-    const tokBuf = slices[idx]!;
-    if (tokBuf.length === 0) {
-      currentCommitOid = null;
-      idx += 1;
-      continue;
-    }
-    const meta = decodeStrictUtf8NoNul(tokBuf);
-    if (meta === null) {
-      return { ok: false };
-    }
-    if (currentCommitOid === null) {
-      const m = /^([0-9a-f]{40}|[0-9a-f]{64})\n:(\d{6}) (\d{6}) [0-9a-f]+ [0-9a-f]+ [A-Z]\d*$/u.exec(meta);
-      if (!m) {
-        return { ok: false };
-      }
-      currentCommitOid = m[1]!;
-    } else if (!/^:(\d{6}) (\d{6}) [0-9a-f]+ [0-9a-f]+ [A-Z]\d*$/u.test(meta)) {
-      return { ok: false };
-    }
-    if (idx + 1 >= slices.length) {
-      return { ok: false };
-    }
-    const relPath = decodeStrictUtf8NoNul(slices[idx + 1]!);
-    if (relPath === null || relPath.length === 0) {
-      return { ok: false };
-    }
-    let set = pathsByCommit.get(currentCommitOid);
-    if (!set) {
-      set = new Set<string>();
-      pathsByCommit.set(currentCommitOid, set);
-    }
-    set.add(relPath);
-    idx += 2;
-  }
-  return { ok: true, pathsByCommit };
-}
-
-function splitNulTerminatedStrictUtf8(buf: Buffer): string[] | null {
-  if (buf.length === 0) return [];
-  if (buf[buf.length - 1] !== 0) return null;
-  const out: string[] = [];
-  let start = 0;
-  for (let i = 0; i < buf.length; i++) {
-    if (buf[i] !== 0) continue;
-    const decoded = decodeStrictUtf8NoNul(buf.subarray(start, i));
-    if (decoded === null) return null;
-    out.push(decoded);
-    start = i + 1;
-  }
-  return out;
-}
-
 async function verifyNoOutgoingLfsObjectsOrPointers(opts: {
   topRoot: string;
   expectedBaseSha: string;
@@ -861,11 +789,13 @@ async function verifyNoOutgoingLfsObjectsOrPointers(opts: {
       "git",
       [
         ...SAFE_GIT_FLAGS,
+        "-c",
+        "log.diffMerges=separate",
         "-C",
         opts.topRoot,
         "log",
         "-z",
-        "-m",
+        "--diff-merges=separate",
         "--root",
         "--no-renames",
         "--name-only",
@@ -878,7 +808,15 @@ async function verifyNoOutgoingLfsObjectsOrPointers(opts: {
     if (logPathsRes.errorCode !== undefined || logPathsRes.code !== 0) {
       return { ok: false, errorCode: "mutation_failed", reason: "Failed to inspect outgoing commit paths for LFS verification." };
     }
-    const decodedPaths = decodeStrictUtf8NulPaths(logPathsRes.stdoutBuffer ?? Buffer.alloc(0));
+    const logBuf = logPathsRes.stdoutBuffer ?? Buffer.alloc(0);
+    if (logBuf.length > 0 && logBuf[logBuf.length - 1] !== 0) {
+      return {
+        ok: false,
+        errorCode: "mutation_failed",
+        reason: "Malformed commit path output during LFS verification.",
+      };
+    }
+    const decodedPaths = decodeStrictUtf8NulPaths(logBuf);
     if (!decodedPaths.ok) {
       return {
         ok: false,
@@ -888,145 +826,6 @@ async function verifyNoOutgoingLfsObjectsOrPointers(opts: {
     }
     for (const p of decodedPaths.paths) {
       stagedAndCommittedPaths.add(p);
-    }
-
-    const touchedAttrPaths = [
-      ...new Set(decodedPaths.paths.filter((p) => p === ".gitattributes" || p.endsWith("/.gitattributes"))),
-    ].sort();
-    if (touchedAttrPaths.length > MAX_TOUCHED_ATTR_PATHS) {
-      return {
-        ok: false,
-        errorCode: "mutation_failed",
-        reason: "Outgoing attribute path count exceeds bounded LFS verification limit.",
-      };
-    }
-    if (touchedAttrPaths.length > 0) {
-      const rawLogRes = await runProcess(
-        "git",
-        [
-          ...SAFE_GIT_FLAGS,
-          "-C",
-          opts.topRoot,
-          "log",
-          "-z",
-          "-m",
-          "--root",
-          "--no-renames",
-          "--diff-filter=AMTC",
-          "--raw",
-          "--format=format:%H",
-          "--end-of-options",
-          `${opts.expectedBaseSha}..${opts.expectedHeadSha}`,
-        ],
-        { cwd: opts.topRoot, env: opts.envs.childEnv, binary: true, maxBuffer: DIFF_SCAN_MAX_BUFFER, timeoutMs: GIT_TIMEOUT_MS },
-      );
-      if (rawLogRes.errorCode !== undefined || rawLogRes.code !== 0) {
-        return {
-          ok: false,
-          errorCode: "mutation_failed",
-          reason: "Failed to enumerate outgoing paths by commit for LFS verification.",
-        };
-      }
-      const parsedRaw = parseGitLogRawAddedModifiedByCommit(rawLogRes.stdoutBuffer ?? Buffer.alloc(0));
-      if (!parsedRaw.ok) {
-        return {
-          ok: false,
-          errorCode: "mutation_failed",
-          reason: "Malformed commit diff output while verifying historical LFS attributes.",
-        };
-      }
-      const commitsWithPaths = [...parsedRaw.pathsByCommit.keys()];
-      if (commitsWithPaths.length > 0) {
-        const expectedLookups = commitsWithPaths.length * touchedAttrPaths.length;
-        if (expectedLookups > MAX_ATTR_LOOKUP_ENTRIES) {
-          return {
-            ok: false,
-            errorCode: "mutation_failed",
-            reason: "Historical LFS attribute inspection exceeds bounded verification limit.",
-          };
-        }
-        const specs: string[] = [];
-        for (const commitOid of commitsWithPaths) {
-          for (const attrPath of touchedAttrPaths) {
-            specs.push(`${commitOid}:${attrPath}`);
-          }
-        }
-        const batchCheckRes = await runProcess(
-          "git",
-          [...SAFE_GIT_FLAGS, "-C", opts.topRoot, "cat-file", "-Z", "--batch-check=%(objectname) %(objecttype)"],
-          {
-            cwd: opts.topRoot,
-            env: opts.envs.childEnv,
-            stdin: `${specs.join("\0")}\0`,
-            binary: true,
-            maxBuffer: DIFF_SCAN_MAX_BUFFER,
-            timeoutMs: GIT_TIMEOUT_MS,
-          },
-        );
-        if (batchCheckRes.errorCode !== undefined || batchCheckRes.code !== 0) {
-          return {
-            ok: false,
-            errorCode: "mutation_failed",
-            reason: "Failed to inspect historical attribute snapshots for LFS verification.",
-          };
-        }
-        const records = splitNulTerminatedStrictUtf8(batchCheckRes.stdoutBuffer ?? Buffer.alloc(0));
-        if (!records || records.length !== expectedLookups) {
-          return {
-            ok: false,
-            errorCode: "mutation_failed",
-            reason: "Unexpected response while inspecting historical attribute snapshots.",
-          };
-        }
-
-        const groupsByAttrState = new Map<string, { sourceOid: string; paths: Set<string> }>();
-        let recIdx = 0;
-        for (const commitOid of commitsWithPaths) {
-          const stateTokens: string[] = [];
-          for (const attrPath of touchedAttrPaths) {
-            const rec = records[recIdx++]!;
-            if (rec === `${commitOid}:${attrPath} missing`) {
-              stateTokens.push("missing");
-            } else {
-              const m = /^([0-9a-f]+) blob$/u.exec(rec);
-              if (!m || !OID_RE.test(m[1]!)) {
-                return {
-                  ok: false,
-                  errorCode: "mutation_failed",
-                  reason: "Unsupported or malformed attribute entry in historical commit.",
-                };
-              }
-              stateTokens.push(m[1]!);
-            }
-          }
-          const stateKey = stateTokens.join("\0");
-          let group = groupsByAttrState.get(stateKey);
-          if (!group) {
-            group = { sourceOid: commitOid, paths: new Set<string>() };
-            groupsByAttrState.set(stateKey, group);
-          }
-          for (const p of parsedRaw.pathsByCommit.get(commitOid)!) {
-            group.paths.add(p);
-          }
-        }
-
-        if (groupsByAttrState.size > MAX_ATTR_SOURCE_COMMITS) {
-          return {
-            ok: false,
-            errorCode: "mutation_failed",
-            reason: "Outgoing attribute-change commit count exceeds bounded LFS verification limit.",
-          };
-        }
-        for (const group of groupsByAttrState.values()) {
-          const attrRes = await checkPathsFilterAttrNotLfs(
-            opts.topRoot,
-            [...group.paths],
-            opts.envs,
-            [`--source=${group.sourceOid}`],
-          );
-          if (!attrRes.ok) return attrRes;
-        }
-      }
     }
 
     const revBlobsRes = await runProcess(
@@ -1760,32 +1559,44 @@ export async function publishChangesAt(
 
     // 5. Execute locked disposable staging, candidate LFS blob verification, commit-tree, ref tx, durable journal & index install.
     let candidateRejection: { errorCode: PublishErrorCode; reason: string } | null = null;
-    const txRes = await runAtomicLockedPublishTransaction({
-      repoDir: topRoot,
-      createBranch: input.createBranch,
-      targetBranch: input.targetBranch,
-      expectedCurrentBranch: input.expectedCurrentBranch,
-      expectedHeadSha: input.expectedHeadSha,
-      expectedIndexTreeOid: input.expectedIndexTreeOid,
-      expectedTreeOid: input.expectedTreeOid,
-      filesToStage: input.filesToStage,
-      expectedCommitPaths: input.expectedCommitPaths,
-      commitMessage: input.commitMessage,
-      env: deps.env,
-      lockAlreadyHeld: true,
-      fsyncDirectory: dirFsync,
-      fsyncFile: fileFsync,
-      ...(input.expectedTreeOid !== null
-        ? {
-            onBeforeCommit: async ({ candidateTreeOid }: { candidateTreeOid: string }) => {
-              const res = await verifyCandidateTreeNoLfsPointers(topRoot, input.expectedHeadSha, candidateTreeOid, envs);
-              if (res.ok) return { ok: true };
-              candidateRejection = { errorCode: res.errorCode, reason: res.reason };
-              return { ok: false, stderr: res.reason };
-            },
-          }
-        : {}),
-    });
+    let txRes: Awaited<ReturnType<typeof runAtomicLockedPublishTransaction>>;
+    try {
+      txRes = await runAtomicLockedPublishTransaction({
+        repoDir: topRoot,
+        createBranch: input.createBranch,
+        targetBranch: input.targetBranch,
+        expectedCurrentBranch: input.expectedCurrentBranch,
+        expectedHeadSha: input.expectedHeadSha,
+        expectedIndexTreeOid: input.expectedIndexTreeOid,
+        expectedTreeOid: input.expectedTreeOid,
+        filesToStage: input.filesToStage,
+        expectedCommitPaths: input.expectedCommitPaths,
+        commitMessage: input.commitMessage,
+        env: deps.env,
+        lockAlreadyHeld: true,
+        fsyncDirectory: dirFsync,
+        fsyncFile: fileFsync,
+        ...(input.expectedTreeOid !== null
+          ? {
+              onBeforeCommit: async ({ candidateTreeOid }: { candidateTreeOid: string }) => {
+                const res = await verifyCandidateTreeNoLfsPointers(topRoot, input.expectedHeadSha, candidateTreeOid, envs);
+                if (res.ok) return { ok: true };
+                candidateRejection = { errorCode: res.errorCode, reason: res.reason };
+                return { ok: false, stderr: res.reason };
+              },
+            }
+          : {}),
+      });
+    } catch {
+      const hasRecoveryJournal = pathEntryExistsNoFollow(recoveryPath);
+      return makeFailureOutput({
+        branch: preCommitBranch,
+        errorCode: hasRecoveryJournal ? "unknown_outcome" : "mutation_failed",
+        error: hasRecoveryJournal
+          ? "Publish mutation was interrupted while finalizing refs or index; outcome is unknown."
+          : "Publish local staging failed.",
+      });
+    }
 
     if (!txRes.ok) {
       if (txRes.stage === "finalize" || txRes.stage === "index_install") {

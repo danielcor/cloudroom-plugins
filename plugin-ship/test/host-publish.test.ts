@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { access, chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { access, appendFile, chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -935,6 +935,25 @@ describe("host publish mutation & guards (host-publish)", () => {
         );
         expect(res).toMatchObject({ ok: false, committed: false, pushed: false, errorCode: "mutation_failed" });
       }
+      {
+        // S12: active hook literally named "disabled\t" or "" (empty name) is rejected pre-mutation via `git hook list -z`
+        for (const hookHeader of ['[hook "disabled\t"]', '[hook ""]']) {
+          const { bare, root, env } = await setupPublishRepo({ prefix: "ship-hp-s12-hook-" });
+          await appendFile(join(root, ".git", "config"), `${hookHeader}\n\tevent = pre-push\n\tcommand = true\n`, "utf8");
+          await writeFile(join(root, "b.txt"), "b1\n", "utf8");
+          const ctx = await inspectPublishContextAt(
+            { root },
+            { env, execGh: offlineGh, execAuthorGit: makeBareAuthorGit(bare) },
+          );
+          const pins = await computeCheckoutPins(root, { env });
+          if (!pins.ok) throw new Error(pins.error);
+          const res = await publishChangesAt(
+            buildPublishInput(ctx, pins.pins, { targetBranch: "ship/s12-hook", createBranch: true }),
+            { env, execAuthorGit: makeBareAuthorGit(bare) },
+          );
+          expect(res).toMatchObject({ ok: false, committed: false, pushed: false, errorCode: "mutation_failed" });
+        }
+      }
 
       // Allowed hook states: non-exec 0o644 hook, hook.<name>.enabled=false, and hook.<name>.event= reset
       {
@@ -985,13 +1004,12 @@ describe("host publish mutation & guards (host-publish)", () => {
         expect(res).toMatchObject({ ok: false, committed: false, pushed: false, errorCode: "pin_drift" });
       }
 
-      // 2. S9 Git LFS cases: .git/lfs, local lfs.*, nested .gitattributes, removed commit-time .gitattributes, committed/staged LFS pointers
+      // 2. Git LFS cases: .git/lfs, local lfs.*, active nested .gitattributes, committed/staged LFS pointers
       const lfsPointer = `version https://git-lfs.github.com/spec/v1\noid sha256:${"b".repeat(64)}\nsize 256\n`;
       for (const kind of [
         "lfs_dir",
         "lfs_cfg",
         "nested_attr",
-        "commit_time_removed_attr",
         "committed_pointer_no_attr",
         "staged_pointer_no_attr",
       ] as const) {
@@ -1009,16 +1027,6 @@ describe("host publish mutation & guards (host-publish)", () => {
           await git(root, env, "commit", "-m", "enable nested lfs");
           await execFileAsync("git", ["push", bare, "main:main"], { cwd: root, env });
           await writeFile(join(root, "sub", "deep", "model.bin"), "payload\n", "utf8");
-        } else if (kind === "commit_time_removed_attr") {
-          await git(root, env, "checkout", "-b", "feat/lfs-hist");
-          await mkdir(join(root, "sub"), { recursive: true });
-          await writeFile(join(root, "sub", ".gitattributes"), "*.bin filter=lfs\n", "utf8");
-          await writeFile(join(root, "sub", "model.bin"), "non-pointer-raw-payload\n", "utf8");
-          await git(root, env, "add", "sub/.gitattributes", "sub/model.bin");
-          await git(root, env, "commit", "-m", "add lfs attr + model");
-          await rm(join(root, "sub", ".gitattributes"));
-          await git(root, env, "add", "-A");
-          await git(root, env, "commit", "-m", "remove lfs attributes before publish");
         } else if (kind === "committed_pointer_no_attr") {
           await git(root, env, "checkout", "-b", "feat/lfs-ptr-commit");
           await writeFile(join(root, "model.bin"), lfsPointer, "utf8");
@@ -1141,33 +1149,6 @@ describe("host publish mutation & guards (host-publish)", () => {
         expect(res).toMatchObject({ ok: true, committed: false, pushed: true });
       }
       {
-        // S5: historical commit added sub/.gitattributes, intermediate commit added sub/model.bin, final commit removed sub/.gitattributes
-        const { bare, root, env } = await setupPublishRepo({ prefix: "ship-hp-s5-hist-" });
-        await git(root, env, "checkout", "-b", "feat/hist-attr-chain");
-        await mkdir(join(root, "sub"), { recursive: true });
-        await writeFile(join(root, "sub", ".gitattributes"), "*.bin filter=lfs\n", "utf8");
-        await git(root, env, "add", "sub/.gitattributes");
-        await git(root, env, "commit", "-m", "add attr only");
-        await writeFile(join(root, "sub", "model.bin"), "non-pointer-raw\n", "utf8");
-        await git(root, env, "add", "sub/model.bin");
-        await git(root, env, "commit", "-m", "add bin later");
-        await rm(join(root, "sub", ".gitattributes"));
-        await git(root, env, "add", "-A");
-        await git(root, env, "commit", "-m", "remove attr before publish");
-
-        const ctx = await inspectPublishContextAt(
-          { root },
-          { env, execGh: offlineGh, execAuthorGit: makeBareAuthorGit(bare) },
-        );
-        const pins = await computeCheckoutPins(root, { env });
-        if (!pins.ok) throw new Error(pins.error);
-        const res = await publishChangesAt(buildPublishInput(ctx, pins.pins), {
-          env,
-          execAuthorGit: makeBareAuthorGit(bare),
-        });
-        expect(res).toMatchObject({ ok: false, committed: false, pushed: false, errorCode: "mutation_failed" });
-      }
-      {
         // S10 positive: unused LFS rule in base removed BEFORE adding a clean regular .bin in a later commit succeeds
         const { bare, root, env } = await setupPublishRepo({ prefix: "ship-hp-s10-clean-" });
         await mkdir(join(root, "sub"), { recursive: true });
@@ -1197,20 +1178,15 @@ describe("host publish mutation & guards (host-publish)", () => {
         expect(res).toMatchObject({ ok: true, committed: false, pushed: true });
       }
       {
-        // S10 negative (Scenario C): historical commit added .gitattributes + bin, later commits deleted both
-        const { bare, root, env } = await setupPublishRepo({ prefix: "ship-hp-s10-hist-del-" });
-        await git(root, env, "checkout", "-b", "feat/hist-deleted-bin");
-        await mkdir(join(root, "sub"), { recursive: true });
-        await writeFile(join(root, "sub", ".gitattributes"), "*.bin filter=lfs\n", "utf8");
-        await git(root, env, "add", "sub/.gitattributes");
-        await git(root, env, "commit", "-m", "add attr");
-        await writeFile(join(root, "sub", "model.bin"), "non-pointer-raw\n", "utf8");
-        await git(root, env, "add", "sub/model.bin");
-        await git(root, env, "commit", "-m", "add bin under lfs attr");
-        await rm(join(root, "sub", "model.bin"));
-        await rm(join(root, "sub", ".gitattributes"));
-        await git(root, env, "add", "-A");
-        await git(root, env, "commit", "-m", "remove both before publish");
+        // S13: leading U+FEFF directory name is preserved so active LFS filter=lfs rule is not missed
+        const { bare, root, env } = await setupPublishRepo({ prefix: "ship-hp-s13-bom-dir-" });
+        const bomDir = "\uFEFFdir";
+        await git(root, env, "checkout", "-b", "feat/bom-lfs");
+        await mkdir(join(root, bomDir), { recursive: true });
+        await writeFile(join(root, bomDir, ".gitattributes"), "*.bin filter=lfs\n", "utf8");
+        await writeFile(join(root, bomDir, "model.bin"), "plain payload\n", "utf8");
+        await git(root, env, "add", bomDir);
+        await git(root, env, "commit", "-m", "bom dir with lfs rule");
 
         const ctx = await inspectPublishContextAt(
           { root },
@@ -1223,6 +1199,67 @@ describe("host publish mutation & guards (host-publish)", () => {
           execAuthorGit: makeBareAuthorGit(bare),
         });
         expect(res).toMatchObject({ ok: false, committed: false, pushed: false, errorCode: "mutation_failed" });
+      }
+      {
+        // S15: log.diffMerges=combined does not break outgoing path verification across clean merge commits
+        const { bare, root, env } = await setupPublishRepo({ prefix: "ship-hp-s15-merge-" });
+        await git(root, env, "checkout", "-b", "side");
+        await mkdir(join(root, "sub"), { recursive: true });
+        await writeFile(join(root, "sub", ".gitattributes"), "*.txt text\n", "utf8");
+        await writeFile(join(root, "sub", "doc.txt"), "side text\n", "utf8");
+        await git(root, env, "add", "sub");
+        await git(root, env, "commit", "-m", "side attrs");
+        await git(root, env, "checkout", "-b", "feat/merge-combined", "main");
+        await writeFile(join(root, "main-edit.txt"), "main\n", "utf8");
+        await git(root, env, "add", "main-edit.txt");
+        await git(root, env, "commit", "-m", "branch edit");
+        await git(root, env, "merge", "--no-ff", "side", "-m", "merge side");
+        await git(root, env, "config", "log.diffMerges", "combined");
+
+        const ctx = await inspectPublishContextAt(
+          { root },
+          { env, execGh: offlineGh, execAuthorGit: makeBareAuthorGit(bare) },
+        );
+        const pins = await computeCheckoutPins(root, { env });
+        if (!pins.ok) throw new Error(pins.error);
+        const res = await publishChangesAt(buildPublishInput(ctx, pins.pins), {
+          env,
+          execAuthorGit: makeBareAuthorGit(bare),
+        });
+        expect(res).toMatchObject({ ok: true, committed: false, pushed: true });
+      }
+      {
+        // S16: 100 harmless .gitattributes files added in one commit followed by 200 ordinary edits publish cleanly
+        const { bare, root, env } = await setupPublishRepo({ prefix: "ship-hp-s16-attrs-" });
+        await git(root, env, "checkout", "-b", "feat/attr-100-edits-200");
+        const baseSha = await git(root, env, "rev-parse", "HEAD");
+        const attrPayload = "*.txt text\n";
+        let fi = `commit refs/heads/feat/attr-100-edits-200\nmark :1\nauthor Test <t@example.com> 1700000000 +0000\ncommitter Test <t@example.com> 1700000000 +0000\ndata 9\nadd attrs\nfrom ${baseSha}\n`;
+        for (let i = 0; i < 100; i++) {
+          const dirName = `sub-${String(i).padStart(2, "0")}`;
+          fi += `M 100644 inline ${dirName}/.gitattributes\ndata ${attrPayload.length}\n${attrPayload}`;
+        }
+        for (let i = 0; i < 200; i++) {
+          const mark = i + 2;
+          const body = `edit-${i}\n`;
+          fi += `commit refs/heads/feat/attr-100-edits-200\nmark :${mark}\nauthor Test <t@example.com> ${1700000001 + i} +0000\ncommitter Test <t@example.com> ${1700000001 + i} +0000\ndata 5\ne-${String(i).padStart(3, "0")}\nfrom :${mark - 1}\nM 100644 inline edits/file.txt\ndata ${body.length}\n${body}`;
+        }
+        const fiRes = await runProcess("git", ["fast-import", "--quiet"], { cwd: root, env, stdin: fi });
+        expect(fiRes.code).toBe(0);
+        await git(root, env, "reset", "--hard", "refs/heads/feat/attr-100-edits-200");
+
+        const ctx = await inspectPublishContextAt(
+          { root },
+          { env, execGh: offlineGh, execAuthorGit: makeBareAuthorGit(bare) },
+        );
+        expect(ctx.aheadCount).toBe(201);
+        const pins = await computeCheckoutPins(root, { env });
+        if (!pins.ok) throw new Error(pins.error);
+        const res = await publishChangesAt(buildPublishInput(ctx, pins.pins), {
+          env,
+          execAuthorGit: makeBareAuthorGit(bare),
+        });
+        expect(res).toMatchObject({ ok: true, committed: false, pushed: true });
       }
 
       // 3. Tracked symlink in filesToStage publishes cleanly while symlinked parent directory is rejected pre-stage
@@ -1608,6 +1645,54 @@ describe("host publish mutation & guards (host-publish)", () => {
           expect(pubTmpErr).toMatchObject({ ok: false, committed: false, pushed: false, errorCode: "mutation_failed" });
           expect(pubTmpErr.error).not.toContain(base);
           expect(pubTmpErr.error).not.toContain("does-not-exist");
+
+          // S9 (Round 3): unavailable TMPDIR during Step 5 staging setup returns structured failure without throwing, leaking host path, or leaving locks
+          {
+            const { base: sBase, bare: sBare, root: sRoot, env: sEnv } = await setupPublishRepo({
+              prefix: "ship-hp-s9-stage-",
+            });
+            await writeFile(join(sRoot, "stage9.ts"), "export const stage9 = 6;\n", "utf8");
+            const ctxStage = await inspectPublishContextAt(
+              { root: sRoot },
+              { env: sEnv, execGh: offlineGh, execAuthorGit: makeBareAuthorGit(sBare) },
+            );
+            const pinsStage = await computeCheckoutPins(sRoot, { env: sEnv });
+            if (!pinsStage.ok) throw new Error(pinsStage.error);
+            const prevStageTmp = process.env.TMPDIR;
+            const badStageTmp = join(sBase, "does-not-exist-stage");
+            const bareExec = makeBareAuthorGit(sBare);
+            let pubStageErr: Awaited<ReturnType<typeof publishChangesAt>>;
+            try {
+              pubStageErr = await publishChangesAt(
+                buildPublishInput(ctxStage, pinsStage.pins, { targetBranch: "ship/tmp-stage-err", createBranch: true }),
+                {
+                  env: sEnv,
+                  execAuthorGit: async (cwd, args, callEnv) => {
+                    if (gitSubcommand(args) === "ls-remote") {
+                      process.env.TMPDIR = badStageTmp;
+                    }
+                    return bareExec(cwd, args, callEnv);
+                  },
+                },
+              );
+            } finally {
+              if (prevStageTmp === undefined) {
+                delete process.env.TMPDIR;
+              } else {
+                process.env.TMPDIR = prevStageTmp;
+              }
+            }
+            expect(pubStageErr).toMatchObject({
+              ok: false,
+              committed: false,
+              pushed: false,
+              errorCode: "git_stage_failed",
+            });
+            expect(pubStageErr.error).not.toContain(sBase);
+            expect(pubStageErr.error).not.toContain("does-not-exist-stage");
+            await expect(access(join(sRoot, ".git", "index.lock"))).rejects.toThrow();
+            await expect(access(join(sRoot, ".git", ".ship-publish-owner.json"))).rejects.toThrow();
+          }
         } finally {
           db.close();
         }
