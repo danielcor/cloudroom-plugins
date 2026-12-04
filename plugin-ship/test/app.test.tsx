@@ -46,6 +46,7 @@ function makeInteraction(
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+  vi.unstubAllGlobals();
 });
 
 describe("ship app confirmation UI", () => {
@@ -195,6 +196,7 @@ describe("ship app confirmation UI", () => {
         interaction: makeInteraction(
           makePayload({
             isPrivate: false,
+            createBranch: false,
             filesToStage: ["dir/evil\nline\x1b[31m\u202E.ts"],
             expectedCommitPaths: ["dir/evil\nline\x1b[31m\u202E.ts"],
             existingPrNumber: 55,
@@ -252,6 +254,7 @@ describe("ship app confirmation UI", () => {
     const slot = renderSlot(registration, {
       interaction: makeInteraction(
         makePayload({
+          createBranch: false,
           filesToStage: [],
           expectedCommitPaths: [],
           commitMessage: "",
@@ -301,6 +304,14 @@ describe("ship app confirmation UI", () => {
     expect(approveBtn().disabled).toBe(true);
     fireEvent.change(slot.getByLabelText("PR title"), { target: { value: `Leak ${fakeGhToken}` } });
     expect(approveBtn().disabled).toBe(true);
+    expect(slot.getByRole("alert").textContent).toMatch(/Potential secret detected in PR title/i);
+    fireEvent.submit(approveBtn().closest("form")!);
+    expect(submit).not.toHaveBeenCalled();
+
+    fireEvent.change(slot.getByLabelText("PR title"), { target: { value: "API_TOKEN=" } });
+    expect(approveBtn().disabled).toBe(true);
+    expect((slot.getByLabelText("PR title") as HTMLInputElement).getAttribute("aria-invalid")).toBe("true");
+    expect((slot.getByLabelText("PR description") as HTMLTextAreaElement).getAttribute("aria-invalid")).toBe("false");
     expect(slot.getByRole("alert").textContent).toMatch(/Potential secret detected in PR title/i);
     fireEvent.submit(approveBtn().closest("form")!);
     expect(submit).not.toHaveBeenCalled();
@@ -391,6 +402,7 @@ describe("ship app confirmation UI", () => {
     const unsafeUrlSlot = renderSlot(registration, {
       interaction: makeInteraction(
         makePayload({
+          createBranch: false,
           existingPrNumber: 55,
           existingPrUrl: "javascript:alert(1)",
         }),
@@ -400,6 +412,66 @@ describe("ship app confirmation UI", () => {
     });
     expect(unsafeUrlSlot.getByRole("alert").textContent).toContain("invalid or mismatched existing PR URL");
     expect(unsafeUrlSlot.queryByRole("button", { name: /Approve|Wait/i })).toBeNull();
+
+    cleanup();
+
+    const conflictingBranchAndPrSlot = renderSlot(registration, {
+      interaction: makeInteraction(
+        makePayload({
+          createBranch: true,
+          existingPrNumber: 55,
+          existingPrUrl: "https://github.com/octocat/hello-world/pull/55",
+          dwellMs: 0,
+        }),
+      ),
+      submit: async () => undefined,
+      cancel,
+    });
+    expect(conflictingBranchAndPrSlot.getByRole("alert").textContent).toContain(
+      "cannot both create a new branch and update an existing PR",
+    );
+    expect(conflictingBranchAndPrSlot.queryByRole("button", { name: /Approve|Wait/i })).toBeNull();
+  });
+
+  it("renders and scans secrets/JWTs cleanly when Node Buffer is absent", async () => {
+    vi.stubGlobal("Buffer", undefined);
+    expect(typeof globalThis.Buffer).toBe("undefined");
+
+    const app = await loadPluginApp(() => import("../app.js"));
+    const registration = app.pendingInteractions[0]!;
+    const submit = vi.fn(async () => undefined);
+
+    const slot = renderSlot(registration, {
+      interaction: makeInteraction(
+        makePayload({
+          prBody: "See status.example.com",
+          dwellMs: 0,
+        }),
+      ),
+      submit,
+      cancel: async () => undefined,
+    });
+
+    const approveBtn = () => slot.getByRole("button", { name: "Approve & Publish" }) as HTMLButtonElement;
+    expect(slot.queryByRole("alert")).toBeNull();
+    expect(approveBtn().disabled).toBe(false);
+
+    const fakeJwt = ["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxIn0", "c2lnbmF0dXJlMTIz"].join(".");
+    fireEvent.change(slot.getByLabelText("PR description"), { target: { value: `Leak ${fakeJwt}` } });
+    expect(approveBtn().disabled).toBe(true);
+    expect(slot.getByRole("alert").textContent).toMatch(/Potential secret detected in PR description \(JSON Web Token\)/i);
+    fireEvent.submit(approveBtn().closest("form")!);
+    expect(submit).not.toHaveBeenCalled();
+
+    // Preserves canonical base64url, strict UTF-8, and BOM rejection without false positives.
+    for (const safeDotToken of [
+      "e30.e30.abcdefghij",
+      "eyJhbGciOiJub25lIn0.gH0.",
+      "77u_e30.e30.c2lnbmF0dXJlMTIz",
+    ]) {
+      fireEvent.change(slot.getByLabelText("PR description"), { target: { value: `Text ${safeDotToken}` } });
+      expect(approveBtn().disabled).toBe(false);
+    }
   });
 
   it("accepts valid dwell durations longer than one hour", async () => {

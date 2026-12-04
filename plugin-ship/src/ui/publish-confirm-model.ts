@@ -170,6 +170,9 @@ export function parsePublishConfirmPayload(
     }
     existingPrNumber = raw.existingPrNumber;
     existingPrUrl = raw.existingPrUrl;
+    if (raw.createBranch) {
+      return { ok: false, error: "Confirmation payload cannot both create a new branch and update an existing PR." };
+    }
   }
 
   if (
@@ -258,7 +261,11 @@ export function validateConfirmEdits(input: {
     if (!errors.prTitle && !errors.prBody) {
       const combinedSecret = findSecrets(`${prTitle}\n${prBody}`)[0];
       if (combinedSecret) {
-        errors.prBody = `Potential secret detected in PR title/description (${combinedSecret.kind}).`;
+        if (combinedSecret.line === 1) {
+          errors.prTitle = `Potential secret detected in PR title (${combinedSecret.kind}).`;
+        } else {
+          errors.prBody = `Potential secret detected in PR description (${combinedSecret.kind}).`;
+        }
       }
     }
   }
