@@ -14,17 +14,26 @@ import {
 } from "./src/contract.js";
 import { MIGRATIONS, ShipStore, type RepoDefaults } from "./src/db.js";
 import { runShipPublish, type ShipPublishResult } from "./src/publish/publisher.js";
-import { isNeverEditPath, isSecretFilename, stripInvisible } from "./src/safety/never-edit.js";
-import { MAX_OUTBOUND_CHARS, validateCommitMessage } from "./src/safety/outbound-text.js";
+import { isNeverEditPath, isSecretFilename } from "./src/safety/never-edit.js";
+import { MAX_OUTBOUND_CHARS } from "./src/safety/outbound-text.js";
 
 export const PLUGIN_VERSION = "0.1.0";
 
 const POSITIVE_INT_SCHEMA = z.number().int();
-const HOST_INSPECT_PUBLISH_TIMEOUT_MS = 180_000;
-const HOST_PUBLISH_CHANGES_TIMEOUT_MS = 300_000;
-const HOST_AUX_CHECK_TIMEOUT_MS = 60_000;
-const TITLE_CTRL_RE = /[\r\n\x00-\x1F\x7F\u2028\u2029]/u;
-const BODY_CTRL_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\u2028\u2029]/u;
+const HOST_INSPECT_PUBLISH_TIMEOUT_MS = 300_000;
+const HOST_PUBLISH_CHANGES_TIMEOUT_MS = 600_000;
+const HOST_AUX_CHECK_TIMEOUT_MS = 120_000;
+
+export interface ShipPluginDeps {
+  /**
+   * Enable interactive `ship-publish-confirm` thread cards.
+   * Defaults to `false` until `bb.app` ships the `ship-publish-confirm` renderer.
+   */
+  interactiveConfirmEnabled?: boolean;
+  minDwellMs?: number;
+  nowMs?: () => number;
+  monotonicMs?: () => number;
+}
 
 function isAbortError(err: unknown): boolean {
   if (typeof err !== "object" || err === null) return false;
@@ -72,56 +81,82 @@ function validatePublishCliOptions(options: {
       });
     }
   }
-  if (
-    options.file !== undefined &&
-    (options.file.length > 50_000 || options.file.some((f) => f.length === 0 || f.length > 4096 || f.includes("\0")))
-  ) {
-    throw new PluginCliError("Invalid --file value: expected 1-4096 characters per path.", {
-      code: "invalid_option",
-    });
+  if (options.file !== undefined) {
+    if (options.file.length > 50_000) {
+      throw new PluginCliError("Invalid --file value: at most 50,000 paths are allowed.", {
+        code: "invalid_option",
+      });
+    }
+    if (options.file.some((f) => f.length === 0 || f.length > 4096 || f.includes("\0"))) {
+      throw new PluginCliError("Invalid --file value: expected 1-4096 characters per path.", {
+        code: "invalid_option",
+      });
+    }
   }
-  if (
-    options.title !== undefined &&
-    (options.title.trim().length === 0 ||
-      options.title.length > 500 ||
-      TITLE_CTRL_RE.test(options.title) ||
-      stripInvisible(options.title) !== options.title)
-  ) {
-    throw new PluginCliError(
-      "Invalid --title value: expected 1-500 characters without line breaks, control, or invisible characters.",
-      { code: "invalid_option" },
-    );
+  if (options.title !== undefined) {
+    const trimmed = options.title.trim();
+    if (trimmed.length === 0 || trimmed.length > 500) {
+      throw new PluginCliError("Invalid --title value: expected 1-500 non-blank characters.", {
+        code: "invalid_option",
+      });
+    }
   }
-  if (
-    options.body !== undefined &&
-    (options.body.trim().length === 0 ||
-      options.body.length > MAX_OUTBOUND_CHARS ||
-      BODY_CTRL_RE.test(options.body) ||
-      stripInvisible(options.body) !== options.body)
-  ) {
-    throw new PluginCliError(
-      `Invalid --body value: expected 1-${MAX_OUTBOUND_CHARS} characters without control or invisible characters.`,
-      { code: "invalid_option" },
-    );
-  }
-  if (options["commit-message"] !== undefined) {
-    if (options["commit-message"].trim().length === 0 || options["commit-message"].length > MAX_OUTBOUND_CHARS) {
+  if (options.body !== undefined) {
+    const trimmed = options.body.trim();
+    if (trimmed.length === 0 || trimmed.length > MAX_OUTBOUND_CHARS) {
       throw new PluginCliError(
-        `Invalid --commit-message value: expected 1-${MAX_OUTBOUND_CHARS} characters.`,
+        `Invalid --body value: expected 1-${MAX_OUTBOUND_CHARS} non-blank characters.`,
         { code: "invalid_option" },
       );
     }
-    const cmCheck = validateCommitMessage(options["commit-message"].trim());
-    if (!cmCheck.ok) {
-      throw new PluginCliError(`Invalid --commit-message value: ${cmCheck.reason}`, { code: "invalid_option" });
+  }
+  if (options["commit-message"] !== undefined) {
+    const trimmed = options["commit-message"].trim();
+    if (trimmed.length === 0 || trimmed.length > MAX_OUTBOUND_CHARS) {
+      throw new PluginCliError(
+        `Invalid --commit-message value: expected 1-${MAX_OUTBOUND_CHARS} non-blank characters.`,
+        { code: "invalid_option" },
+      );
     }
   }
 }
 
 function formatPublishCliResult(
-  result: ShipPublishResult,
+  rawResult: ShipPublishResult,
   json: boolean,
+  interactiveConfirmEnabled: boolean,
 ): { exitCode: number; stdout?: string; stderr?: string } {
+  let result = rawResult;
+  if (!interactiveConfirmEnabled) {
+    if (result.status === "confirmation_required") {
+      result = {
+        ...result,
+        reason: "Pass --confirm to publish headlessly (interactive thread confirmation UI is not yet shipped in this plugin build).",
+      };
+    } else if (
+      result.status === "blocked" &&
+      result.preflight.blockers.some((b) => b.code === "public_repo_auto_commit_refused")
+    ) {
+      result = {
+        ...result,
+        preflight: {
+          ...result.preflight,
+          blockers: result.preflight.blockers.map((b) =>
+            b.code === "public_repo_auto_commit_refused"
+              ? {
+                  ...b,
+                  message: b.message.replace(
+                    "Pass --allow-public-commit or confirm interactively.",
+                    "Pass --allow-public-commit to allow headless committing.",
+                  ),
+                }
+              : b,
+          ),
+        },
+      };
+    }
+  }
+
   const exitCode = result.status === "published" || result.status === "dry_run" ? 0 : 1;
   if (json) {
     return { exitCode, stdout: `${JSON.stringify(result, null, 2)}\n` };
@@ -138,7 +173,7 @@ function formatPublishCliResult(
     const firstCommitLine = result.commitMessage.split(/\r?\n/u, 1)[0] ?? "";
     const lines = [
       `Dry-run OK for ${plan.repoSlug} (${plan.isPrivate ? "private" : "public"})`,
-      `Branch: ${plan.targetBranch} -> ${plan.baseBranch}${plan.createBranch ? " (new)" : ""}`,
+      `Branch: ${plan.targetBranch}${plan.createBranch ? " (new)" : ""} -> ${plan.baseBranch}`,
       `Files to stage: ${plan.filesToStage.length} | Commit delta: ${plan.expectedCommitPaths.length} | Ahead commits: ${plan.aheadCount}`,
       ...(plan.expectedCommitPaths.length > 0 ? [`Commit message: ${firstCommitLine}`] : []),
       `PR title: ${result.prTitle}`,
@@ -192,7 +227,9 @@ function formatPublishCliResult(
   return { exitCode: 1, stderr: `Publish ${result.status}: ${result.reason}\n` };
 }
 
-export default async function shipPlugin(bb: BbPluginApi): Promise<void> {
+export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) => Promise<void> {
+  const interactiveConfirmEnabled = deps.interactiveConfirmEnabled === true;
+  return async function shipPlugin(bb: BbPluginApi): Promise<void> {
   const settings = bb.settings.define({
     defaultReviewMode: {
       type: "select",
@@ -289,16 +326,6 @@ export default async function shipPlugin(bb: BbPluginApi): Promise<void> {
     hostOverride?: string,
     pathOverride?: string,
   ): Promise<{ hostId: string; root: string }> {
-    if (hostOverride !== undefined && hostOverride.trim().length === 0) {
-      throw new PluginCliError("Invalid --host value: expected a non-empty host id or name.", {
-        code: "invalid_option",
-      });
-    }
-    if (pathOverride !== undefined && pathOverride.length === 0) {
-      throw new PluginCliError("Invalid --path value: expected a non-empty path.", {
-        code: "invalid_option",
-      });
-    }
     const explicitHost = hostOverride?.trim() || undefined;
     const explicitPath = pathOverride !== undefined && pathOverride !== "" ? pathOverride : undefined;
     const cwdPath = ctx.cwd !== undefined && ctx.cwd !== "" ? ctx.cwd : undefined;
@@ -648,15 +675,16 @@ export default async function shipPlugin(bb: BbPluginApi): Promise<void> {
             throwIfAborted(ctx.signal);
             validatePublishCliOptions(options);
             const threadId = ctx.threadId?.trim() || undefined;
-            if (threadId && !options["dry-run"]) {
+            if (threadId && !options["dry-run"] && !interactiveConfirmEnabled) {
               throw new PluginCliError(
                 'Interactive publish confirmation UI ("ship-publish-confirm") is not yet shipped in this plugin build; threaded publishing is unavailable.',
                 {
                   code: "interactive_confirm_unavailable",
-                  hint: "Use --dry-run to preview preflight and PR text in a thread, or run outside a thread with --confirm.",
+                  hint: "Use --dry-run to preview headless preflight and PR text, or run outside a thread with --confirm.",
                 },
               );
             }
+            const effectiveThreadId = interactiveConfirmEnabled ? threadId : undefined;
 
             const { hostId, root } = await resolveHostAndRoot(ctx, options.host, options.path);
             throwIfAborted(ctx.signal);
@@ -664,6 +692,7 @@ export default async function shipPlugin(bb: BbPluginApi): Promise<void> {
               throw new PluginCliError("Checkout path exceeds maximum supported length.", { code: "invalid_option" });
             }
 
+            let cancelledBeforePublishDispatch = false;
             const callPreMutationHostRpc = async <
               MethodName extends
                 | "inspectPublishContext"
@@ -697,7 +726,7 @@ export default async function shipPlugin(bb: BbPluginApi): Promise<void> {
               {
                 hostId,
                 root,
-                threadId,
+                threadId: effectiveThreadId,
                 remote: options.remote,
                 requestedBranch: options.branch,
                 baseBranch: options.base,
@@ -710,6 +739,9 @@ export default async function shipPlugin(bb: BbPluginApi): Promise<void> {
                 confirm: options.confirm,
                 allowPublicCommit: options["allow-public-commit"],
                 includeFooter: !options["no-footer"],
+                minDwellMs: deps.minDwellMs,
+                nowMs: deps.nowMs,
+                monotonicMs: deps.monotonicMs,
               },
               {
                 inspectPublishContext: (input) =>
@@ -725,7 +757,10 @@ export default async function shipPlugin(bb: BbPluginApi): Promise<void> {
                     HOST_INSPECT_PUBLISH_TIMEOUT_MS,
                   ),
                 publishChanges: (input) => {
-                  throwIfAborted(ctx.signal);
+                  if (ctx.signal?.aborted) {
+                    cancelledBeforePublishDispatch = true;
+                    throw new PluginCliError("Publish command cancelled.", { code: "cancelled" });
+                  }
                   return hostClient.call("publishChanges", input, {
                     hostId,
                     ...(ctx.signal ? { signal: ctx.signal } : {}),
@@ -736,20 +771,44 @@ export default async function shipPlugin(bb: BbPluginApi): Promise<void> {
                 verifyPins: (input) => callPreMutationHostRpc("verifyPins", input, HOST_AUX_CHECK_TIMEOUT_MS),
                 scanOutboundForLocalSecrets: (input) =>
                   callPreMutationHostRpc("scanOutboundForLocalSecrets", input, HOST_AUX_CHECK_TIMEOUT_MS),
-                requestInput: async () => {
-                  throw new PluginCliError(
-                    'Interactive publish confirmation UI ("ship-publish-confirm") is not yet shipped in this plugin build; threaded publishing is unavailable.',
-                    { code: "interactive_confirm_unavailable" },
-                  );
+                requestInput: async (req) => {
+                  if (!interactiveConfirmEnabled) {
+                    throw new PluginCliError(
+                      'Interactive publish confirmation UI ("ship-publish-confirm") is not yet shipped in this plugin build; threaded publishing is unavailable.',
+                      { code: "interactive_confirm_unavailable" },
+                    );
+                  }
+                  throwIfAborted(ctx.signal);
+                  const res = await bb.ui.requestInput(req, ctx.signal ? { signal: ctx.signal } : undefined);
+                  if (ctx.signal?.aborted) {
+                    return { outcome: "cancelled", reason: "request-aborted" };
+                  }
+                  return res;
                 },
-                store,
+                store: {
+                  appendAudit: (entry) => {
+                    if (cancelledBeforePublishDispatch && entry.action === "publish.unknown_outcome") {
+                      return 0;
+                    }
+                    return store.appendAudit(entry);
+                  },
+                },
               },
             );
 
-            return formatPublishCliResult(result, Boolean(options.json));
+            if (cancelledBeforePublishDispatch) {
+              throw new PluginCliError("Publish command cancelled.", { code: "cancelled" });
+            }
+
+            return formatPublishCliResult(result, Boolean(options.json), interactiveConfirmEnabled);
           },
         }),
       },
     }),
   );
+  };
+}
+
+export default async function shipPlugin(bb: BbPluginApi): Promise<void> {
+  return createShipPlugin()(bb);
 }

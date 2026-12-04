@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { experimental_createHostEntryHarness } from "@get-bb/plugin-sdk/testing/host";
 import hostEntry, { inspectPublishContextAt, publishChangesAt } from "../host.js";
-import shipPlugin from "../server.js";
+import shipPlugin, { createShipPlugin, type ShipPluginDeps } from "../server.js";
 import {
   inspectPublishContextInputSchema,
   inspectPublishContextOutputSchema,
@@ -45,7 +45,7 @@ async function git(cwd: string, env: NodeJS.ProcessEnv, ...args: string[]): Prom
   return stdout.trim();
 }
 
-async function setupPublishCliHarness() {
+async function setupPublishCliHarness(opts: { pluginDeps?: ShipPluginDeps } = {}) {
   const baseTmp = await mkdtemp(join(tmpdir(), "ship-pub-cli-"));
   tempDirs.push(baseTmp);
   const bare = join(baseTmp, "remote.git");
@@ -72,6 +72,7 @@ async function setupPublishCliHarness() {
     headRefOid: string;
     baseRefName: string;
   } | null = null;
+  let isPrivate = true;
   let ghMode: "ok" | "push_fail" | "pr_timeout_observable" | "timeout_throw" | "abort_throw" = "ok";
   let onVerifyPinsResolved: (() => void) | null = null;
   let onPublishChangesAbort: (() => void) | null = null;
@@ -86,7 +87,7 @@ async function setupPublishCliHarness() {
             viewer: { login: "octocat" },
             repository: {
               nameWithOwner: "octocat/hello-world",
-              isPrivate: true,
+              isPrivate,
               isFork: false,
               viewerPermission: "WRITE",
               defaultBranchRef: { name: "main" },
@@ -212,7 +213,11 @@ async function setupPublishCliHarness() {
     },
   });
   fakeHosts.push(host);
-  await shipPlugin(host.bb);
+  if (opts.pluginDeps) {
+    await createShipPlugin(opts.pluginDeps)(host.bb);
+  } else {
+    await shipPlugin(host.bb);
+  }
 
   return {
     repoDir,
@@ -220,6 +225,9 @@ async function setupPublishCliHarness() {
     host,
     setOpenPr: (next: typeof openPr) => {
       openPr = next;
+    },
+    setIsPrivate: (next: boolean) => {
+      isPrivate = next;
     },
     setGhMode: (next: typeof ghMode) => {
       ghMode = next;
@@ -379,6 +387,14 @@ describe("ship server plugin", () => {
     });
     expect(unknownHostRes.exitCode).not.toBe(0);
     expect(`${unknownHostRes.stdout}\n${unknownHostRes.stderr}`).toContain("Unknown Cloudroom host");
+
+    // S9: safety-check retains empty --host / --path fallback behavior
+    const emptyOverridesRes = await host.harness.runCli(
+      ["safety-check", "--host", "", "--path", "", "--json"],
+      { projectId: "proj_1" },
+    );
+    expect(emptyOverridesRes.exitCode).toBe(0);
+    expect(JSON.parse(emptyOverridesRes.stdout).hostId).toBe("host_aipc");
   }, 25_000);
 
   it("enforces host/path pairing (S4), atomic repo/audit transactions (S7), case-insensitive repo slugs (S8), trailing spaces (S10), and stripped remote creds in CLI JSON (S2)", async () => {
@@ -632,7 +648,7 @@ describe("ship server plugin", () => {
   });
 
   it("bridges room-cli ship publish through host RPCs, --dry-run, --confirm, --file, draft preservation, and failure/unknown outcomes", async () => {
-    const { repoDir, env, host, setOpenPr, setGhMode } = await setupPublishCliHarness();
+    const { repoDir, env, host, setOpenPr, setIsPrivate, setGhMode } = await setupPublishCliHarness();
     await writeFile(join(repoDir, "a.ts"), "export const a = 1;\n", "utf8");
     await writeFile(join(repoDir, "b.ts"), "export const b = 2;\n", "utf8");
 
@@ -643,7 +659,7 @@ describe("ship server plugin", () => {
     expect(helpRes.stdout).toContain("existing open PR's base branch when updating it");
     expect(helpRes.stdout).toContain("preserves its current draft state");
 
-    // 1. Invalid / blank / oversized options are rejected cleanly before host RPCs (S2, S5)
+    // 1. Invalid / blank / oversized options are rejected cleanly before host RPCs (S2, S5, S10, S11)
     const invalidCliCases: string[][] = [
       ["publish", "--remote", ""],
       ["publish", "--remote", "   "],
@@ -656,22 +672,24 @@ describe("ship server plugin", () => {
       ["publish", "--title", ""],
       ["publish", "--title", "   "],
       ["publish", "--title", "x".repeat(501)],
-      ["publish", "--title", "line1\nline2"],
       ["publish", "--body", ""],
       ["publish", "--body", "   "],
       ["publish", "--body", "b".repeat(8001)],
       ["publish", "--body", "b".repeat(20_001)],
       ["publish", "--commit-message", ""],
       ["publish", "--commit-message", "c".repeat(8001)],
-      ["publish", "--commit-message", "fix: closes #1"],
     ];
     for (const argv of invalidCliCases) {
       const badOpt = await host.harness.runCli(argv, { projectId: "proj_1" });
       expect(badOpt.exitCode).toBe(1);
     }
+    const tooManyFilesArgv = ["publish", ...Array.from({ length: 50_001 }, () => ["--file", "a.ts"]).flat()];
+    const tooManyFilesRes = await host.harness.runCli(tooManyFilesArgv, { projectId: "proj_1" });
+    expect(tooManyFilesRes.exitCode).toBe(1);
+    expect(tooManyFilesRes.stderr).toContain("50,000");
     expect(host.harness.inspection.experimental_hostRpcCalls).toHaveLength(0);
 
-    // 1b. Threaded publish fails closed until confirmation UI ships, while threaded --dry-run still works (S3)
+    // 1b. Threaded publish fails closed until confirmation UI ships; threaded --dry-run uses headless rules (S3, S8)
     const threadedDry = await host.harness.runCli(["publish", "--dry-run", "--file", "a.ts"], {
       projectId: "proj_1",
       threadId: "thr_interactive",
@@ -679,6 +697,23 @@ describe("ship server plugin", () => {
     expect(threadedDry.exitCode).toBe(0);
     expect(host.harness.inspection.pendingInteractions).toHaveLength(0);
     expect(host.harness.inspection.experimental_hostRpcCalls.some((c) => c.method === "publishChanges")).toBe(false);
+
+    setIsPrivate(false);
+    const threadedPublicDryBlocked = await host.harness.runCli(["publish", "--dry-run", "--file", "a.ts"], {
+      projectId: "proj_1",
+      threadId: "thr_interactive",
+    });
+    expect(threadedPublicDryBlocked.exitCode).toBe(1);
+    expect(threadedPublicDryBlocked.stderr).toContain("[public_repo_auto_commit_refused]");
+    expect(threadedPublicDryBlocked.stderr).toContain("--allow-public-commit");
+    expect(threadedPublicDryBlocked.stderr).not.toContain("confirm interactively");
+
+    const threadedPublicDryAllowed = await host.harness.runCli(
+      ["publish", "--dry-run", "--file", "a.ts", "--allow-public-commit"],
+      { projectId: "proj_1", threadId: "thr_interactive" },
+    );
+    expect(threadedPublicDryAllowed.exitCode).toBe(0);
+    setIsPrivate(true);
 
     const callsBeforeThreadedLive = host.harness.inspection.experimental_hostRpcCalls.length;
     const threadedLiveNoConfirm = await host.harness.runCli(["publish", "--file", "a.ts"], {
@@ -716,14 +751,16 @@ describe("ship server plugin", () => {
     expect(blockedRes.exitCode).toBe(1);
     expect(blockedRes.stderr).toContain("[uninspected_file_path]");
 
-    // 3. --dry-run succeeds in human text & JSON (--no-footer) without mutating git or requiring --confirm
-    const dryTextRes = await host.harness.runCli(["publish", "--dry-run", "--file", "a.ts"], {
-      projectId: "proj_1",
-    });
+    // 3. --dry-run succeeds in human text & JSON (--no-footer), trims title hint newline (S10), and marks new branch (S12)
+    const dryTextRes = await host.harness.runCli(
+      ["publish", "--dry-run", "--file", "a.ts", "--branch", "ship/new", "--title", "Example title\n"],
+      { projectId: "proj_1" },
+    );
     expect(dryTextRes.exitCode).toBe(0);
     expect(dryTextRes.stdout).toContain("Dry-run OK for octocat/hello-world");
+    expect(dryTextRes.stdout).toContain("Branch: ship/new (new) -> main");
     expect(dryTextRes.stdout).toContain("Commit message:");
-    expect(dryTextRes.stdout).toContain("PR title:");
+    expect(dryTextRes.stdout).toContain("PR title: Example title");
 
     const dryJsonRes = await host.harness.runCli(["publish", "--dry-run", "--file", "a.ts", "--no-footer", "--json"], {
       projectId: "proj_1",
@@ -734,12 +771,21 @@ describe("ship server plugin", () => {
     expect(dryJson.preflight.plan.expectedCommitPaths).toEqual(["a.ts"]);
     expect(dryJson.prBody).not.toContain("Cloudroom");
 
-    // 4. Headless without --confirm returns exit 1 confirmation_required
+    // 4. Headless without --confirm returns exit 1 confirmation_required without pointing to disabled thread UI (S8)
     const needConfirm = await host.harness.runCli(["publish", "--file", "a.ts"], { projectId: "proj_1" });
     expect(needConfirm.exitCode).toBe(1);
     expect(needConfirm.stderr).toContain("Publish confirmation_required:");
+    expect(needConfirm.stderr).toContain("--confirm");
+    expect(needConfirm.stderr).not.toContain("run inside a Cloudroom thread");
 
-    // 5. Headless --confirm --file a.ts publishes cleanly with explicit host RPC timeouts (S4) and records audit
+    const needConfirmJson = await host.harness.runCli(["publish", "--file", "a.ts", "--json"], {
+      projectId: "proj_1",
+    });
+    expect(needConfirmJson.exitCode).toBe(1);
+    expect(JSON.parse(needConfirmJson.stdout).reason).toContain("--confirm");
+    expect(JSON.parse(needConfirmJson.stdout).reason).not.toContain("run inside a Cloudroom thread");
+
+    // 5. Headless --confirm --file a.ts publishes cleanly with budgeted host RPC timeouts (S4) and records audit
     const callsBeforePublish = host.harness.inspection.experimental_hostRpcCalls.length;
     const headlessOk = await host.harness.runCli(
       ["publish", "--confirm", "--file", "a.ts", "--branch", "ship/cli-pub"],
@@ -758,11 +804,11 @@ describe("ship server plugin", () => {
     ]);
     const timeoutByMethod = Object.fromEntries(publishCalls.map((c) => [c.method, c.timeoutMs]));
     expect(timeoutByMethod).toEqual({
-      inspectPublishContext: 180_000,
-      scanOutboundForLocalSecrets: 60_000,
-      computePins: 60_000,
-      verifyPins: 60_000,
-      publishChanges: 300_000,
+      inspectPublishContext: 300_000,
+      scanOutboundForLocalSecrets: 120_000,
+      computePins: 120_000,
+      verifyPins: 120_000,
+      publishChanges: 600_000,
     });
     expect(await git(repoDir, env, "status", "--porcelain")).toBe("?? b.ts");
 
@@ -833,7 +879,7 @@ describe("ship server plugin", () => {
     expect(((await host.harness.callRpc("listAudit", { limit: 1 })) as Array<{ action: string }>)[0]!.action).toBe(
       "publish.unknown_outcome",
     );
-  }, 25_000);
+  }, 60_000);
 
   it("enforces signal abort mid-flight/in-flight (S1) and reports branch-create partial progress without a commit (S6)", async () => {
     const { repoDir, env, host, setGhMode, setOnVerifyPinsResolved, setOnPublishChangesAbort } =
@@ -888,6 +934,45 @@ describe("ship server plugin", () => {
     const auditsAfterMid = (await host.harness.callRpc("listAudit", { limit: 1 })) as Array<{ action: string }>;
     expect(auditsAfterMid[0]?.action).not.toBe("publish.unknown_outcome");
 
+    // 3b. S1 post-verifyPins / pre-dispatch microtask abort never emits publishChanges RPC or publish.unknown_outcome audit
+    const preDispatchAc = new AbortController();
+    let armPreDispatchAbort = false;
+    const preDispatchSignal = new Proxy(preDispatchAc.signal, {
+      get(target, prop) {
+        if (prop === "aborted" && armPreDispatchAbort) {
+          armPreDispatchAbort = false;
+          queueMicrotask(() => preDispatchAc.abort());
+          return false;
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    setOnVerifyPinsResolved(() => {
+      armPreDispatchAbort = true;
+    });
+    setGhMode("ok");
+    const callsBeforePreDispatch = host.harness.inspection.experimental_hostRpcCalls.length;
+    const preDispatchRes = await host.harness.runCli(["publish", "--confirm", "--file", "dirty.ts"], {
+      projectId: "proj_1",
+      signal: preDispatchSignal,
+    });
+    setOnVerifyPinsResolved(null);
+    expect(preDispatchRes.exitCode).toBe(1);
+    expect(preDispatchRes.stderr).toContain("Publish command cancelled");
+    expect(preDispatchRes.stderr).not.toContain("unknown");
+    const preDispatchCalls = host.harness.inspection.experimental_hostRpcCalls.slice(callsBeforePreDispatch);
+    expect(preDispatchCalls.map((c) => c.method)).toEqual([
+      "inspectPublishContext",
+      "scanOutboundForLocalSecrets",
+      "computePins",
+      "verifyPins",
+    ]);
+    expect(preDispatchCalls.some((c) => c.method === "publishChanges")).toBe(false);
+    expect(await git(repoDir, env, "status", "--porcelain")).toBe("?? dirty.ts");
+    const allAuditsPreDispatch = (await host.harness.callRpc("listAudit", {})) as Array<{ action: string }>;
+    expect(allAuditsPreDispatch.some((a) => a.action === "publish.unknown_outcome")).toBe(false);
+
     // 4. S1 in-flight abort during publishChanges forwards ctx.signal and classifies AbortError as unknown_outcome
     const inFlightAc = new AbortController();
     setOnPublishChangesAbort(() => inFlightAc.abort());
@@ -906,5 +991,98 @@ describe("ship server plugin", () => {
     expect(inFlightPublishCall?.signal).toBe(inFlightAc.signal);
     const auditsAfterInFlight = (await host.harness.callRpc("listAudit", { limit: 1 })) as Array<{ action: string }>;
     expect(auditsAfterInFlight[0]?.action).toBe("publish.unknown_outcome");
+  }, 25_000);
+
+  it("supports interactive thread confirmation with dwell, cancel, signal abort, and draft preservation when enabled (S3)", async () => {
+    let wallTick = 1_700_000_000_000;
+    let monotonicTick = 10_000;
+    const { repoDir, env, host, setOpenPr } = await setupPublishCliHarness({
+      pluginDeps: {
+        interactiveConfirmEnabled: true,
+        minDwellMs: 50,
+        nowMs: () => (wallTick += 1000),
+        monotonicMs: () => monotonicTick,
+      },
+    });
+
+    await writeFile(join(repoDir, "a.ts"), "export const a = 1;\n", "utf8");
+    await git(repoDir, env, "checkout", "-b", "ship/interactive");
+    await git(repoDir, env, "add", "a.ts");
+    await git(repoDir, env, "commit", "-m", "initial branch commit");
+    const headSha = await git(repoDir, env, "rev-parse", "HEAD");
+
+    setOpenPr({
+      number: 77,
+      url: "https://github.com/octocat/hello-world/pull/77",
+      title: "Interactive Draft PR",
+      draft: true,
+      headRefName: "ship/interactive",
+      headRefOid: headSha,
+      baseRefName: "main",
+    });
+
+    await writeFile(join(repoDir, "b.ts"), "export const b = 2;\n", "utf8");
+
+    const waitForPendingInteraction = async (): Promise<string> => {
+      for (let i = 0; i < 50; i++) {
+        const pending = host.harness.inspection.pendingInteractions[0];
+        if (pending) return pending.id;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      throw new Error("Timed out waiting for pending publish confirmation interaction");
+    };
+
+    const fastPromise = host.harness.runCli(["publish", "--file", "b.ts", "--json"], {
+      projectId: "proj_1",
+      threadId: "thr_interactive",
+    });
+    const fastId = await waitForPendingInteraction();
+    host.harness.behavior.submitInteraction(fastId, { approved: true });
+    const fastRes = await fastPromise;
+    expect(fastRes.exitCode).toBe(1);
+    expect(JSON.parse(fastRes.stdout).status).toBe("rejected");
+    expect(host.harness.inspection.experimental_hostRpcCalls.some((c) => c.method === "publishChanges")).toBe(false);
+
+    const cancelPromise = host.harness.runCli(["publish", "--file", "b.ts"], {
+      projectId: "proj_1",
+      threadId: "thr_interactive",
+    });
+    const cancelId = await waitForPendingInteraction();
+    host.harness.behavior.cancelInteraction(cancelId);
+    const cancelRes = await cancelPromise;
+    expect(cancelRes.exitCode).toBe(1);
+    expect(cancelRes.stderr).toContain("Publish cancelled:");
+    expect(host.harness.inspection.experimental_hostRpcCalls.some((c) => c.method === "publishChanges")).toBe(false);
+
+    const abortAc = new AbortController();
+    const abortPendingPromise = host.harness.runCli(["publish", "--file", "b.ts"], {
+      projectId: "proj_1",
+      threadId: "thr_interactive",
+      signal: abortAc.signal,
+    });
+    await waitForPendingInteraction();
+    abortAc.abort();
+    const abortPendingRes = await abortPendingPromise;
+    expect(abortPendingRes.exitCode).toBe(1);
+    expect(abortPendingRes.stderr).toContain("Publish cancelled: request-aborted");
+    expect(host.harness.inspection.experimental_hostRpcCalls.some((c) => c.method === "publishChanges")).toBe(false);
+
+    const okPromise = host.harness.runCli(["publish", "--file", "b.ts", "--json"], {
+      projectId: "proj_1",
+      threadId: "thr_interactive",
+    });
+    const okId = await waitForPendingInteraction();
+    monotonicTick += 100;
+    host.harness.behavior.submitInteraction(okId, { approved: true });
+    const okRes = await okPromise;
+    expect(okRes.exitCode).toBe(0);
+    expect(JSON.parse(okRes.stdout)).toMatchObject({
+      status: "published",
+      publish: { ok: true, prNumber: 77, committed: true, pushed: true },
+    });
+    const lastPublishCall = [...host.harness.inspection.experimental_hostRpcCalls]
+      .reverse()
+      .find((c) => c.method === "publishChanges");
+    expect((lastPublishCall?.input as { draft?: boolean })?.draft).toBe(true);
   }, 25_000);
 });
