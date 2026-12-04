@@ -16,13 +16,14 @@ import {
   releaseCheckoutPublishLock,
 } from "../src/publish/git-tx.js";
 import {
+  hasActiveLfsFilterAttribute,
   hasConfiguredPrePushHook,
   isGitLfsPointerBuffer,
   parseVerifiedPrView,
 } from "../src/publish/host-publish.js";
 import { runPreflight } from "../src/publish/preflight.js";
 import { runShipPublish, type PublishChangesInput } from "../src/publish/publisher.js";
-import type { ExecResult } from "../src/safety/git-exec.js";
+import { runProcess, type ExecResult } from "../src/safety/git-exec.js";
 import { computeCheckoutPins } from "../src/safety/pins.js";
 
 const execFileAsync = promisify(execFile);
@@ -267,6 +268,21 @@ describe("host publish mutation & guards (host-publish)", () => {
     expect(
       hasConfiguredPrePushHook([{ scope: "local", key: "hook.lint.event", value: "PRE-PUSH" }]),
     ).toBe(false);
+    // S3: Git 2.56 does not trim whitespace on hook.<name>.enabled
+    expect(
+      hasConfiguredPrePushHook([
+        { scope: "local", key: "hook.lint.event", value: "pre-push" },
+        { scope: "local", key: "hook.lint.enabled", value: " false " },
+      ]),
+    ).toBe(true);
+
+    // 1b. S6: hasActiveLfsFilterAttribute parses non-comment declarations & exact filter=lfs token
+    expect(hasActiveLfsFilterAttribute("# *.bin filter=lfs\n")).toBe(false);
+    expect(hasActiveLfsFilterAttribute("   # *.bin filter=lfs\n")).toBe(false);
+    expect(hasActiveLfsFilterAttribute("*.bin filter=lfs-cache\n")).toBe(false);
+    expect(hasActiveLfsFilterAttribute("*.bin filter=lfs\n")).toBe(true);
+    expect(hasActiveLfsFilterAttribute("[attr]mylfs filter=lfs\n*.bin mylfs\n")).toBe(true);
+    expect(hasActiveLfsFilterAttribute('"a b.bin" filter=lfs\n')).toBe(true);
 
     // 2. isGitLfsPointerBuffer: canonical v1 pointers only
     const validPtr = `version https://git-lfs.github.com/spec/v1\noid sha256:${"a".repeat(64)}\nsize 42\n`;
@@ -276,7 +292,10 @@ describe("host publish mutation & guards (host-publish)", () => {
     expect(isGitLfsPointerBuffer(Buffer.from(validPtr.padEnd(1025, " "), "utf8"))).toBe(false);
     expect(isGitLfsPointerBuffer(Buffer.alloc(0))).toBe(false);
 
-    // 3. parseVerifiedPrView: requires OPEN state, exact branches, same-repo, valid OID & URL
+    // 3. parseVerifiedPrView: requires OPEN state, exact branches, same-repo, valid OID & URL, and JSON object
+    expect(parseVerifiedPrView("null", "octocat/hello-world", "feat/x", "main", "a".repeat(40)).ok).toBe(false);
+    expect(parseVerifiedPrView("[]", "octocat/hello-world", "feat/x", "main", "a".repeat(40)).ok).toBe(false);
+    expect(parseVerifiedPrView("123", "octocat/hello-world", "feat/x", "main", "a".repeat(40)).ok).toBe(false);
     const sha40 = "a".repeat(40);
     expect(
       parseVerifiedPrView(
@@ -828,6 +847,93 @@ describe("host publish mutation & guards (host-publish)", () => {
         expect(await git(root, env, "symbolic-ref", "--short", "HEAD")).toBe("main");
       }
 
+      // S2: gitdir: include wrapping onbranch: on files & reftable, relative worktree include with onbranch, and clean gitdir without onbranch
+      for (const refFormat of ["files", "reftable"] as const) {
+        const { base, bare, root, env } = await setupPublishRepo({ refFormat, prefix: `ship-hp-s2-gitdir-${refFormat}-` });
+        const hookMarker = join(base, "gitdir-hook.hit");
+        const branchCfg = join(base, "branch.cfg");
+        const workCfg = join(base, "work.cfg");
+        await writeFile(branchCfg, `[hook "gdhook"]\n\tevent = pre-push\n\tcommand = touch ${hookMarker}\n`, "utf8");
+        await writeFile(workCfg, `[includeIf "onbranch:ship/gd-test"]\n\tpath = ${branchCfg}\n`, "utf8");
+        const globalCfg = join(base, ".gitconfig");
+        await writeFile(globalCfg, `[includeIf "gitdir:${root}/"]\n\tpath = ${workCfg}\n`, "utf8");
+
+        await writeFile(join(root, "b.txt"), "b1\n", "utf8");
+        const ctx = await inspectPublishContextAt(
+          { root },
+          { env, execGh: offlineGh, execAuthorGit: makeBareAuthorGit(bare) },
+        );
+        const pins = await computeCheckoutPins(root, { env });
+        if (!pins.ok) throw new Error(pins.error);
+        const res = await publishChangesAt(
+          buildPublishInput(ctx, pins.pins, { targetBranch: "ship/gd-test", createBranch: true }),
+          { env, execAuthorGit: makeBareAuthorGit(bare) },
+        );
+        expect(res).toMatchObject({ ok: false, committed: false, pushed: false, errorCode: "mutation_failed" });
+        await expect(access(hookMarker)).rejects.toThrow();
+      }
+      {
+        const { base, bare, root, env } = await setupPublishRepo({ prefix: "ship-hp-s2-wt-rel-" });
+        await writeFile(join(root, ".git", "wt-hook.cfg"), '[hook "wth"]\n\tevent = pre-push\n\tcommand = true\n', "utf8");
+        await git(root, env, "config", "extensions.worktreeConfig", "true");
+        await git(root, env, "config", "--worktree", "includeIf.onbranch:ship/wt-rel.path", "./wt-hook.cfg");
+        await writeFile(join(root, "b.txt"), "b1\n", "utf8");
+        const ctx = await inspectPublishContextAt(
+          { root },
+          { env, execGh: offlineGh, execAuthorGit: makeBareAuthorGit(bare) },
+        );
+        const pins = await computeCheckoutPins(root, { env });
+        if (!pins.ok) throw new Error(pins.error);
+        const res = await publishChangesAt(
+          buildPublishInput(ctx, pins.pins, { targetBranch: "ship/wt-rel", createBranch: true }),
+          { env, execAuthorGit: makeBareAuthorGit(bare) },
+        );
+        expect(res).toMatchObject({ ok: false, committed: false, pushed: false, errorCode: "mutation_failed" });
+        expect(base).toBeTruthy();
+      }
+      {
+        // Clean global gitdir: include WITHOUT onbranch: publishes cleanly with zero false positives
+        const { base, bare, root, env } = await setupPublishRepo({ prefix: "ship-hp-s2-gitdir-clean-" });
+        const identityCfg = join(base, "identity.cfg");
+        await writeFile(identityCfg, '[user]\n\tname = Conditional Clean\n', "utf8");
+        await writeFile(join(base, ".gitconfig"), `[includeIf "gitdir:${root}/"]\n\tpath = ${identityCfg}\n`, "utf8");
+        await writeFile(join(root, "b.txt"), "b1\n", "utf8");
+        const ctx = await inspectPublishContextAt(
+          { root },
+          { env, execGh: offlineGh, execAuthorGit: makeBareAuthorGit(bare) },
+        );
+        const pins = await computeCheckoutPins(root, { env });
+        if (!pins.ok) throw new Error(pins.error);
+        const res = await publishChangesAt(
+          buildPublishInput(ctx, pins.pins, { targetBranch: "ship/gitdir-clean", createBranch: true }),
+          { env, execAuthorGit: makeBareAuthorGit(bare) },
+        );
+        expect(res).toMatchObject({ ok: true, committed: true, pushed: true });
+      }
+      {
+        // S3: " false " (space-padded) on hook.<name>.enabled is ACTIVE in Git 2.56 (blocked pre-mutation, incl reftable onbranch)
+        const { base, bare, root, env } = await setupPublishRepo({ refFormat: "reftable", prefix: "ship-hp-s3-space-" });
+        const branchCfg = join(base, "spaced-hook.cfg");
+        await writeFile(
+          branchCfg,
+          '[hook "spaced"]\n\tevent = pre-push\n\tcommand = true\n\tenabled = " false "\n',
+          "utf8",
+        );
+        await git(root, env, "config", "includeIf.onbranch:ship/spaced-hook.path", branchCfg);
+        await writeFile(join(root, "b.txt"), "b1\n", "utf8");
+        const ctx = await inspectPublishContextAt(
+          { root },
+          { env, execGh: offlineGh, execAuthorGit: makeBareAuthorGit(bare) },
+        );
+        const pins = await computeCheckoutPins(root, { env });
+        if (!pins.ok) throw new Error(pins.error);
+        const res = await publishChangesAt(
+          buildPublishInput(ctx, pins.pins, { targetBranch: "ship/spaced-hook", createBranch: true }),
+          { env, execAuthorGit: makeBareAuthorGit(bare) },
+        );
+        expect(res).toMatchObject({ ok: false, committed: false, pushed: false, errorCode: "mutation_failed" });
+      }
+
       // Allowed hook states: non-exec 0o644 hook, hook.<name>.enabled=false, and hook.<name>.event= reset
       {
         const { base, bare, root, env } = await setupPublishRepo({ prefix: "ship-hp-s4-ok-" });
@@ -932,6 +1038,95 @@ describe("host publish mutation & guards (host-publish)", () => {
         expect(res).toMatchObject({ ok: false, committed: false, pushed: false, errorCode: "mutation_failed" });
       }
 
+      // 2b. S4/S5/S6: UTF-16LE encoded LFS pointer in candidate tree, 201 clean commits + historical removed attr, non-active .gitattributes comments/names
+      {
+        // S4: working-tree-encoding=UTF-16LE converts staged worktree file into UTF-8 LFS pointer blob -> rejected pre-commit
+        const { bare, root, env } = await setupPublishRepo({ prefix: "ship-hp-s4-utf16-" });
+        await writeFile(join(root, ".gitattributes"), "*.ptr working-tree-encoding=UTF-16LE\n", "utf8");
+        await git(root, env, "add", ".gitattributes");
+        await git(root, env, "commit", "-m", "enable utf16 encoding");
+        await execFileAsync("git", ["push", bare, "main:main"], { cwd: root, env });
+        const headBefore = await git(root, env, "rev-parse", "HEAD");
+        const utf16Ptr = Buffer.from(lfsPointer, "utf16le");
+        await writeFile(join(root, "model.ptr"), utf16Ptr);
+
+        const ctx = await inspectPublishContextAt(
+          { root },
+          { env, execGh: offlineGh, execAuthorGit: makeBareAuthorGit(bare) },
+        );
+        const pins = await computeCheckoutPins(root, { env });
+        if (!pins.ok) throw new Error(pins.error);
+        const res = await publishChangesAt(
+          buildPublishInput(ctx, pins.pins, { targetBranch: "ship/utf16-lfs", createBranch: true }),
+          { env, execAuthorGit: makeBareAuthorGit(bare) },
+        );
+        expect(res).toMatchObject({ ok: false, committed: false, pushed: false, errorCode: "mutation_failed" });
+        expect(await git(root, env, "rev-parse", "HEAD")).toBe(headBefore);
+        await expect(access(join(root, ".git", "index.lock"))).rejects.toThrow();
+      }
+      {
+        // S5: 201 clean empty commits succeed, and S6 comment + filter=lfs-cache in root .gitattributes succeed
+        const { bare, root, env } = await setupPublishRepo({ prefix: "ship-hp-s5s6-ok-" });
+        await writeFile(join(root, ".gitattributes"), "# *.bin filter=lfs\n*.cache filter=lfs-cache\n", "utf8");
+        await git(root, env, "add", ".gitattributes");
+        await git(root, env, "commit", "-m", "non-lfs attributes");
+        await execFileAsync("git", ["push", bare, "main:main"], { cwd: root, env });
+        await git(root, env, "checkout", "-b", "feat/clean-201");
+        const baseSha = await git(root, env, "rev-parse", "HEAD");
+        const baseTree = await git(root, env, "rev-parse", "HEAD^{tree}");
+        let fi = "";
+        let mark = 1;
+        for (let i = 0; i < 201; i++) {
+          const fromRef = i === 0 ? baseSha : `:${mark - 1}`;
+          fi += `commit refs/heads/feat/clean-201\nmark :${mark}\nauthor Test <t@example.com> ${1700000000 + i} +0000\ncommitter Test <t@example.com> ${1700000000 + i} +0000\ndata 3\ne${i % 10}\nfrom ${fromRef}\n`;
+          mark += 1;
+        }
+        const fiRes = await runProcess("git", ["fast-import", "--quiet"], { cwd: root, env, stdin: fi });
+        expect(fiRes.code).toBe(0);
+        await git(root, env, "reset", "--hard", "refs/heads/feat/clean-201");
+        expect(baseTree).toBeTruthy();
+
+        const ctx = await inspectPublishContextAt(
+          { root },
+          { env, execGh: offlineGh, execAuthorGit: makeBareAuthorGit(bare) },
+        );
+        expect(ctx.aheadCount).toBe(201);
+        const pins = await computeCheckoutPins(root, { env });
+        if (!pins.ok) throw new Error(pins.error);
+        const res = await publishChangesAt(buildPublishInput(ctx, pins.pins), {
+          env,
+          execAuthorGit: makeBareAuthorGit(bare),
+        });
+        expect(res).toMatchObject({ ok: true, committed: false, pushed: true });
+      }
+      {
+        // S5: historical commit added sub/.gitattributes, intermediate commit added sub/model.bin, final commit removed sub/.gitattributes
+        const { bare, root, env } = await setupPublishRepo({ prefix: "ship-hp-s5-hist-" });
+        await git(root, env, "checkout", "-b", "feat/hist-attr-chain");
+        await mkdir(join(root, "sub"), { recursive: true });
+        await writeFile(join(root, "sub", ".gitattributes"), "*.bin filter=lfs\n", "utf8");
+        await git(root, env, "add", "sub/.gitattributes");
+        await git(root, env, "commit", "-m", "add attr only");
+        await writeFile(join(root, "sub", "model.bin"), "non-pointer-raw\n", "utf8");
+        await git(root, env, "add", "sub/model.bin");
+        await git(root, env, "commit", "-m", "add bin later");
+        await rm(join(root, "sub", ".gitattributes"));
+        await git(root, env, "add", "-A");
+        await git(root, env, "commit", "-m", "remove attr before publish");
+
+        const ctx = await inspectPublishContextAt(
+          { root },
+          { env, execGh: offlineGh, execAuthorGit: makeBareAuthorGit(bare) },
+        );
+        const pins = await computeCheckoutPins(root, { env });
+        if (!pins.ok) throw new Error(pins.error);
+        const res = await publishChangesAt(buildPublishInput(ctx, pins.pins), {
+          env,
+          execAuthorGit: makeBareAuthorGit(bare),
+        });
+        expect(res).toMatchObject({ ok: false, committed: false, pushed: false, errorCode: "mutation_failed" });
+      }
+
       // 3. Tracked symlink in filesToStage publishes cleanly while symlinked parent directory is rejected pre-stage
       {
         const { bare, root, env } = await setupPublishRepo({ prefix: "ship-hp-symlink-" });
@@ -981,7 +1176,7 @@ describe("host publish mutation & guards (host-publish)", () => {
         });
       }
     },
-    30_000,
+    60_000,
   );
 
   it.runIf(process.platform === "linux")(
@@ -1137,6 +1332,157 @@ describe("host publish mutation & guards (host-publish)", () => {
         });
       }
 
+      // 2c. S7 & S8 & S9: timed-out gh pr create + observable PR -> timeout w/ PR metadata, JSON null view -> unknown_outcome, secrets scrubbed from RPC error
+      {
+        const { bare, root, env } = await setupPublishRepo({ prefix: "ship-hp-s7s8s9-" });
+        await writeFile(join(root, "s7.ts"), "export const s7 = 1;\n", "utf8");
+        const db = new Database(":memory:");
+        try {
+          for (const sql of MIGRATIONS) db.exec(sql);
+          const store = new ShipStore(db);
+          let viewAsNull = false;
+          const mockGhS789 = async (_cwd: string, args: readonly string[]): Promise<ExecResult> => {
+            if (args[0] === "api" && args.includes("graphql")) return makeGraphqlGh()(root, args);
+            if (args[0] === "pr" && args[1] === "create") {
+              if (viewAsNull) {
+                return { code: 0, stdout: "https://github.com/octocat/hello-world/pull/91\n", stderr: "" };
+              }
+              return { code: 1, stdout: "", stderr: "PASSWORD=super-secret-value-12345", errorCode: "ETIMEDOUT" };
+            }
+            if (args[0] === "pr" && args[1] === "view") {
+              if (viewAsNull) {
+                return { code: 0, stdout: "null", stderr: "" };
+              }
+              const headSha = await git(root, env, "rev-parse", "HEAD");
+              return {
+                code: 0,
+                stderr: "",
+                stdout: JSON.stringify({
+                  number: 90,
+                  url: "https://github.com/Octocat/Hello-World/pull/90",
+                  state: "OPEN",
+                  headRefName:
+                    args[2] === "https://github.com/octocat/hello-world/pull/91" ? "ship/s8-null" : args[2],
+                  baseRefName: "main",
+                  headRefOid: headSha,
+                  isCrossRepository: false,
+                }),
+              };
+            }
+            return { code: 0, stdout: "[]", stderr: "" };
+          };
+
+          const ctxS7 = await inspectPublishContextAt(
+            { root },
+            { env, execGh: mockGhS789, execAuthorGit: makeBareAuthorGit(bare) },
+          );
+          const pinsS7 = await computeCheckoutPins(root, { env });
+          if (!pinsS7.ok) throw new Error(pinsS7.error);
+          const pubS7 = await publishChangesAt(
+            buildPublishInput(ctxS7, pinsS7.pins, { targetBranch: "ship/s7-timeout", createBranch: true, createPr: true }),
+            { env, execGh: mockGhS789, execAuthorGit: makeBareAuthorGit(bare) },
+          );
+          const s7Head = await git(root, env, "rev-parse", "HEAD");
+          expect(pubS7).toMatchObject({
+            ok: false,
+            pushed: true,
+            remoteHeadSha: s7Head,
+            prCreated: false,
+            prNumber: 90,
+            prUrl: "https://github.com/octocat/hello-world/pull/90",
+            errorCode: "timeout",
+          });
+          expect(pubS7.error).not.toContain("PASSWORD");
+          expect(pubS7.error).not.toContain("super-secret-value-12345");
+
+          // Verify runShipPublish preserves timeout + observed PR metadata end-to-end
+          await git(root, env, "checkout", "main");
+          await git(root, env, "reset", "--hard", ctxS7.inspection.headSha!);
+          await writeFile(join(root, "s7b.ts"), "export const s7b = 2;\n", "utf8");
+          const ctxS7b = await inspectPublishContextAt(
+            { root },
+            { env, execGh: mockGhS789, execAuthorGit: makeBareAuthorGit(bare) },
+          );
+          const runS7 = await runShipPublish(
+            { hostId: "host_1", root, requestedBranch: "ship/s7-timeout-run", confirm: true, nowMs: () => 500 },
+            {
+              inspectPublishContext: async () => ctxS7b,
+              publishChanges: (input) =>
+                publishChangesAt(input, { env, execGh: mockGhS789, execAuthorGit: makeBareAuthorGit(bare) }),
+              requestInput: async () => ({ outcome: "cancelled", reason: "user" }),
+              store,
+              computePins: async () => {
+                const snap = await computeCheckoutPins(root, { env });
+                return snap.ok ? { ok: true, pins: snap.pins, error: null } : { ok: false, pins: {}, error: snap.error };
+              },
+              verifyPins: async () => ({ ok: true, driftedKey: null, reason: null }),
+              scanOutboundForLocalSecrets: async () => ({ ok: true, matchedSource: null }),
+            },
+          );
+          expect(runS7).toMatchObject({
+            status: "unknown",
+            errorCode: "timeout",
+            observed: {
+              pushed: true,
+              prNumber: 90,
+              prUrl: "https://github.com/octocat/hello-world/pull/90",
+              prCreated: false,
+            },
+          });
+
+          // S8: JSON `null` from gh pr view after successful push/create does not throw and keeps pushed: true
+          viewAsNull = true;
+          await git(root, env, "checkout", "main");
+          await git(root, env, "reset", "--hard", ctxS7.inspection.headSha!);
+          await writeFile(join(root, "s8.ts"), "export const s8 = 3;\n", "utf8");
+          const ctxS8 = await inspectPublishContextAt(
+            { root },
+            { env, execGh: mockGhS789, execAuthorGit: makeBareAuthorGit(bare) },
+          );
+          const pinsS8 = await computeCheckoutPins(root, { env });
+          if (!pinsS8.ok) throw new Error(pinsS8.error);
+          const pubS8 = await publishChangesAt(
+            buildPublishInput(ctxS8, pinsS8.pins, { targetBranch: "ship/s8-null", createBranch: true, createPr: true }),
+            { env, execGh: mockGhS789, execAuthorGit: makeBareAuthorGit(bare) },
+          );
+          const s8Head = await git(root, env, "rev-parse", "HEAD");
+          expect(pubS8).toMatchObject({
+            ok: false,
+            pushed: true,
+            remoteHeadSha: s8Head,
+            prCreated: false,
+            prNumber: null,
+            prUrl: null,
+            errorCode: "unknown_outcome",
+          });
+
+          // S9: git push stderr local secret is scrubbed from host RPC error text
+          await git(root, env, "checkout", "main");
+          await git(root, env, "reset", "--hard", ctxS7.inspection.headSha!);
+          await writeFile(join(root, "s9.ts"), "export const s9 = 4;\n", "utf8");
+          const ctxS9 = await inspectPublishContextAt(
+            { root },
+            { env, execGh: offlineGh, execAuthorGit: makeBareAuthorGit(bare) },
+          );
+          const pinsS9 = await computeCheckoutPins(root, { env });
+          if (!pinsS9.ok) throw new Error(pinsS9.error);
+          const pubS9 = await publishChangesAt(
+            buildPublishInput(ctxS9, pinsS9.pins, { targetBranch: "ship/s9-secret", createBranch: true }),
+            {
+              env,
+              execAuthorGit: async (cwd, args, callEnv) =>
+                gitSubcommand(args) === "push"
+                  ? { code: 1, stdout: "", stderr: "remote rejected: PASSWORD=super-secret-value-12345 [remote rejected]" }
+                  : makeBareAuthorGit(bare)(cwd, args, callEnv),
+            },
+          );
+          expect(pubS9.errorCode).toBe("git_push_failed");
+          expect(pubS9.error).not.toContain("PASSWORD");
+          expect(pubS9.error).not.toContain("super-secret-value-12345");
+        } finally {
+          db.close();
+        }
+      }
       // 3. Explicit gh pr create rejection + 404 pr view -> definite pr_create_failed; remote failure -> unknown_outcome pushed: true; ETIMEDOUT -> timeout
       {
         const { bare, root, env } = await setupPublishRepo({ prefix: "ship-hp-s5s8-" });
@@ -1269,6 +1615,6 @@ describe("host publish mutation & guards (host-publish)", () => {
         }
       }
     },
-    30_000,
+    60_000,
   );
 });

@@ -159,6 +159,7 @@ export type AtomicLockedPublishResult =
         | "stage_failed"
         | "commit_delta_mismatch"
         | "candidate_mismatch"
+        | "candidate_rejected"
         | "commit_failed"
         | "object_sync"
         | "head_mismatch"
@@ -2972,6 +2973,9 @@ export async function runAtomicLockedPublishTransaction(opts: {
   execCommitTree?: (args: readonly string[], stdin: string) => Promise<ExecResult>;
   checkProcessHoldsOpenInode?: (pid: number, dev: number, ino: number) => boolean | null;
   onBeforePopulateIndexLock?: (ctx: { disposableIdxPath: string }) => void;
+  onBeforeCommit?: (ctx: {
+    candidateTreeOid: string;
+  }) => Promise<{ ok: true } | { ok: false; stderr: string }>;
   onAfterIndexLockAcquired?: () => void;
   onBeforeFinishRenameCommit?: () => void;
   onPrepared?: (ctx: {
@@ -3294,6 +3298,17 @@ export async function runAtomicLockedPublishTransaction(opts: {
         stage: "candidate_mismatch",
         stderr: `Candidate index tree mismatch: got ${candTree || "none"}, expected ${expectedTargetTree}`,
       };
+    }
+
+    if (opts.onBeforeCommit) {
+      const preCommitCheck = await opts.onBeforeCommit({ candidateTreeOid: candTree });
+      if (!preCommitCheck.ok) {
+        return {
+          ok: false,
+          stage: "candidate_rejected",
+          stderr: preCommitCheck.stderr,
+        };
+      }
     }
 
     let hasPreparedIndex = false;
