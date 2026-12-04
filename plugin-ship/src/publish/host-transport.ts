@@ -898,18 +898,21 @@ export async function readAndValidateEndpointConfig(
   topRoot: string,
   endpointUrl: string,
   envs: EffectiveGitEnvs,
+  gitDirOverride?: string,
 ): Promise<{ ok: true; entries: ValidatedConfigEntry[] } | { ok: false; reason: string }> {
   const verErr = await assertSupportedGitVersion(topRoot, envs);
   if (verErr) {
     return { ok: false, reason: verErr.stderr || "Unsupported git version." };
   }
+  const locationArgs =
+    gitDirOverride !== undefined ? ["--git-dir", gitDirOverride, "--work-tree", topRoot] : ["-C", topRoot];
   const [cfgRes, getUrlRes] = await Promise.all([
-    runProcess("git", [...SAFE_GIT_FLAGS, "-C", topRoot, "config", "--show-scope", "--null", "--list"], {
+    runProcess("git", [...SAFE_GIT_FLAGS, ...locationArgs, "config", "--show-scope", "--null", "--list"], {
       cwd: topRoot,
       env: envs.childEnv,
       timeoutMs: GIT_TIMEOUT_MS,
     }),
-    runProcess("git", [...SAFE_GIT_FLAGS, "-C", topRoot, "ls-remote", "--get-url", "--", endpointUrl], {
+    runProcess("git", [...SAFE_GIT_FLAGS, ...locationArgs, "ls-remote", "--get-url", "--", endpointUrl], {
       cwd: topRoot,
       env: envs.childEnv,
       timeoutMs: GIT_TIMEOUT_MS,
@@ -936,12 +939,19 @@ export async function createValidatedTransportGitDir(opts: {
   endpointUrl: string;
   headOid: string | null;
   envs: EffectiveGitEnvs;
+  prevalidatedEntries?: readonly ValidatedConfigEntry[];
 }): Promise<{ ok: true; transport: ValidatedTransportHandle } | { ok: false; reason: string }> {
-  const validated = await readAndValidateEndpointConfig(opts.topRoot, opts.endpointUrl, opts.envs);
-  if (!validated.ok) return validated;
+  let entries: readonly ValidatedConfigEntry[];
+  if (opts.prevalidatedEntries !== undefined) {
+    entries = opts.prevalidatedEntries;
+  } else {
+    const validated = await readAndValidateEndpointConfig(opts.topRoot, opts.endpointUrl, opts.envs);
+    if (!validated.ok) return validated;
+    entries = validated.entries;
+  }
 
   const isSha256 =
-    validated.entries.some(
+    entries.some(
       (e) => e.key.toLowerCase() === "extensions.objectformat" && e.value?.toLowerCase() === "sha256",
     ) || opts.headOid?.length === 64;
   const zeroOid = "0".repeat(isSha256 ? 64 : 40);
@@ -964,7 +974,7 @@ export async function createValidatedTransportGitDir(opts: {
     if (isSha256) {
       coreLines.push("[extensions]", "\tobjectformat = sha256");
     }
-    const serializedEntries = validated.entries
+    const serializedEntries = entries
       .filter((entry) => TRUSTED_HOST_CONFIG_SCOPES.has(entry.scope) && isAllowlistedTransportConfigKey(entry.key))
       .map((entry) => serializeGitConfigEntry(entry));
     const fullConfig = `${coreLines.join("\n")}\n${serializedEntries.join("")}`;
