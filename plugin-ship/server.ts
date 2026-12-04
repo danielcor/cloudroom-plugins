@@ -121,6 +121,18 @@ export function validatePublishCliOptions(options: {
   }
 }
 
+function escapePlainTextControlChars(value: string): string {
+  return value.replace(/[\x00-\x1F\x7F-\x9F\u2028\u2029]/gu, (ch) => {
+    if (ch === "\n") return "\\n";
+    if (ch === "\r") return "\\r";
+    if (ch === "\t") return "\\t";
+    const code = ch.charCodeAt(0);
+    return code <= 0xff
+      ? `\\x${code.toString(16).padStart(2, "0")}`
+      : `\\u${code.toString(16).padStart(4, "0")}`;
+  });
+}
+
 function formatPublishCliResult(
   rawResult: ShipPublishResult,
   json: boolean,
@@ -164,7 +176,9 @@ function formatPublishCliResult(
   if (result.status === "blocked") {
     const lines = [
       "Preflight blocked publishing:",
-      ...result.preflight.blockers.map((b) => `- [${b.code}] ${b.message}`),
+      ...result.preflight.blockers.map(
+        (b) => `- [${escapePlainTextControlChars(b.code)}] ${escapePlainTextControlChars(b.message)}`,
+      ),
     ];
     return { exitCode: 1, stderr: `${lines.join("\n")}\n` };
   }
@@ -172,20 +186,24 @@ function formatPublishCliResult(
     const plan = result.preflight.plan!;
     const firstCommitLine = result.commitMessage.split(/\r?\n/u, 1)[0] ?? "";
     const lines = [
-      `Dry-run OK for ${plan.repoSlug} (${plan.isPrivate ? "private" : "public"})`,
-      `Branch: ${plan.targetBranch}${plan.createBranch ? " (new)" : ""} -> ${plan.baseBranch}`,
+      `Dry-run OK for ${escapePlainTextControlChars(plan.repoSlug)} (${plan.isPrivate ? "private" : "public"})`,
+      `Branch: ${escapePlainTextControlChars(plan.targetBranch)}${plan.createBranch ? " (new)" : ""} -> ${escapePlainTextControlChars(plan.baseBranch)}`,
       `Files to stage: ${plan.filesToStage.length} | Commit delta: ${plan.expectedCommitPaths.length} | Ahead commits: ${plan.aheadCount}`,
-      ...(plan.expectedCommitPaths.length > 0 ? [`Commit message: ${firstCommitLine}`] : []),
-      `PR title: ${result.prTitle}`,
-      ...result.preflight.warnings.map((w) => `Warning [${w.code}]: ${w.message}`),
+      ...(plan.expectedCommitPaths.length > 0
+        ? [`Commit message: ${escapePlainTextControlChars(firstCommitLine)}`]
+        : []),
+      `PR title: ${escapePlainTextControlChars(result.prTitle)}`,
+      ...result.preflight.warnings.map(
+        (w) => `Warning [${escapePlainTextControlChars(w.code)}]: ${escapePlainTextControlChars(w.message)}`,
+      ),
     ];
     return { exitCode: 0, stdout: `${lines.join("\n")}\n` };
   }
   if (result.status === "published") {
     const p = result.publish;
     const lines = [
-      `Published ${p.branch} (${p.headSha ?? "unknown"})`,
-      ...(p.prUrl ? [`PR #${p.prNumber}: ${p.prUrl}`] : []),
+      `Published ${escapePlainTextControlChars(p.branch)} (${escapePlainTextControlChars(p.headSha ?? "unknown")})`,
+      ...(p.prUrl ? [`PR #${p.prNumber}: ${escapePlainTextControlChars(p.prUrl)}`] : []),
     ];
     return { exitCode: 0, stdout: `${lines.join("\n")}\n` };
   }
@@ -194,37 +212,42 @@ function formatPublishCliResult(
     const plan = result.preflight.plan;
     const branchCreated = plan !== null && plan.createBranch && p.branch === plan.targetBranch;
     const indexUpdated = plan !== null && plan.filesToStage.length > 0 && p.headSha !== null && !p.committed;
-    const codeTag = p.errorCode ? ` [${p.errorCode}]` : "";
-    const lines = [`Publish failed${codeTag}: ${p.error ?? "unknown error"}`];
+    const codeTag = p.errorCode ? ` [${escapePlainTextControlChars(p.errorCode)}]` : "";
+    const lines = [`Publish failed${codeTag}: ${escapePlainTextControlChars(p.error ?? "unknown error")}`];
     if (branchCreated || indexUpdated || p.committed || p.pushed || p.prUrl) {
       const parts = [
-        `branch=${p.branch}${branchCreated ? " (created)" : ""}`,
+        `branch=${escapePlainTextControlChars(p.branch)}${branchCreated ? " (created)" : ""}`,
         `committed=${p.committed}`,
         ...(indexUpdated ? ["staged=true"] : []),
         `pushed=${p.pushed}`,
-        ...(p.headSha ? [`head=${p.headSha}`] : []),
-        ...(p.prUrl ? [`PR #${p.prNumber}: ${p.prUrl}`] : []),
+        ...(p.headSha ? [`head=${escapePlainTextControlChars(p.headSha)}`] : []),
+        ...(p.prUrl ? [`PR #${p.prNumber}: ${escapePlainTextControlChars(p.prUrl)}`] : []),
       ];
       lines.push(`Partial progress: ${parts.join(", ")}`);
     }
     return { exitCode: 1, stderr: `${lines.join("\n")}\n` };
   }
   if (result.status === "unknown") {
-    const lines = [`Publish outcome unknown [${result.errorCode}]: ${result.reason}`];
+    const lines = [
+      `Publish outcome unknown [${escapePlainTextControlChars(result.errorCode)}]: ${escapePlainTextControlChars(result.reason)}`,
+    ];
     if (result.observed) {
       const o = result.observed;
       const parts = [
         `committed=${o.committed}`,
         `pushed=${o.pushed}`,
-        ...(o.headSha ? [`head=${o.headSha}`] : []),
-        ...(o.remoteHeadSha ? [`remoteHead=${o.remoteHeadSha}`] : []),
-        ...(o.prUrl ? [`PR #${o.prNumber}: ${o.prUrl}`] : []),
+        ...(o.headSha ? [`head=${escapePlainTextControlChars(o.headSha)}`] : []),
+        ...(o.remoteHeadSha ? [`remoteHead=${escapePlainTextControlChars(o.remoteHeadSha)}`] : []),
+        ...(o.prUrl ? [`PR #${o.prNumber}: ${escapePlainTextControlChars(o.prUrl)}`] : []),
       ];
       lines.push(`Observed: ${parts.join(", ")}`);
     }
     return { exitCode: 1, stderr: `${lines.join("\n")}\n` };
   }
-  return { exitCode: 1, stderr: `Publish ${result.status}: ${result.reason}\n` };
+  return {
+    exitCode: 1,
+    stderr: `Publish ${escapePlainTextControlChars(result.status)}: ${escapePlainTextControlChars(result.reason)}\n`,
+  };
 }
 
 export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) => Promise<void> {

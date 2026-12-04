@@ -805,12 +805,33 @@ describe("ship server plugin", () => {
     expect(preAbortedRes.stderr).toContain("Publish command cancelled");
     expect(host.harness.inspection.experimental_hostRpcCalls).toHaveLength(callsBeforeThreadedLive);
 
-    // 2. Blocked preflight exits 1 (uninspected file path)
+    // 2. Blocked preflight exits 1 (uninspected file path) and escapes control chars in plain text while preserving JSON (S16)
     const blockedRes = await host.harness.runCli(["publish", "--dry-run", "--file", "nonexistent.ts"], {
       projectId: "proj_1",
     });
     expect(blockedRes.exitCode).toBe(1);
     expect(blockedRes.stderr).toContain("[uninspected_file_path]");
+
+    const controlPath = "bad\nfake-line\x1b[31m.ts";
+    const blockedCtrlJson = await host.harness.runCli(["publish", "--dry-run", "--file", controlPath, "--json"], {
+      projectId: "proj_1",
+    });
+    expect(blockedCtrlJson.exitCode).toBe(1);
+    const blockedCtrlParsed = JSON.parse(blockedCtrlJson.stdout);
+    expect(blockedCtrlParsed.preflight.blockers[0].paths).toEqual([controlPath]);
+    expect(blockedCtrlParsed.preflight.blockers[0].message).toContain(controlPath);
+
+    const blockedCtrlText = await host.harness.runCli(["publish", "--dry-run", "--file", controlPath], {
+      projectId: "proj_1",
+    });
+    expect(blockedCtrlText.exitCode).toBe(1);
+    const blockedLines = blockedCtrlText.stderr.trimEnd().split("\n");
+    expect(blockedLines).toHaveLength(1 + blockedCtrlParsed.preflight.blockers.length);
+    expect(blockedLines[0]).toBe("Preflight blocked publishing:");
+    expect(blockedLines.slice(1).every((line) => line.startsWith("- ["))).toBe(true);
+    expect(blockedLines[1]).toContain("[uninspected_file_path]");
+    expect(blockedLines[1]).toContain("bad\\nfake-line\\x1b[31m.ts");
+    expect(blockedCtrlText.stderr).not.toContain("\x1b");
 
     // 3. --dry-run succeeds in human text & JSON (--no-footer), trims title hint newline (S10), and marks new branch (S12)
     const dryTextRes = await host.harness.runCli(
