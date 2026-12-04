@@ -21,6 +21,10 @@ export const MAX_YAML_AST_NODES = 10_000;
 export const MAX_CLASSIFIER_COUNT = 200;
 export const POLICY_BUNDLE_HASH_DOMAIN = "ship-approvals-policy-bundle:v1";
 
+// Bounded pre-composition budgets keep worst-case lexeme/CST overhead separate from the 10k AST node cap.
+const MAX_YAML_STRUCTURAL_TOKENS = MAX_YAML_AST_NODES * 3;
+const MAX_YAML_CST_WORK_ITEMS = MAX_YAML_AST_NODES * 3;
+
 const INVISIBLE_RE = new RegExp(INVISIBLE_SOURCE, "u");
 const SINGLE_LINE_CONTROL_RE = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/u;
 // Allow \t (0x09), \n (0x0A), and \r (0x0D) in multiline text; reject NUL, ESC, and other C0/C1 controls.
@@ -155,12 +159,50 @@ function multilineTextSchema(maxLen: number, label: string) {
     );
 }
 
-function assertCleanSourceTokens(tokens: readonly CST.Token[] | undefined, label: string): void {
+function offsetToLineCol(source: string, offset: number): { line: number; col: number } {
+  const clamped = Math.max(0, Math.min(offset, source.length));
+  let line = 1;
+  let lineStart = 0;
+  for (let i = 0; i < clamped; i++) {
+    const ch = source.charCodeAt(i);
+    if (ch === 0x0a) {
+      line += 1;
+      lineStart = i + 1;
+    } else if (ch === 0x0d) {
+      line += 1;
+      if (i + 1 < clamped && source.charCodeAt(i + 1) === 0x0a) {
+        i += 1;
+      }
+      lineStart = i + 1;
+    }
+  }
+  return { line, col: clamped - lineStart + 1 };
+}
+
+function formatYamlError(
+  label: string,
+  prefix: string,
+  source: string,
+  message: string,
+  offset?: number,
+): string {
+  if (offset !== undefined && Number.isFinite(offset)) {
+    const { line, col } = offsetToLineCol(source, offset);
+    return `${label} ${prefix} at line ${line}, column ${col}: ${message}`;
+  }
+  return `${label} ${prefix}: ${message}`;
+}
+
+function assertCleanSourceTokens(
+  tokens: readonly CST.Token[] | undefined,
+  label: string,
+  raw: string,
+): void {
   if (!tokens) return;
   for (const tok of tokens) {
     if (FORBIDDEN_CST_TOKEN_TYPES.has(tok.type)) {
       if (tok.type === "error") {
-        throw new Error(`${label} has invalid YAML: ${tok.message}`);
+        throw new Error(formatYamlError(label, "has invalid YAML", raw, tok.message, tok.offset));
       }
       throw new Error(`${label} contains disallowed YAML token (${tok.type}).`);
     }
@@ -168,15 +210,15 @@ function assertCleanSourceTokens(tokens: readonly CST.Token[] | undefined, label
 }
 
 function parseStrictYamlMapping(raw: string, label: string, maxBytes: number): unknown {
-  // Stage A: Raw string bounds and Unicode hygiene before touching the lexer.
+  // Stage A: Check cheap string bounds and UTF-8 byte length BEFORE scanning code units or control chars.
   if (typeof raw !== "string") {
     throw new Error(`${label} must be a string.`);
   }
+  if (raw.length > maxBytes || Buffer.byteLength(raw, "utf8") > maxBytes) {
+    throw new Error(`${label} exceeds maximum size of ${maxBytes} bytes.`);
+  }
   if (hasLoneSurrogate(raw)) {
     throw new Error(`${label} contains malformed Unicode (lone surrogate).`);
-  }
-  if (Buffer.byteLength(raw, "utf8") > maxBytes) {
-    throw new Error(`${label} exceeds maximum size of ${maxBytes} bytes.`);
   }
   if (MULTILINE_CONTROL_RE.test(raw)) {
     throw new Error(`${label} contains disallowed control characters.`);
@@ -185,7 +227,7 @@ function parseStrictYamlMapping(raw: string, label: string, maxBytes: number): u
     throw new Error(`${label} contains disallowed invisible or bidirectional Unicode characters.`);
   }
 
-  // Stage B: Pre-composition streaming Lexer + Parser with live depth, node, directive, and tag guards.
+  // Stage B: Pre-composition streaming Lexer + Parser with live depth, structural token, directive, and tag guards.
   const lexer = new Lexer();
   const parser = new Parser();
   const tokens: CST.Token[] = [];
@@ -196,7 +238,7 @@ function parseStrictYamlMapping(raw: string, label: string, maxBytes: number): u
 
   const consumeToken = (tok: CST.Token): void => {
     if (tok.type === "error") {
-      throw new Error(`${label} has invalid YAML: ${tok.message}`);
+      throw new Error(formatYamlError(label, "has invalid YAML", raw, tok.message, tok.offset));
     }
     if (tok.type === "directive") {
       if (docCount > 0) {
@@ -252,7 +294,7 @@ function parseStrictYamlMapping(raw: string, label: string, maxBytes: number): u
       }
     }
 
-    if (structuralCount > MAX_YAML_AST_NODES * 2) {
+    if (structuralCount > MAX_YAML_STRUCTURAL_TOKENS) {
       throw new Error(`${label} exceeds maximum YAML AST node count (${MAX_YAML_AST_NODES}).`);
     }
 
@@ -272,18 +314,18 @@ function parseStrictYamlMapping(raw: string, label: string, maxBytes: number): u
     throw new Error(`${label} is empty; expected a single YAML mapping.`);
   }
 
-  // Stage C: Pre-composition iterative CST walk enforcing exact depth, node count, and token hygiene.
+  // Stage C: Pre-composition iterative CST walk enforcing depth, separate CST work budget, and token hygiene.
   const docTokens = tokens.filter((t): t is CST.Document => t.type === "document");
   if (docTokens.length !== 1) {
     throw new Error(`${label} must contain only a single YAML document.`);
   }
   const docToken = docTokens[0]!;
-  assertCleanSourceTokens(docToken.start, label);
-  assertCleanSourceTokens(docToken.end, label);
+  assertCleanSourceTokens(docToken.start, label, raw);
+  assertCleanSourceTokens(docToken.end, label, raw);
 
   for (const tok of tokens) {
     if (tok.type === "doc-end") {
-      assertCleanSourceTokens(tok.end, label);
+      assertCleanSourceTokens(tok.end, label, raw);
     }
   }
 
@@ -295,12 +337,12 @@ function parseStrictYamlMapping(raw: string, label: string, maxBytes: number): u
     throw new Error(`${label} root must be a YAML mapping.`);
   }
 
-  let cstNodes = 0;
+  let cstWorkItems = 0;
   const cstStack: Array<{ token: CST.Token; depth: number }> = [{ token: docToken.value, depth: 0 }];
   while (cstStack.length > 0) {
     const { token, depth } = cstStack.pop()!;
-    cstNodes += 1;
-    if (cstNodes > MAX_YAML_AST_NODES) {
+    cstWorkItems += 1;
+    if (cstWorkItems > MAX_YAML_CST_WORK_ITEMS) {
       throw new Error(`${label} exceeds maximum YAML AST node count (${MAX_YAML_AST_NODES}).`);
     }
     if (depth > MAX_YAML_AST_DEPTH) {
@@ -311,29 +353,29 @@ function parseStrictYamlMapping(raw: string, label: string, maxBytes: number): u
     }
 
     if (token.type === "block-scalar") {
-      assertCleanSourceTokens(token.props, label);
+      assertCleanSourceTokens(token.props, label, raw);
     } else if (
       token.type === "scalar" ||
       token.type === "single-quoted-scalar" ||
       token.type === "double-quoted-scalar"
     ) {
-      assertCleanSourceTokens(token.end, label);
+      assertCleanSourceTokens(token.end, label, raw);
     } else if (
       token.type === "block-map" ||
       token.type === "block-seq" ||
       token.type === "flow-collection"
     ) {
       if (token.type === "flow-collection") {
-        assertCleanSourceTokens([token.start], label);
-        assertCleanSourceTokens(token.end, label);
+        assertCleanSourceTokens([token.start], label, raw);
+        assertCleanSourceTokens(token.end, label, raw);
       }
       for (const item of token.items) {
-        cstNodes += 1;
-        if (cstNodes > MAX_YAML_AST_NODES) {
+        cstWorkItems += 1;
+        if (cstWorkItems > MAX_YAML_CST_WORK_ITEMS) {
           throw new Error(`${label} exceeds maximum YAML AST node count (${MAX_YAML_AST_NODES}).`);
         }
-        assertCleanSourceTokens(item.start, label);
-        assertCleanSourceTokens(item.sep, label);
+        assertCleanSourceTokens(item.start, label, raw);
+        assertCleanSourceTokens(item.sep, label, raw);
         if (item.key) {
           cstStack.push({ token: item.key, depth: depth + 1 });
         }
@@ -345,7 +387,7 @@ function parseStrictYamlMapping(raw: string, label: string, maxBytes: number): u
   }
 
   // Stage D: Compose with uniqueKeys: false so Composer does not spend O(N^2) checking keys,
-  // then enforce linear-time per-map Set duplicate checks and decoded-scalar hygiene iteratively.
+  // then count actual AST nodes (including mapping keys) and run O(N) duplicate-key + scalar checks iteratively.
   const composer = new Composer({
     uniqueKeys: false,
     merge: false,
@@ -356,10 +398,14 @@ function parseStrictYamlMapping(raw: string, label: string, maxBytes: number): u
   const docs = Array.from(composer.compose(tokens));
   const streamInfo = composer.streamInfo();
   if (streamInfo.errors.length > 0) {
-    throw new Error(`${label} has invalid YAML: ${streamInfo.errors[0]!.message}`);
+    const err = streamInfo.errors[0]!;
+    throw new Error(formatYamlError(label, "has invalid YAML", raw, err.message, err.pos?.[0]));
   }
   if (streamInfo.warnings.length > 0) {
-    throw new Error(`${label} has disallowed YAML construct: ${streamInfo.warnings[0]!.message}`);
+    const warn = streamInfo.warnings[0]!;
+    throw new Error(
+      formatYamlError(label, "has disallowed YAML construct", raw, warn.message, warn.pos?.[0]),
+    );
   }
   if (docs.length === 0) {
     throw new Error(`${label} is empty; expected a single YAML mapping.`);
@@ -370,10 +416,14 @@ function parseStrictYamlMapping(raw: string, label: string, maxBytes: number): u
 
   const doc = docs[0]!;
   if (doc.errors.length > 0) {
-    throw new Error(`${label} has invalid YAML: ${doc.errors[0]!.message}`);
+    const err = doc.errors[0]!;
+    throw new Error(formatYamlError(label, "has invalid YAML", raw, err.message, err.pos?.[0]));
   }
   if (doc.warnings.length > 0) {
-    throw new Error(`${label} has disallowed YAML construct: ${doc.warnings[0]!.message}`);
+    const warn = doc.warnings[0]!;
+    throw new Error(
+      formatYamlError(label, "has disallowed YAML construct", raw, warn.message, warn.pos?.[0]),
+    );
   }
   if (!isMap(doc.contents)) {
     throw new Error(`${label} root must be a YAML mapping.`);
@@ -405,6 +455,7 @@ function parseStrictYamlMapping(raw: string, label: string, maxBytes: number): u
     if (isMap(node)) {
       const seenKeys = new Set<string>();
       for (const pair of node.items) {
+        // Count the mapping key node once here; pair.value is counted once when popped from astStack.
         astNodes += 1;
         if (astNodes > MAX_YAML_AST_NODES) {
           throw new Error(`${label} exceeds maximum YAML AST node count (${MAX_YAML_AST_NODES}).`);
@@ -440,6 +491,11 @@ function parseStrictYamlMapping(raw: string, label: string, maxBytes: number): u
       for (const item of node.items) {
         if (item !== null && item !== undefined) {
           astStack.push({ node: item, depth: depth + 1 });
+        } else {
+          astNodes += 1;
+          if (astNodes > MAX_YAML_AST_NODES) {
+            throw new Error(`${label} exceeds maximum YAML AST node count (${MAX_YAML_AST_NODES}).`);
+          }
         }
       }
     } else if (isScalar(node) && typeof node.value === "string") {
@@ -717,13 +773,16 @@ export function computePolicyBundleSha(
   if (typeof policyRaw !== "string") {
     throw new Error("Policy raw content must be a string.");
   }
-  if (hasLoneSurrogate(policyRaw)) {
-    throw new Error("Policy raw content contains malformed Unicode (lone surrogate).");
-  }
-  if (Buffer.byteLength(policyRaw, "utf8") > MAX_APPROVALS_POLICY_BYTES) {
+  if (
+    policyRaw.length > MAX_APPROVALS_POLICY_BYTES ||
+    Buffer.byteLength(policyRaw, "utf8") > MAX_APPROVALS_POLICY_BYTES
+  ) {
     throw new Error(
       `Policy raw content exceeds maximum size of ${MAX_APPROVALS_POLICY_BYTES} bytes.`,
     );
+  }
+  if (hasLoneSurrogate(policyRaw)) {
+    throw new Error("Policy raw content contains malformed Unicode (lone surrogate).");
   }
   if (classifiers.length > MAX_CLASSIFIER_COUNT) {
     throw new Error(

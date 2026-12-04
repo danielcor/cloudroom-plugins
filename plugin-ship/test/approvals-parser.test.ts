@@ -394,11 +394,38 @@ fail_closed: no
     expect(() => parseApprovalsPolicy(wide146k)).toThrow(/node count/);
     expect(performance.now() - tWideStart).toBeLessThan(500);
 
+    // Sequence-heavy valid policy below MAX_YAML_AST_NODES (47 rules * 100 globs = ~5.2k AST nodes) is accepted
+    const sequenceHeavyGlobs = Array.from({ length: 100 }, (_, j) => `        - "docs/dir-${j}/**/*.md"`).join("\n");
+    const sequenceHeavyPolicy = [
+      "version: 1",
+      "rules:",
+      ...Array.from(
+        { length: 47 },
+        (_, i) =>
+          `  - id: seq-rule-${i}\n    when:\n      all_paths_match:\n${sequenceHeavyGlobs}\n    action: comment`,
+      ),
+    ].join("\n");
+    const parsedSeqHeavy = parseApprovalsPolicy(sequenceHeavyPolicy);
+    expect(parsedSeqHeavy.rules).toHaveLength(47);
+    expect(parsedSeqHeavy.rules[46]!.when.all_paths_match).toHaveLength(100);
+
+    // 5,001-key mapping (10,003 AST nodes > 10,000) rejects on AST node count
+    const keys5001 = `${Array.from({ length: 5_001 }, (_, i) => `k${i}: 1`).join("\n")}\n`;
+    expect(() => parseApprovalsPolicy(keys5001)).toThrow(/node count/);
+
     // Flow node count cap within byte budget
     const manyItems = Array.from({ length: MAX_YAML_AST_NODES + 5 }, () => "1").join(",");
     const tooManyNodes = `version: 1\nrules: [${manyItems}]\n`;
     expect(Buffer.byteLength(tooManyNodes, "utf8")).toBeLessThan(MAX_APPROVALS_POLICY_BYTES);
     expect(() => parseApprovalsPolicy(tooManyNodes)).toThrow(/node count/);
+
+    // YAML syntax errors preserve line and column from error source offset
+    expect(() =>
+      parseApprovalsPolicy('version: 1\nstatus_context: "unterminated\nrules: []\n'),
+    ).toThrow(/at line \d+, column \d+:.*quote/i);
+    expect(() =>
+      parseApprovalsPolicy("version: 1\nrules:\n  - id: a\n   bad: 1\n"),
+    ).toThrow(/at line \d+, column \d+:/);
 
     // Byte size caps
     const hugePolicy = `version: 1\nstatus_context: "ok"\nrules: []\n#${"a".repeat(MAX_APPROVALS_POLICY_BYTES)}`;
@@ -411,10 +438,18 @@ fail_closed: no
     expect(() => parseApprovalsPolicy(null as unknown as string)).toThrow(/must be a string/);
   });
 
-  it("rejects lone surrogates everywhere while accepting valid supplementary characters (S3)", () => {
+  it("rejects lone surrogates everywhere while checking size caps first and accepting valid supplementary characters (S2/S3)", () => {
     const loneHigh = "\uD800";
     const loneLow = "\uDC00";
     const reversedPair = "\uDC00\uD800";
+
+    // Oversized inputs reject on size bounds before scanning for lone surrogates
+    const oversizedSurrogate = loneHigh.repeat(MAX_APPROVALS_POLICY_BYTES + 1);
+    const oversizedUtf8 = `${"\u2603".repeat(Math.ceil(MAX_APPROVALS_POLICY_BYTES / 3) + 1)}${loneHigh}`;
+    expect(() => parseApprovalsPolicy(oversizedSurrogate)).toThrow(/maximum size/);
+    expect(() => parseApprovalsPolicy(oversizedUtf8)).toThrow(/maximum size/);
+    expect(() => computePolicyBundleSha(oversizedSurrogate, [])).toThrow(/maximum size/);
+    expect(() => computePolicyBundleSha(oversizedUtf8, [])).toThrow(/maximum size/);
 
     // Raw YAML lone surrogates rejected
     for (const badChar of [loneHigh, loneLow, reversedPair]) {
