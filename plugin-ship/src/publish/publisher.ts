@@ -91,6 +91,7 @@ export interface InspectPublishContextOutput {
   repoMeta: RepoMeta | null;
   existingPr: PullRequestSummary | null;
   inspectedBaseBranch: string;
+  inspectedBaseSha: string | null;
   aheadCount: number;
   commitSubjects: string[];
   diffText: string;

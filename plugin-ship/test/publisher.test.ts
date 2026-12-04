@@ -516,6 +516,7 @@ function baseContext(overrides: Partial<InspectPublishContextOutput> = {}): Insp
     repoMeta: baseRepoMeta(),
     existingPr: null,
     inspectedBaseBranch: "main",
+    inspectedBaseSha: "e".repeat(oidLen),
     aheadCount: 1,
     commitSubjects: ["Add ship publisher workflow"],
     diffText: "+ export const publisherReady = true;\n",

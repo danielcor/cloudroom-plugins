@@ -27,6 +27,9 @@ import {
 import { collectLocalSecrets, findLocalSecretMatch } from "./src/safety/local-secrets.js";
 import { checkGitDirPlain, checkMergeSafe } from "./src/safety/merge-guard.js";
 import { computeCheckoutPins, diffPins } from "./src/safety/pins.js";
+import { inspectPublishContextAt } from "./src/publish/host-inspect.js";
+
+export { inspectPublishContextAt };
 
 const MAX_SUBMODULE_DEPTH = 8;
 const MAX_GITFILE_BYTES = 8192;
@@ -314,12 +317,13 @@ export async function createScratchGitDir(
  * contains only allowlisted format keys (zero filters, diff drivers, includes, or fsmonitor),
  * preventing concurrent branch switches or `.git/config` writes from enabling callbacks.
  */
-async function runStatusInScratchGitDir(
+export async function runStatusInScratchGitDir(
   repoRoot: string,
   gitDir: string,
   commonDir: string,
   headSha: string | null,
   envs: EffectiveGitEnvs,
+  opts: { binary?: boolean } = {},
 ): Promise<ExecResult> {
   const scratch = await createScratchGitDir(repoRoot, gitDir, commonDir, headSha, envs);
   try {
@@ -341,6 +345,7 @@ async function runStatusInScratchGitDir(
       {
         cwd: repoRoot,
         env: scratch.scratchEnv,
+        binary: opts.binary,
         timeoutMs: GIT_TIMEOUT_MS,
       },
     );
@@ -968,6 +973,7 @@ export default experimental_defineHostEntry({
   contract: hostContract,
   handlers: {
     inspectCheckout: async ({ root }) => inspectCheckoutAt(root),
+    inspectPublishContext: async (input) => inspectPublishContextAt(input),
     computePins: async ({ root }) => {
       const topRoot = await resolveWorktreeRoot(root);
       const snap = await computeCheckoutPins(topRoot);
