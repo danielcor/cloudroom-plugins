@@ -359,7 +359,7 @@ const LFS_POINTER_VERSION_URLS = new Set([
 ]);
 const LFS_POINTER_KEYS = ["version", "oid", "size"] as const;
 const LFS_OID_VALUE_RE = /^sha256:[0-9a-f]{64}$/u;
-const LFS_EXT_KEY_RE = /^ext-\d-[0-9A-Za-z_]+$/u;
+const LFS_EXT_KEY_RE = /^ext-\d-[0-9A-Za-z_]+/u;
 const MAX_LFS_SIZE_INT64 = 9223372036854775807n;
 
 /** Determine whether a bounded buffer matches a Git LFS v1 pointer accepted by upstream `git-lfs/lfs/pointer.go`. */
@@ -383,7 +383,7 @@ export function isGitLfsPointerBuffer(buf: Uint8Array): boolean {
     if (keyIdx >= LFS_POINTER_KEYS.length) return false;
     const expected = LFS_POINTER_KEYS[keyIdx]!;
     if (key !== expected) {
-      if (!LFS_EXT_KEY_RE.test(key) || exts.has(key)) return false;
+      if (!LFS_EXT_KEY_RE.test(key)) return false;
       exts.set(key, value);
       continue;
     }
@@ -1658,7 +1658,7 @@ export async function publishChangesAt(
         currentHead !== input.expectedHeadSha || currentSym !== `refs/heads/${input.expectedCurrentBranch}`;
       if (hasRecoveryJournal || headMutated) {
         return makeFailureOutput({
-          branch: currentSym?.startsWith("refs/heads/") ? currentSym.slice("refs/heads/".length) : preCommitBranch,
+          branch: currentSym === `refs/heads/${input.targetBranch}` ? input.targetBranch : preCommitBranch,
           observedHeadSha: currentHead !== input.expectedHeadSha ? currentHead : null,
           errorCode: "unknown_outcome",
           error: "Publish mutation was interrupted while finalizing refs or index; outcome is unknown.",

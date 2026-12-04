@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { chmodSync, readFileSync } from "node:fs";
+import { chmodSync, readFileSync, writeFileSync } from "node:fs";
 import { access, appendFile, chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -298,10 +298,14 @@ describe("host publish mutation & guards (host-publish)", () => {
     const hawserPtr = `version https://hawser.github.com/spec/v1\noid sha256:${"a".repeat(64)}\nsize 42\n`;
     const gitMediaPtr = `version http://git-media.io/v/2\noid sha256:${"a".repeat(64)}\nsize 42\n`;
     const extPtr = `version https://git-lfs.github.com/spec/v1\next-0-foo sha256:${"b".repeat(64)}\noid sha256:${"a".repeat(64)}\nsize 42\n`;
+    const hyphenExtPtr = `version https://hawser.github.com/spec/v1\next-0-foo-bar sha256:${"b".repeat(64)}\noid sha256:${"a".repeat(64)}\nsize 42\n`;
+    const dottedExtPtr = `version https://git-lfs.github.com/spec/v1\next-0-foo.bar sha256:${"b".repeat(64)}\noid sha256:${"a".repeat(64)}\nsize 42\n`;
     expect(isGitLfsPointerBuffer(Buffer.from(validPtr, "utf8"))).toBe(true);
     expect(isGitLfsPointerBuffer(Buffer.from(hawserPtr, "utf8"))).toBe(true);
     expect(isGitLfsPointerBuffer(Buffer.from(gitMediaPtr, "utf8"))).toBe(true);
     expect(isGitLfsPointerBuffer(Buffer.from(extPtr, "utf8"))).toBe(true);
+    expect(isGitLfsPointerBuffer(Buffer.from(hyphenExtPtr, "utf8"))).toBe(true);
+    expect(isGitLfsPointerBuffer(Buffer.from(dottedExtPtr, "utf8"))).toBe(true);
     expect(isGitLfsPointerBuffer(Buffer.from(`\n${validPtr}\n`, "utf8"))).toBe(true);
     expect(
       isGitLfsPointerBuffer(
@@ -1035,6 +1039,7 @@ describe("host publish mutation & guards (host-publish)", () => {
       const lfsPointer = `version https://git-lfs.github.com/spec/v1\noid sha256:${"b".repeat(64)}\nsize 256\n`;
       const hawserLfsPointer = `version https://hawser.github.com/spec/v1\noid sha256:${"b".repeat(64)}\nsize 256\n`;
       const gitMediaLfsPointer = `version http://git-media.io/v/2\noid sha256:${"b".repeat(64)}\nsize 256\n`;
+      const hyphenExtLfsPointer = `version https://git-lfs.github.com/spec/v1\next-0-foo-bar sha256:${"c".repeat(64)}\noid sha256:${"b".repeat(64)}\nsize 256\n`;
       for (const kind of [
         "lfs_dir",
         "lfs_cfg",
@@ -1043,6 +1048,7 @@ describe("host publish mutation & guards (host-publish)", () => {
         "staged_pointer_no_attr",
         "committed_hawser_pointer",
         "staged_gitmedia_pointer",
+        "staged_hyphen_ext_pointer",
       ] as const) {
         const { bare, root, env } = await setupPublishRepo({ prefix: `ship-hp-s9-${kind}-` });
         if (kind === "lfs_dir") {
@@ -1070,6 +1076,8 @@ describe("host publish mutation & guards (host-publish)", () => {
           await git(root, env, "commit", "-m", "commit hawser legacy pointer");
         } else if (kind === "staged_gitmedia_pointer") {
           await writeFile(join(root, "legacy-gitmedia.bin"), gitMediaLfsPointer, "utf8");
+        } else if (kind === "staged_hyphen_ext_pointer") {
+          await writeFile(join(root, "hyphen-ext.bin"), hyphenExtLfsPointer, "utf8");
         } else {
           await writeFile(join(root, "staged-model.bin"), lfsPointer, "utf8");
         }
@@ -1784,6 +1792,67 @@ describe("host publish mutation & guards (host-publish)", () => {
                 process.env.TMPDIR = prevTmp18;
               }
             }
+          }
+
+          // S21: concurrent HEAD branch switch during uncaught tx throw keeps unknown_outcome and restricts branch to approved plan
+          {
+            const { bare: sBare, root: sRoot, env: sEnv } = await setupPublishRepo({
+              prefix: "ship-hp-s21-branch-",
+            });
+            await git(sRoot, sEnv, "branch", "unrelated-concurrent");
+            await writeFile(join(sRoot, "s21.ts"), "export const s21 = 1;\n", "utf8");
+            const ctx21 = await inspectPublishContextAt(
+              { root: sRoot },
+              { env: sEnv, execGh: makeGraphqlGh(), execAuthorGit: makeBareAuthorGit(sBare) },
+            );
+            let dirFsyncCalls = 0;
+            let simulatedCrash = false;
+            let rawOut21: Awaited<ReturnType<typeof publishChangesAt>> | null = null;
+            const runS21 = await runShipPublish(
+              { hostId: "host_1", root: sRoot, requestedBranch: "ship/s21-branch", confirm: true, nowMs: () => 500 },
+              {
+                inspectPublishContext: async () => ctx21,
+                publishChanges: async (input) => {
+                  rawOut21 = await publishChangesAt(input, {
+                    env: sEnv,
+                    execAuthorGit: makeBareAuthorGit(sBare),
+                    fsyncDirectory: (dirPath) => {
+                      dirFsyncCalls += 1;
+                      if (dirFsyncCalls === 3) {
+                        simulatedCrash = true;
+                        writeFileSync(join(sRoot, ".git", "HEAD"), "ref: refs/heads/unrelated-concurrent\n", "utf8");
+                        throw new Error("simulated fsync crash");
+                      }
+                      defaultFsyncDirectory(dirPath);
+                    },
+                  });
+                  return rawOut21;
+                },
+                requestInput: async () => ({ outcome: "cancelled", reason: "user" }),
+                store,
+                computePins: async () => {
+                  const snap = await computeCheckoutPins(sRoot, { env: sEnv });
+                  return snap.ok ? { ok: true, pins: snap.pins, error: null } : { ok: false, pins: {}, error: snap.error };
+                },
+                verifyPins: async () => ({ ok: true, driftedKey: null, reason: null }),
+                scanOutboundForLocalSecrets: async () => ({ ok: true, matchedSource: null }),
+              },
+            );
+            expect(simulatedCrash).toBe(true);
+            expect(rawOut21).toMatchObject({
+              ok: false,
+              branch: "main",
+              errorCode: "unknown_outcome",
+            });
+            expect(runS21).toMatchObject({
+              status: "unknown",
+              errorCode: "unknown_outcome",
+              observed: {
+                committed: false,
+                pushed: false,
+                prCreated: false,
+              },
+            });
           }
         } finally {
           db.close();
