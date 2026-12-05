@@ -34,6 +34,7 @@ describe("review brief builders and strict reply parser (PR 3A-1a)", () => {
     expect(triad).toContain(`Head: ${HEAD_SHA}`);
     expect(triad).toContain(`${trailingSpaceDiff}\nIf git rev-parse HEAD`);
     expect(triad).toContain("VERDICT: APPROVE or CHANGES (exact keyword only; APPROVE only with zero findings)");
+    expect(triad).toContain("the highest-severity finding determines the band (0-4 if any BLOCKER, 5-7 if highest is MAJOR, 8-9 if only MINOR/NIT)");
     expect(triad).toContain('F1 [BLOCKER|MAJOR|MINOR|NIT] "<relative-file>"[:<line>]');
 
     expect(
@@ -71,7 +72,7 @@ describe("review brief builders and strict reply parser (PR 3A-1a)", () => {
     expect(solBrief).toContain('[MAJOR] "src/d.ts" Null line omitted');
     expect(solBrief).toContain(`${trailingSpaceDiff}\nRead surrounding code`);
     expect(solBrief).toContain('S1 [blocker|should|nit] "<relative-file>"[:<line>]');
-    expect(solBrief).toContain("8-9 if only nit, 5-7 if any should, 0-4 if any blocker");
+    expect(solBrief).toContain("the highest-severity finding determines the band (0-4 if any blocker, 5-7 if highest is should, 8-9 if only nit)");
   });
 
   it("enforces bare verdicts, ASCII tokens, isolated grammars, headers, score bands, and control/surrogate checks", () => {
@@ -207,9 +208,70 @@ describe("review brief builders and strict reply parser (PR 3A-1a)", () => {
       ).toBe(false);
     }
 
-    // Duplicate/out-of-order headers, duplicate finding IDs, APPROVE/CHANGES score band boundaries
+    // S1: Accept CRLF line endings; reject tabs and bare CR controls
+    expect(
+      parseReviewReply(
+        `HEAD: ${HEAD_SHA}\r\nCONTEXT: checkout\r\nVERDICT: APPROVE\r\nSCORE: 10/10\r\n`,
+        { expectedHeadSha: HEAD_SHA, allowedContexts: ["checkout"] },
+      ).ok,
+    ).toBe(true);
+    for (const badCtrl of [
+      `HEAD: ${HEAD_SHA}\rCONTEXT: checkout\nVERDICT: APPROVE\nSCORE: 10/10`,
+      `HEAD: ${HEAD_SHA}\nCONTEXT: checkout\r\nVERDICT: APPROVE\r\nSCORE: 10/10\r`,
+      `HEAD:\t${HEAD_SHA}\nCONTEXT: checkout\nVERDICT: APPROVE\nSCORE: 10/10`,
+      `HEAD: ${HEAD_SHA}\nCONTEXT: checkout\nVERDICT: CHANGES\nSCORE: 8/10\nF1 [NIT]\t"src/a.ts":1 Nit. Evidence: e. Fix: f`,
+    ]) {
+      expect(
+        parseReviewReply(badCtrl, { expectedHeadSha: HEAD_SHA, allowedContexts: ["checkout"] }).ok,
+      ).toBe(false);
+    }
+
+    // S2: Require exact uppercase APPROVE / CHANGES
+    for (const lowerVerdict of [
+      `HEAD: ${HEAD_SHA}\nCONTEXT: checkout\nVERDICT: approve\nSCORE: 10/10`,
+      `HEAD: ${HEAD_SHA}\nCONTEXT: checkout\nVERDICT: Approve\nSCORE: 10/10`,
+      `HEAD: ${HEAD_SHA}\nCONTEXT: checkout\nVERDICT: changes\nSCORE: 8/10\nF1 [NIT] "src/a.ts":1 Nit. Evidence: e. Fix: f`,
+      `HEAD: ${HEAD_SHA}\nCONTEXT: checkout\nVERDICT: Changes\nSCORE: 8/10\nF1 [NIT] "src/a.ts":1 Nit. Evidence: e. Fix: f`,
+    ]) {
+      expect(
+        parseReviewReply(lowerVerdict, { expectedHeadSha: HEAD_SHA, allowedContexts: ["checkout"] }).ok,
+      ).toBe(false);
+    }
+
+    // S3: Highest-severity finding determines band when BLOCKER + MAJOR coexist
+    expect(
+      parseReviewReply(
+        [
+          `HEAD: ${HEAD_SHA}`,
+          "CONTEXT: checkout",
+          "VERDICT: CHANGES",
+          "SCORE: 3/10",
+          'F1 [MAJOR] "src/a.ts":1 Major. Evidence: e1. Fix: f1',
+          'F2 [BLOCKER] "src/b.ts":2 Blocker. Evidence: e2. Fix: f2',
+        ].join("\n"),
+        { expectedHeadSha: HEAD_SHA, allowedContexts: ["checkout"] },
+      ).ok,
+    ).toBe(true);
+    expect(
+      parseReviewReply(
+        [
+          `HEAD: ${HEAD_SHA}`,
+          "CONTEXT: checkout",
+          "VERDICT: CHANGES",
+          "SCORE: 6/10",
+          'F1 [MAJOR] "src/a.ts":1 Major. Evidence: e1. Fix: f1',
+          'F2 [BLOCKER] "src/b.ts":2 Blocker. Evidence: e2. Fix: f2',
+        ].join("\n"),
+        { expectedHeadSha: HEAD_SHA, allowedContexts: ["checkout"] },
+      ).ok,
+    ).toBe(false);
+
+    // S4 & score bands: Duplicate/out-of-order headers, duplicate finding IDs, APPROVE/CHANGES score band boundaries
     for (const badSemantics of [
       `HEAD: ${HEAD_SHA}\nHEAD: ${HEAD_SHA}\nCONTEXT: checkout\nVERDICT: APPROVE\nSCORE: 10/10`,
+      `VERDICT: APPROVE\nCONTEXT: checkout\nSCORE: 10/10\nHEAD: ${HEAD_SHA}`,
+      `HEAD: ${HEAD_SHA}\nVERDICT: APPROVE\nCONTEXT: checkout\nSCORE: 10/10`,
+      `HEAD: ${HEAD_SHA}\nCONTEXT: checkout\nSCORE: 10/10\nVERDICT: APPROVE`,
       `HEAD: ${HEAD_SHA}\nCONTEXT: checkout\nVERDICT: CHANGES\nF1 [NIT] "src/a.ts":1 Nit. Evidence: e. Fix: f\nSCORE: 8/10`,
       `HEAD: ${HEAD_SHA}\nCONTEXT: checkout\nVERDICT: APPROVE\nSCORE: 9/10`,
       `HEAD: ${HEAD_SHA}\nCONTEXT: checkout\nVERDICT: CHANGES\nSCORE: 8/10`,
@@ -222,6 +284,58 @@ describe("review brief builders and strict reply parser (PR 3A-1a)", () => {
         parseReviewReply(badSemantics, { expectedHeadSha: HEAD_SHA, allowedContexts: ["checkout"] }).ok,
       ).toBe(false);
     }
+
+    // S5: Enforce Triad 40-line cap after fence unwrapping and before blank-line filtering; Sol format allows >40
+    const mkTriadFindings = (count: number) =>
+      Array.from({ length: count }, (_, idx) => `F${idx + 1} [NIT] "src/a.ts":${idx + 1} Nit ${idx + 1}. Evidence: e. Fix: f`);
+    const triad40 = [
+      `HEAD: ${HEAD_SHA}`,
+      "CONTEXT: checkout",
+      "VERDICT: CHANGES",
+      "SCORE: 8/10",
+      ...mkTriadFindings(36),
+    ].join("\n");
+    expect(parseReviewReply(triad40, { expectedHeadSha: HEAD_SHA, allowedContexts: ["checkout"] }).ok).toBe(true);
+    expect(
+      parseReviewReply(`\`\`\`\n${triad40}\n\`\`\``, { expectedHeadSha: HEAD_SHA, allowedContexts: ["checkout"] }).ok,
+    ).toBe(true);
+
+    const triad41Findings = [
+      `HEAD: ${HEAD_SHA}`,
+      "CONTEXT: checkout",
+      "VERDICT: CHANGES",
+      "SCORE: 8/10",
+      ...mkTriadFindings(37),
+    ].join("\n");
+    const triad41WithBlanks = [
+      `HEAD: ${HEAD_SHA}`,
+      "CONTEXT: checkout",
+      "VERDICT: CHANGES",
+      "SCORE: 8/10",
+      ...Array.from({ length: 36 }, () => ""),
+      'F1 [NIT] "src/a.ts":1 Nit. Evidence: e. Fix: f',
+    ].join("\n");
+    for (const overLimit of [
+      triad41Findings,
+      `\`\`\`\n${triad41Findings}\n\`\`\``,
+      triad41WithBlanks,
+      `\`\`\`\n${triad41WithBlanks}\n\`\`\``,
+    ]) {
+      expect(
+        parseReviewReply(overLimit, { expectedHeadSha: HEAD_SHA, allowedContexts: ["checkout"] }).ok,
+      ).toBe(false);
+    }
+
+    const sol41 = [
+      `HEAD: ${HEAD_SHA}`,
+      "CONTEXT: checkout",
+      "VERDICT: CHANGES",
+      "SCORE: 8/10",
+      ...Array.from({ length: 37 }, (_, idx) => `S${idx + 1} [nit] "src/a.ts":${idx + 1} Nit ${idx + 1}. Fix: f`),
+    ].join("\n");
+    expect(
+      parseReviewReply(sol41, { expectedHeadSha: HEAD_SHA, allowedContexts: ["checkout"], allowSolFormat: true }).ok,
+    ).toBe(true);
   });
 
   it("canonicalizes valid relative paths (preserving internal backslashes) and rejects canonical leading backslashes and path hazards (S11)", () => {

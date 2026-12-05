@@ -28,7 +28,9 @@ export interface ParsedReviewReply {
 
 const GIT_OID_RE = /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/u;
 const FINDING_CTRL_RE = /[\x00-\x1F\x7F-\x9F\u2028\u2029]/u;
-const REPLY_CTRL_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F\u2028\u2029]/u;
+const REPLY_CTRL_RE = /[\x00-\x09\x0B-\x1F\x7F-\x9F\u2028\u2029]/u;
+const MAX_TRIAD_REPLY_LINES = 40;
+const HEADER_ORDER = ["HEAD", "CONTEXT", "VERDICT", "SCORE"] as const;
 
 const SEVERITY_RANK: Record<FindingSeverity, number> = {
   BLOCKER: 4,
@@ -53,10 +55,10 @@ const SOL_SEVERITY_MAP: ReadonlyMap<string, FindingSeverity> = new Map([
   ["nit", "NIT"],
 ]);
 
-const TRIAD_HEADER_RE = /^F([1-9]\d*)\s+\[(BLOCKER|MAJOR|MINOR|NIT)\]\s+([\s\S]+)$/u;
-const TRIAD_BODY_RE = /^(.+?)\s+Evidence:\s*(.+?)\s+Fix:\s*(.+)$/u;
-const SOL_HEADER_RE = /^S([1-9]\d*)\s+\[([A-Za-z]+)\]\s+([\s\S]+)$/u;
-const SOL_BODY_RE = /^(.+?)\s+Fix:\s*(.+)$/u;
+const TRIAD_HEADER_RE = /^F([1-9]\d*) +\[(BLOCKER|MAJOR|MINOR|NIT)\] +([\s\S]+)$/u;
+const TRIAD_BODY_RE = /^(.+?) +Evidence: *(.+?) +Fix: *(.+)$/u;
+const SOL_HEADER_RE = /^S([1-9]\d*) +\[([A-Za-z]+)\] +([\s\S]+)$/u;
+const SOL_BODY_RE = /^(.+?) +Fix: *(.+)$/u;
 
 function hasLoneSurrogate(value: string): boolean {
   for (let i = 0; i < value.length; i++) {
@@ -102,7 +104,7 @@ export function buildReviewBrief(opts: {
     "Skip style unless it hides a bug.",
     "BLOCKER = intended case wrong, or a security or data-loss bug. MAJOR = a real bug callers will hit.",
     "MINOR = a narrow real defect, or doc wording people act on that could misdirect. NIT = cosmetic.",
-    "SCORE is an integer: 10/10 only with VERDICT: APPROVE and zero findings; with CHANGES 8-9 if only MINOR/NIT, 5-7 if any MAJOR, 0-4 if any BLOCKER.",
+    "SCORE is an integer: 10/10 only with VERDICT: APPROVE and zero findings; with CHANGES the highest-severity finding determines the band (0-4 if any BLOCKER, 5-7 if highest is MAJOR, 8-9 if only MINOR/NIT).",
     'Quote each finding path as a JSON string before optional :line (e.g. "src/a.ts":42 or "docs/Release Notes.md":26).',
     "Reply in at most 40 lines, this format only:",
     "HEAD: <Head from this brief>",
@@ -157,7 +159,7 @@ export function buildSolLoopBrief(opts: {
     "Read surrounding code if git rev-parse HEAD equals Head; otherwise review the Diff above alone and use CONTEXT: diff-only.",
     "Find bugs, broken callers, mismatch with intent. Skip style unless it hides a bug.",
     "Every finding blocks, nits included.",
-    "SCORE is an integer: 10/10 only with VERDICT: APPROVE and zero findings; with CHANGES 8-9 if only nit, 5-7 if any should, 0-4 if any blocker.",
+    "SCORE is an integer: 10/10 only with VERDICT: APPROVE and zero findings; with CHANGES the highest-severity finding determines the band (0-4 if any blocker, 5-7 if highest is should, 8-9 if only nit).",
     'Quote each finding path as a JSON string before optional :line (e.g. "src/a.ts":42 or "docs/Release Notes.md":26).',
     "Reply:",
     "HEAD: <sha>",
@@ -174,13 +176,16 @@ function failReply(error: string): ParsedReviewReply {
 
 function unwrapSingleCodeFence(raw: string): string | null {
   const trimmed = raw.trim();
-  const lines = trimmed.split(/\r?\n/u);
-  if (lines.length >= 3 && /^```[a-zA-Z0-9_-]*$/u.test(lines[0]!.trim()) && lines[lines.length - 1]!.trim() === "```") {
+  const lines = trimmed.split("\n");
+  if (lines.length >= 2 && /^```[a-zA-Z0-9_-]*$/u.test(lines[0]!.trim()) && lines[lines.length - 1]!.trim() === "```") {
     const inner = lines.slice(1, -1);
     if (inner.some((l) => l.trim().startsWith("```"))) {
       return null;
     }
-    return inner.join("\n").trim();
+    return inner.join("\n");
+  }
+  if (lines.some((l) => l.trim().startsWith("```"))) {
+    return null;
   }
   return trimmed;
 }
@@ -270,7 +275,7 @@ function parseLocationPrefix(
   }
 
   const afterQuote = rawRest.slice(endQuote + 1);
-  const suffixMatch = /^(?::(\d+))?\s+([\s\S]+)$/u.exec(afterQuote);
+  const suffixMatch = /^(?::(\d+))? +([\s\S]+)$/u.exec(afterQuote);
   if (!suffixMatch) {
     return { ok: false, error: `invalid finding location suffix after path ${rawJson}` };
   }
@@ -307,18 +312,21 @@ export function parseReviewReply(
   if (stripInvisible(rawText) !== rawText) {
     return failReply("review reply contains disallowed invisible characters");
   }
-  if (REPLY_CTRL_RE.test(rawText)) {
+  const normalizedRaw = rawText.replace(/\r\n/gu, "\n");
+  if (REPLY_CTRL_RE.test(normalizedRaw)) {
     return failReply("review reply contains disallowed control characters");
   }
 
-  const text = unwrapSingleCodeFence(rawText);
-  if (!text) return failReply(text === null ? "nested or multiple code fences are not allowed" : "empty review reply");
+  const text = unwrapSingleCodeFence(normalizedRaw);
+  if (text === null) return failReply("nested or multiple code fences are not allowed");
+  if (text.trim() === "") return failReply("empty review reply");
 
   const allowSolFormat = Boolean(opts.allowSolFormat);
-  const lines = text
-    .split(/\r?\n/u)
-    .map((l) => l.trim())
-    .filter(Boolean);
+  const rawLines = text.split("\n");
+  if (!allowSolFormat && rawLines.length > MAX_TRIAD_REPLY_LINES) {
+    return failReply(`Triad review reply exceeds ${MAX_TRIAD_REPLY_LINES} lines (got ${rawLines.length})`);
+  }
+  const lines = rawLines.map((l) => l.trim()).filter(Boolean);
 
   let headSha: string | null = null;
   let context: SeatContextMode | null = null;
@@ -327,42 +335,63 @@ export function parseReviewReply(
   const findings: ParsedReviewFinding[] = [];
   const seenHeaders = new Set<string>();
   const seenFindingIds = new Set<string>();
-  let inFindings = false;
+  let headerIndex = 0;
 
-  for (const line of lines) {
-    const headMatch = /^HEAD:\s*([0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?)$/u.exec(line);
-    if (headMatch) {
-      if (seenHeaders.has("HEAD") || inFindings) return failReply("duplicate or out-of-order HEAD header");
-      seenHeaders.add("HEAD");
-      headSha = headMatch[1]!.toLowerCase();
+  type HeaderTag = (typeof HEADER_ORDER)[number];
+  const matchHeaderLine = (line: string): { tag: HeaderTag; value: string } | null => {
+    const headMatch = /^HEAD: *([0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?)$/u.exec(line);
+    if (headMatch) return { tag: "HEAD", value: headMatch[1]! };
+    const ctxMatch = /^CONTEXT: *([A-Za-z-]+)$/u.exec(line);
+    if (ctxMatch) return { tag: "CONTEXT", value: ctxMatch[1]! };
+    const verdictMatch = /^VERDICT: *([A-Za-z]+)$/u.exec(line);
+    if (verdictMatch) return { tag: "VERDICT", value: verdictMatch[1]! };
+    const scoreMatch = /^SCORE: *(\d+) *\/ *10$/u.exec(line);
+    if (scoreMatch) return { tag: "SCORE", value: scoreMatch[1]! };
+    return null;
+  };
+
+  for (let idx = 0; idx < lines.length; idx++) {
+    const line = lines[idx]!;
+    const header = matchHeaderLine(line);
+    if (header) {
+      if (headerIndex >= HEADER_ORDER.length || seenHeaders.has(header.tag)) {
+        return failReply(`duplicate or out-of-order ${header.tag} header`);
+      }
+      const expectedTag = HEADER_ORDER[headerIndex]!;
+      if (header.tag !== expectedTag) {
+        const hasExpectedLater = lines.slice(idx + 1).some((later) => later.startsWith(`${expectedTag}:`));
+        if (hasExpectedLater || HEADER_ORDER.indexOf(header.tag) < headerIndex) {
+          return failReply(`out-of-order ${header.tag} header (expected ${expectedTag})`);
+        }
+        return failReply(`missing ${expectedTag} header`);
+      }
+
+      if (header.tag === "HEAD") {
+        headSha = header.value.toLowerCase();
+      } else if (header.tag === "CONTEXT") {
+        const mapped = CONTEXT_MAP.get(header.value.toLowerCase());
+        if (!mapped) return failReply(`unrecognized CONTEXT value: "${header.value}"`);
+        context = mapped;
+      } else if (header.tag === "VERDICT") {
+        const mapped = VERDICT_MAP.get(header.value);
+        if (!mapped) return failReply(`unrecognized VERDICT value: "${header.value}"`);
+        verdict = mapped;
+      } else {
+        const n = Number.parseInt(header.value, 10);
+        if (!Number.isFinite(n) || n < 0 || n > 10) return failReply(`invalid SCORE value: ${line}`);
+        score = n;
+      }
+
+      seenHeaders.add(header.tag);
+      headerIndex += 1;
       continue;
     }
-    const ctxMatch = /^CONTEXT:\s*([A-Za-z-]+)$/u.exec(line);
-    if (ctxMatch) {
-      if (seenHeaders.has("CONTEXT") || inFindings) return failReply("duplicate or out-of-order CONTEXT header");
-      const mapped = CONTEXT_MAP.get(ctxMatch[1]!.toLowerCase());
-      if (!mapped) return failReply(`unrecognized CONTEXT value: "${ctxMatch[1]!}"`);
-      seenHeaders.add("CONTEXT");
-      context = mapped;
-      continue;
-    }
-    const verdictMatch = /^VERDICT:\s*([A-Za-z]+)$/u.exec(line);
-    if (verdictMatch) {
-      if (seenHeaders.has("VERDICT") || inFindings) return failReply("duplicate or out-of-order VERDICT header");
-      const mapped = VERDICT_MAP.get(verdictMatch[1]!.toUpperCase());
-      if (!mapped) return failReply(`unrecognized VERDICT value: "${verdictMatch[1]!}"`);
-      seenHeaders.add("VERDICT");
-      verdict = mapped;
-      continue;
-    }
-    const scoreMatch = /^SCORE:\s*(\d+)\s*\/\s*10$/u.exec(line);
-    if (scoreMatch) {
-      if (seenHeaders.has("SCORE") || inFindings) return failReply("duplicate or out-of-order SCORE header");
-      seenHeaders.add("SCORE");
-      const n = Number.parseInt(scoreMatch[1]!, 10);
-      if (!Number.isFinite(n) || n < 0 || n > 10) return failReply(`invalid SCORE value: ${line}`);
-      score = n;
-      continue;
+
+    if (headerIndex < HEADER_ORDER.length) {
+      if (TRIAD_HEADER_RE.test(line) || SOL_HEADER_RE.test(line)) {
+        return failReply(`missing or out-of-order ${HEADER_ORDER[headerIndex]!} header before findings`);
+      }
+      return failReply(`unrecognized review reply line: "${line.slice(0, 120)}"`);
     }
 
     if (!allowSolFormat) {
@@ -379,7 +408,6 @@ export function parseReviewReply(
         const fix = bodyMatch[3]!.trim();
         if (!claim || !evidence || !fix) return failReply("finding claim, evidence, and fix must be non-empty");
         seenFindingIds.add(id);
-        inFindings = true;
         findings.push({
           id,
           severity: triadMatch[2]!.toUpperCase() as FindingSeverity,
@@ -406,7 +434,6 @@ export function parseReviewReply(
         const fix = bodyMatch[2]!.trim();
         if (!claim || !fix) return failReply("finding claim and fix must be non-empty");
         seenFindingIds.add(id);
-        inFindings = true;
         findings.push({
           id,
           severity,
