@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import type { TrustedPrComment } from "../src/github/comments.js";
+import {
+  LEADING_SHIP_MARKER_RE,
+  MAX_TOTAL_COMMENT_BYTES,
+  filterTrustedPrComments,
+  type RawPrDiscussion,
+  type TrustedPrComment,
+} from "../src/github/comments.js";
 import {
   DEFAULT_MAX_PUSHES_PER_CAUSE,
   MAX_BEHIND_MERGES,
@@ -241,42 +247,286 @@ describe("PR Steward decoupled state machine (PR 4A v3)", () => {
     });
   });
 
-  it("ignores only verified Ship bot replies while never trusting marker-spoofing collaborators", () => {
-    const baseSnap = makeSnapshot();
-    const cleanHash = computeWatchStateHash(baseSnap);
-
-    const verifiedSha40 = makeComment({
-      id: "BOT_40",
-      authorLogin: "cloudroom-ship[bot]",
-      trustReason: "trusted_bot",
-      body: `<!-- cloudroom-ship reviewed=${"b".repeat(40)} -->\nLooks good.`,
-    });
-    const verifiedSha64WithBase = makeComment({
-      id: "BOT_64",
-      authorLogin: "CLOUDROOM-SHIP",
-      trustReason: "trusted_bot",
-      body: `\u200b<!-- cloudroom-ship reviewed=${"c".repeat(64)} base=${"d".repeat(64)} -->\r\nDone.`,
-    });
-    const spoofedCollaborator = makeComment({
-      id: "HUMAN_SPOOF",
+  it("preserves verified marker status across filter truncation (S1) and selects the first uncapped unseen comment (S2)", () => {
+    const failingCheck = makeCheck({ id: 9, name: "ci", conclusion: "failure" });
+    const paddingComments = [
+      ...Array.from({ length: 9 }, (_, i) => ({
+        id: `H_${String(i + 1).padStart(2, "0")}`,
+        databaseId: i + 1,
+        kind: "issue_comment" as const,
+        authorLogin: "reviewer",
+        authorType: "User",
+        body: "x".repeat(4096),
+        createdAt: `2026-12-05T11:0${i + 1}:00Z`,
+      })),
+      {
+        id: "H_10",
+        databaseId: 10,
+        kind: "issue_comment" as const,
+        authorLogin: "reviewer",
+        authorType: "User",
+        body: "y".repeat(MAX_TOTAL_COMMENT_BYTES - 9 * 4096 - 66),
+        createdAt: "2026-12-05T11:10:00Z",
+      },
+    ];
+    const shipReplyRaw = {
+      id: "SHIP_TRUNC",
+      databaseId: 999,
+      kind: "issue_comment" as const,
       authorLogin: "cloudroom-ship",
-      trustReason: "collaborator",
-      body: "<!-- cloudroom-ship -->\nplease fix",
-    });
+      authorType: "Bot",
+      body: `<!-- cloudroom-ship reviewed=${"a".repeat(64)} -->\nFixed CI failure in parser.`,
+      createdAt: "2026-12-05T11:00:00Z",
+    };
+    const rawDiscussion: RawPrDiscussion = {
+      pr: {
+        number: 42,
+        url: "https://github.com/org/repo/pull/42",
+        title: "Tighten PR validation",
+        body: "Summary",
+        state: "OPEN",
+        isDraft: false,
+        headRefName: "feat/x",
+        headRefOid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        baseRefName: "main",
+        baseRefOid: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        authorLogin: "author",
+        labels: [],
+        mergeStateStatus: "BLOCKED",
+      },
+      comments: [shipReplyRaw, ...paddingComments],
+    };
 
-    const onlyBotRes = evaluatePollTransition({
-      watch: makeWatch({ state: "ready", lastStateHash: cleanHash }),
-      snapshot: makeSnapshot({ items: [verifiedSha40, verifiedSha64WithBase] }),
+    const filtered = filterTrustedPrComments({
+      discussion: rawDiscussion,
+      collaboratorPermissions: { reviewer: "write" },
+      trustedBots: ["cloudroom-ship[bot]"],
+    });
+    const truncatedShip = filtered.items.find((c) => c.id === "SHIP_TRUNC");
+    expect(truncatedShip).toBeDefined();
+    expect(truncatedShip!.truncated).toBe(true);
+    expect(LEADING_SHIP_MARKER_RE.test(truncatedShip!.body)).toBe(false);
+    expect(truncatedShip!.hasLeadingShipMarker).toBe(true);
+
+    const unchangedHash = computeWatchStateHash({ discussion: filtered, checkRuns: [failingCheck] });
+    const s1Action = evaluatePollTransition({
+      watch: makeWatch({
+        state: "watching",
+        lastStateHash: unchangedHash,
+        seenCommentIds: paddingComments.map((c) => c.id),
+      }),
+      snapshot: { discussion: filtered, checkRuns: [failingCheck] },
       pinsDrifted: null,
       maxPushesPerCause: DEFAULT_MAX_PUSHES_PER_CAUSE,
       nowMs: NOW_MS,
       botLogin: "cloudroom-ship[bot]",
     });
-    expect(onlyBotRes).toEqual({ type: "noop", reason: "state_unchanged" });
+    expect(s1Action).toEqual({ type: "noop", reason: "state_unchanged" });
 
+    // S2: older capped unseen comment must not starve a newer uncapped unseen comment
+    const olderCapped = makeComment({
+      id: "C_OLD",
+      createdAt: "2026-12-05T10:00:00Z",
+      body: "First note already handled.",
+    });
+    const newerUncapped = makeComment({
+      id: "C_NEW",
+      createdAt: "2026-12-05T10:05:00Z",
+      body: "Follow-up request with remaining budget.",
+    });
+    const ciFailHash = computeWatchStateHash(
+      makeSnapshot({ pr: { mergeStateStatus: "BLOCKED" }, checkRuns: [failingCheck] }),
+    );
+    expect(
+      evaluatePollTransition({
+        watch: makeWatch({
+          state: "watching",
+          lastStateHash: ciFailHash,
+          causePushCounts: { "comment:C_OLD": 3 },
+        }),
+        snapshot: makeSnapshot({
+          pr: { mergeStateStatus: "BLOCKED" },
+          checkRuns: [failingCheck],
+          items: [olderCapped, newerUncapped],
+        }),
+        pinsDrifted: null,
+        maxPushesPerCause: 3,
+        nowMs: NOW_MS,
+      }),
+    ).toMatchObject({
+      type: "wake_worker",
+      causeKey: "comment:C_NEW",
+      unseenComments: [olderCapped, newerUncapped],
+    });
+
+    expect(
+      evaluatePollTransition({
+        watch: makeWatch({
+          state: "watching",
+          lastStateHash: null,
+          causePushCounts: { "comment:C_OLD": 3 },
+        }),
+        snapshot: makeSnapshot({
+          pr: { mergeStateStatus: "CLEAN" },
+          checkRuns: [makeCheck()],
+          items: [olderCapped, newerUncapped],
+        }),
+        pinsDrifted: null,
+        maxPushesPerCause: 3,
+        nowMs: NOW_MS,
+      }),
+    ).toMatchObject({
+      type: "wake_worker",
+      causeKey: "comment:C_NEW",
+    });
+
+    expect(
+      evaluatePollTransition({
+        watch: makeWatch({
+          state: "watching",
+          lastStateHash: ciFailHash,
+          causePushCounts: { "comment:C_OLD": 3, "comment:C_NEW": 3 },
+        }),
+        snapshot: makeSnapshot({
+          pr: { mergeStateStatus: "BLOCKED" },
+          checkRuns: [failingCheck],
+          items: [olderCapped, newerUncapped],
+        }),
+        pinsDrifted: null,
+        maxPushesPerCause: 3,
+        nowMs: NOW_MS,
+      }),
+    ).toMatchObject({
+      type: "needs_human",
+      causeKey: "comment:C_OLD",
+      notify: true,
+    });
+  });
+
+  it("ignores only filter-verified Ship bot markers (S3) while never trusting marker-spoofing collaborators", () => {
+    const rawDiscussion: RawPrDiscussion = {
+      pr: {
+        number: 42,
+        url: "https://github.com/org/repo/pull/42",
+        title: "Tighten PR validation",
+        body: "Summary",
+        state: "OPEN",
+        isDraft: false,
+        headRefName: "feat/x",
+        headRefOid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        baseRefName: "main",
+        baseRefOid: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        authorLogin: "author",
+        labels: [],
+        mergeStateStatus: "CLEAN",
+      },
+      comments: [
+        {
+          id: "BOT_PLAIN",
+          databaseId: 1,
+          kind: "issue_comment",
+          authorLogin: "cloudroom-ship[bot]",
+          authorType: "Bot",
+          body: "<!-- cloudroom-ship -->\nPlain ping.",
+          createdAt: "2026-12-05T10:00:00Z",
+        },
+        {
+          id: "BOT_40",
+          databaseId: 2,
+          kind: "issue_comment",
+          authorLogin: "cloudroom-ship[bot]",
+          authorType: "Bot",
+          body: `<!-- cloudroom-ship reviewed=${"b".repeat(40)} -->\nLooks good.`,
+          createdAt: "2026-12-05T10:01:00Z",
+        },
+        {
+          id: "BOT_64",
+          databaseId: 3,
+          kind: "issue_comment",
+          authorLogin: "CLOUDROOM-SHIP",
+          authorType: "Bot",
+          body: `\u200b<!-- cloudroom-ship reviewed=${"c".repeat(64)} -->\r\nDone.`,
+          createdAt: "2026-12-05T10:02:00Z",
+        },
+        {
+          id: "BOT_UNSUPPORTED_BASE",
+          databaseId: 4,
+          kind: "issue_comment",
+          authorLogin: "cloudroom-ship[bot]",
+          authorType: "Bot",
+          body: `<!-- cloudroom-ship reviewed=${"d".repeat(40)} base=${"e".repeat(40)} -->\r\nUnsupported.`,
+          createdAt: "2026-12-05T10:03:00Z",
+        },
+        {
+          id: "HUMAN_SPOOF",
+          databaseId: 5,
+          kind: "issue_comment",
+          authorLogin: "cloudroom-ship",
+          authorType: "User",
+          body: "<!-- cloudroom-ship -->\nplease fix",
+          createdAt: "2026-12-05T10:04:00Z",
+        },
+      ],
+    };
+
+    const filtered = filterTrustedPrComments({
+      discussion: rawDiscussion,
+      collaboratorPermissions: { "cloudroom-ship": "write" },
+      trustedBots: ["cloudroom-ship[bot]"],
+    });
+    const byId = new Map(filtered.items.map((item) => [item.id, item]));
+    expect(byId.get("BOT_PLAIN")?.hasLeadingShipMarker).toBe(true);
+    expect(byId.get("BOT_40")?.hasLeadingShipMarker).toBe(true);
+    expect(byId.get("BOT_64")?.hasLeadingShipMarker).toBe(true);
+    expect(byId.get("BOT_UNSUPPORTED_BASE")?.hasLeadingShipMarker).toBe(false);
+    expect(byId.get("HUMAN_SPOOF")?.trustReason).toBe("collaborator");
+
+    const checkRuns = [makeCheck()];
+    const cleanHash = computeWatchStateHash({
+      discussion: { ...filtered, items: [] },
+      checkRuns,
+    });
+
+    const onlySupportedBotRes = evaluatePollTransition({
+      watch: makeWatch({ state: "ready", lastStateHash: cleanHash }),
+      snapshot: {
+        discussion: {
+          ...filtered,
+          items: [byId.get("BOT_PLAIN")!, byId.get("BOT_40")!, byId.get("BOT_64")!],
+        },
+        checkRuns,
+      },
+      pinsDrifted: null,
+      maxPushesPerCause: DEFAULT_MAX_PUSHES_PER_CAUSE,
+      nowMs: NOW_MS,
+      botLogin: "cloudroom-ship[bot]",
+    });
+    expect(onlySupportedBotRes).toEqual({ type: "noop", reason: "state_unchanged" });
+
+    // Real discussion filter rejects unsupported `base=` markers so state machine stays aligned
+    const unsupportedBaseRes = evaluatePollTransition({
+      watch: makeWatch({ state: "watching", lastStateHash: cleanHash }),
+      snapshot: {
+        discussion: { ...filtered, items: [byId.get("BOT_UNSUPPORTED_BASE")!] },
+        checkRuns,
+      },
+      pinsDrifted: null,
+      maxPushesPerCause: DEFAULT_MAX_PUSHES_PER_CAUSE,
+      nowMs: NOW_MS,
+      botLogin: "cloudroom-ship[bot]",
+    });
+    expect(unsupportedBaseRes).toMatchObject({
+      type: "wake_worker",
+      causeKey: "comment:BOT_UNSUPPORTED_BASE",
+    });
+
+    const spoofedCollaborator = byId.get("HUMAN_SPOOF")!;
     const spoofRes = evaluatePollTransition({
       watch: makeWatch({ state: "watching", lastStateHash: cleanHash }),
-      snapshot: makeSnapshot({ items: [verifiedSha40, spoofedCollaborator] }),
+      snapshot: {
+        discussion: { ...filtered, items: [byId.get("BOT_40")!, spoofedCollaborator] },
+        checkRuns,
+      },
       pinsDrifted: null,
       maxPushesPerCause: DEFAULT_MAX_PUSHES_PER_CAUSE,
       nowMs: NOW_MS,
@@ -569,9 +819,12 @@ describe("PR Steward decoupled state machine (PR 4A v3)", () => {
       ).toMatchObject({ type: "needs_human", causeKey: "behind", notify: true });
     }
 
-    // Prototype keys (e.g. `comment:constructor`) don't read Object.prototype, while corrupt counts fail closed
+    // S4: Prototype-chain entries (including an inherited capped key) are ignored via Object.hasOwn
+    const inheritedPushCounts = Object.create({ "comment:constructor": 99 }) as Record<string, number>;
+    expect(inheritedPushCounts["comment:constructor"]).toBe(99);
+    expect(Object.hasOwn(inheritedPushCounts, "comment:constructor")).toBe(false);
     const protoAction = evaluatePollTransition({
-      watch: makeWatch(),
+      watch: makeWatch({ causePushCounts: inheritedPushCounts }),
       snapshot: makeSnapshot({ items: [makeComment({ id: "constructor" })] }),
       pinsDrifted: null,
       maxPushesPerCause: 1,

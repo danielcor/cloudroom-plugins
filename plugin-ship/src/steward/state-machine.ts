@@ -1,5 +1,9 @@
 import { createHash } from "node:crypto";
-import type { FilteredPrDiscussion, TrustedPrComment } from "../github/comments.js";
+import {
+  LEADING_SHIP_MARKER_RE,
+  type FilteredPrDiscussion,
+  type TrustedPrComment,
+} from "../github/comments.js";
 import { stripInvisible } from "../safety/invisible.js";
 
 export const WAKE_COOLDOWN_MS = 10 * 60 * 1000;
@@ -33,8 +37,6 @@ const ACTIVE_POLLABLE_WATCH_STATES: ReadonlySet<string> = new Set([
   "ready",
   "needs_human",
 ]);
-const LEADING_SHIP_MARKER_RE =
-  /^<!-- cloudroom-ship(?: reviewed=(?:[0-9a-f]{40}(?: base=[0-9a-f]{40})?|[0-9a-f]{64}(?: base=[0-9a-f]{64})?))? -->(?:\r?\n|$)/u;
 
 /** Normalized GitHub check-run entry consumed by the PR Steward state machine. */
 export interface PolledCheckRun {
@@ -213,6 +215,9 @@ function isVerifiedShipComment(
       configuredBot.endsWith("[bot]") &&
       commentLogin === configuredBot.slice(0, -"[bot]".length));
   if (!matchesAuthor) return false;
+  if (typeof comment.hasLeadingShipMarker === "boolean") {
+    return comment.hasLeadingShipMarker;
+  }
   return LEADING_SHIP_MARKER_RE.test(stripInvisible(comment.body));
 }
 
@@ -437,15 +442,38 @@ export function evaluatePollTransition(input: {
     return { type: "noop", reason: "state_unchanged" };
   }
 
+  const effectiveMaxPushes =
+    Number.isFinite(maxPushesPerCause) && maxPushesPerCause > 0
+      ? Math.floor(maxPushesPerCause)
+      : 0;
+  const getPushesForCause = (key: string): number => {
+    const rawStoredPushes = Object.hasOwn(watch.causePushCounts, key)
+      ? watch.causePushCounts[key]
+      : 0;
+    return typeof rawStoredPushes === "number" &&
+      Number.isSafeInteger(rawStoredPushes) &&
+      rawStoredPushes >= 0
+      ? rawStoredPushes
+      : effectiveMaxPushes;
+  };
+  const commentCauseKey = (comment: TrustedPrComment): string =>
+    `comment:${comment.id.trim() || "unknown"}`;
+  const selectUnseenCommentCauseKey = (): string => {
+    const eligible = unseenComments.find(
+      (c) => getPushesForCause(commentCauseKey(c)) < effectiveMaxPushes,
+    );
+    return commentCauseKey(eligible ?? unseenComments[0]!);
+  };
+
   let causeKey: string;
   if (hashUnchanged) {
-    causeKey = `comment:${unseenComments[0]!.id.trim() || "unknown"}`;
+    causeKey = selectUnseenCommentCauseKey();
   } else if (failingChecks.length > 0) {
     causeKey = `check:${failingChecks[0]!.name.trim().toLowerCase() || `id:${failingChecks[0]!.id}`}`;
   } else if (isDirty) {
     causeKey = "conflict";
   } else if (unseenComments.length > 0) {
-    causeKey = `comment:${unseenComments[0]!.id.trim() || "unknown"}`;
+    causeKey = selectUnseenCommentCauseKey();
   } else {
     causeKey = "behind";
   }
@@ -466,19 +494,7 @@ export function evaluatePollTransition(input: {
     };
   }
 
-  const effectiveMaxPushes =
-    Number.isFinite(maxPushesPerCause) && maxPushesPerCause > 0
-      ? Math.floor(maxPushesPerCause)
-      : 0;
-  const rawStoredPushes = Object.hasOwn(watch.causePushCounts, causeKey)
-    ? watch.causePushCounts[causeKey]
-    : 0;
-  const pushesForCause =
-    typeof rawStoredPushes === "number" &&
-    Number.isSafeInteger(rawStoredPushes) &&
-    rawStoredPushes >= 0
-      ? rawStoredPushes
-      : effectiveMaxPushes;
+  const pushesForCause = getPushesForCause(causeKey);
 
   if (pushesForCause >= effectiveMaxPushes) {
     return {
