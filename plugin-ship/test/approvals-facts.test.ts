@@ -424,5 +424,59 @@ describe("approval facts builder & deterministic predicate evaluator (PR 5B-1)",
       matched: false,
       failedReasons: ["any_path_matches: glob evaluation work budget exceeded"],
     });
+
+    // S9: Separate predicates pass under MAX_RULE_GLOB_WORK_STEPS while combined rule exhausts shared budget
+    const sharedNoGlobs = parseApprovalsPolicy(
+      [
+        "version: 1",
+        "rules:",
+        "  - id: s9-no",
+        "    when:",
+        "      no_path_matches:",
+        ...Array.from({ length: 100 }, (_, i) => `        - "pkg-${String(i).padStart(2, "0")}/**/item-*-*.ts"`),
+        "    action: approve",
+        "    seats: 0",
+      ].join("\n"),
+    ).rules[0]!.when.no_path_matches!;
+    const sharedAllGlobs = parseApprovalsPolicy(
+      [
+        "version: 1",
+        "rules:",
+        "  - id: s9-all",
+        "    when:",
+        "      all_paths_match:",
+        ...Array.from({ length: 99 }, (_, i) => `        - "pkg-${String(i).padStart(2, "0")}/**/item-*-*.ts"`),
+        '        - "src/**/*.ts"',
+        "    action: approve",
+        "    seats: 0",
+      ].join("\n"),
+    ).rules[0]!.when.all_paths_match!;
+    const mediumFacts = buildApprovalFacts(
+      makePr({
+        changedFiles: Array.from({ length: 60 }, (_, j) => ({
+          path: `src/dir/file-${j}.ts`,
+          additions: 1,
+          deletions: 0,
+        })),
+      }),
+      [],
+    );
+    expect(evaluateDeterministicWhen({ all_paths_match: sharedAllGlobs }, mediumFacts)).toEqual({
+      matched: true,
+      failedReasons: [],
+    });
+    expect(evaluateDeterministicWhen({ no_path_matches: sharedNoGlobs }, mediumFacts)).toEqual({
+      matched: true,
+      failedReasons: [],
+    });
+    expect(
+      evaluateDeterministicWhen(
+        { all_paths_match: sharedAllGlobs, no_path_matches: sharedNoGlobs },
+        mediumFacts,
+      ),
+    ).toEqual({
+      matched: false,
+      failedReasons: ["no_path_matches: glob evaluation work budget exceeded"],
+    });
   });
 });
