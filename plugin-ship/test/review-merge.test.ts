@@ -117,7 +117,8 @@ describe("deterministic cross-seat review finding merger (PR 3A-1b)", () => {
     expect(exactDuplicate.every((f) => !f.shared && f.raisers.length === 1)).toBe(true);
     expect(exactDuplicate.map((f) => f.evidence)).toEqual(["evA1", "evA2", "evB", "evC"]);
 
-    // S1 transitive check: A1@10, A2@10, B@10, C@10, D@11 -> B and C from ambiguous bucket 10 never recombine
+    // S1 & S3 transitive check: A1@10, A2@10, B@10, C@10, D@9 -> D@9 merges with B@10 and inherits
+    // ambiguousBucketLines = {10}, keeping C@10 separate so B and C never recombine
     const exactDupTransitive = mergeSeatFindings([
       makeSeat("seatA", [
         makeInputFinding({ id: "F1", line: 10, evidence: "evA1", fix: "fixA1" }),
@@ -125,8 +126,12 @@ describe("deterministic cross-seat review finding merger (PR 3A-1b)", () => {
       ]),
       makeSeat("seatB", [makeInputFinding({ id: "F1", line: 10, evidence: "evB", fix: "fixB" })]),
       makeSeat("seatC", [makeInputFinding({ id: "F1", line: 10, evidence: "evC", fix: "fixC" })]),
-      makeSeat("seatD", [makeInputFinding({ id: "F1", line: 11, evidence: "evD", fix: "fixD" })]),
+      makeSeat("seatD", [makeInputFinding({ id: "F1", line: 9, evidence: "evD", fix: "fixD" })]),
     ]);
+    expect(
+      exactDupTransitive.some((f) => f.raisers.length === 2 && f.raisers.includes("seatB") && f.raisers.includes("seatD")),
+    ).toBe(true);
+    expect(exactDupTransitive.some((f) => f.raisers.length === 1 && f.raisers[0] === "seatC")).toBe(true);
     expect(exactDupTransitive.some((f) => f.raisers.includes("seatB") && f.raisers.includes("seatC"))).toBe(false);
   });
 
