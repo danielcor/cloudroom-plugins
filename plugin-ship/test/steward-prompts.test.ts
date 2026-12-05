@@ -8,7 +8,13 @@ import {
   MAX_STEWARD_UNSEEN_COMMENTS,
   type StewardPromptWatch,
 } from "../src/steward/prompts.js";
-import type { PolledCheckRun, PollTransitionAction } from "../src/steward/state-machine.js";
+import {
+  computeWatchStateHash,
+  evaluatePollTransition,
+  type PolledCheckRun,
+  type PolledPrSnapshot,
+  type PollTransitionAction,
+} from "../src/steward/state-machine.js";
 
 const HEAD_SHA = "a".repeat(40);
 const HEAD_SHA256 = "b".repeat(64);
@@ -75,7 +81,7 @@ function makeWakeTransition(
   };
 }
 
-function extractMarkdownFenceBody(prompt: string): string {
+function extractMarkdownCompleteBlock(prompt: string): string {
   const lines = prompt.split("\n");
   const startIdx = lines.findIndex((line) => /^`{3,}markdown$/u.test(line));
   if (startIdx === -1) {
@@ -86,7 +92,13 @@ function extractMarkdownFenceBody(prompt: string): string {
   if (endIdx === -1) {
     throw new Error("Prompt missing closing markdown fence.");
   }
-  return lines.slice(startIdx + 1, endIdx).join("\n");
+  return lines.slice(startIdx, endIdx + 1).join("\n");
+}
+
+function extractMarkdownFenceBody(prompt: string): string {
+  const block = extractMarkdownCompleteBlock(prompt);
+  const lines = block.split("\n");
+  return lines.slice(1, -1).join("\n");
 }
 
 describe("PR Steward prompt builders (PR 4B-2)", () => {
@@ -206,26 +218,169 @@ describe("PR Steward prompt builders (PR 4B-2)", () => {
     expect(hostilePrompt).not.toMatch(/[\u200B\u00A0\u{E0100}]/u);
     expect(hostilePrompt).not.toMatch(/[\uD800-\uDFFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u);
 
-    // 3) repoSkill truncation avoids splitting emoji surrogates and works even when budget cannot fit first char
+    // 3) S4: bound COMPLETE fenced markdown block (including delimiters) within maxRepoSkillBytes
     const cappedSkill = buildStewardWakePrompt({
       watch: makeWatch(),
       transition: makeWakeTransition({ failingChecks: [], pendingChecks: [], unseenComments: [] }),
       repoSkill: { found: true, sourcePath: "STEWARD.md", content: "🚀".repeat(50) },
       maxPushesPerCause: 3,
-      maxRepoSkillBytes: 10,
+      maxRepoSkillBytes: 26,
     });
     expect(cappedSkill).toContain("TRUNCATED: showing 8 of 200 UTF-8 bytes, 192 bytes omitted");
     expect(extractMarkdownFenceBody(cappedSkill)).toBe("🚀🚀");
+    expect(Buffer.byteLength(extractMarkdownCompleteBlock(cappedSkill), "utf8")).toBe(24);
 
-    const zeroFitSkill = buildStewardWakePrompt({
+    const exactHeaderOnlySkill = buildStewardWakePrompt({
+      watch: makeWatch(),
+      transition: makeWakeTransition({ failingChecks: [], pendingChecks: [], unseenComments: [] }),
+      repoSkill: { found: true, sourcePath: "STEWARD.md", content: "🚀".repeat(50) },
+      maxPushesPerCause: 3,
+      maxRepoSkillBytes: 19,
+    });
+    expect(exactHeaderOnlySkill).toContain("TRUNCATED: showing 0 of 200 UTF-8 bytes, 200 bytes omitted");
+    expect(extractMarkdownFenceBody(exactHeaderOnlySkill)).toBe("");
+    expect(Buffer.byteLength(extractMarkdownCompleteBlock(exactHeaderOnlySkill), "utf8")).toBe(16);
+
+    const omittedFenceSkill = buildStewardWakePrompt({
       watch: makeWatch(),
       transition: makeWakeTransition({ failingChecks: [], pendingChecks: [], unseenComments: [] }),
       repoSkill: { found: true, sourcePath: "STEWARD.md", content: "🚀".repeat(50) },
       maxPushesPerCause: 3,
       maxRepoSkillBytes: 3,
     });
-    expect(zeroFitSkill).toContain("TRUNCATED: showing 0 of 200 UTF-8 bytes, 200 bytes omitted");
-    expect(extractMarkdownFenceBody(zeroFitSkill)).toBe("");
+    expect(omittedFenceSkill).toContain("TRUNCATED: showing 0 of 200 UTF-8 bytes, 200 bytes omitted");
+    expect(omittedFenceSkill).not.toContain("```markdown");
+
+    // S4 long-delimiter test: 16 KiB run of backticks cannot blow past maxRepoSkillBytes via delimiters
+    const longBacktickSkill = buildStewardWakePrompt({
+      watch: makeWatch(),
+      transition: makeWakeTransition({ failingChecks: [], pendingChecks: [], unseenComments: [] }),
+      repoSkill: { found: true, sourcePath: "STEWARD.md", content: "`".repeat(16_384) },
+      maxPushesPerCause: 3,
+      maxRepoSkillBytes: 16_384,
+    });
+    const completeBacktickBlock = extractMarkdownCompleteBlock(longBacktickSkill);
+    expect(Buffer.byteLength(completeBacktickBlock, "utf8")).toBeLessThanOrEqual(16_384);
+    expect(longBacktickSkill).toContain("TRUNCATED:");
+    const backtickBody = extractMarkdownFenceBody(longBacktickSkill);
+    expect(completeBacktickBlock.split("\n")[0]!.length).toBeGreaterThan(backtickBody.length + "markdown".length);
+
+    // S1: ASCII-only JSON escaping for accented refs and astral emoji
+    const nonAsciiPrompt = buildStewardWakePrompt({
+      watch: makeWatch({ headBranch: "feat/café", baseBranch: "dev/🚀" }),
+      transition: makeWakeTransition({
+        failingChecks: [],
+        pendingChecks: [],
+        unseenComments: [makeComment({ id: "c-u", body: "Fix café & 🚀 handling." })],
+      }),
+      repoSkill: null,
+      maxPushesPerCause: 3,
+    });
+    for (const line of nonAsciiPrompt.split("\n")) {
+      expect(/^[\x20-\x7e]*$/u.test(line)).toBe(true);
+    }
+    const headRefJson = nonAsciiPrompt
+      .split("\n")
+      .find((l) => l.startsWith("PR head ref (untrusted, JSON): "))!
+      .slice("PR head ref (untrusted, JSON): ".length);
+    const baseRefJson = nonAsciiPrompt
+      .split("\n")
+      .find((l) => l.startsWith("PR base ref (untrusted, JSON): "))!
+      .slice("PR base ref (untrusted, JSON): ".length);
+    expect(headRefJson).toBe('"feat/caf\\u00e9"');
+    expect(JSON.parse(headRefJson)).toBe("feat/café");
+    expect(JSON.parse(baseRefJson)).toBe("dev/🚀");
+    expect(nonAsciiPrompt).toContain('"Fix caf\\u00e9 & \\ud83d\\ude80 handling."');
+
+    // S3: unsupportedForBase with null or empty unsupportedReason still never emits a gate command
+    for (const reasonVal of [null, ""]) {
+      const noCmdPrompt = buildStewardWakePrompt({
+        watch: makeWatch(),
+        transition: makeWakeTransition({ failingChecks: [], pendingChecks: [], unseenComments: [] }),
+        repoSkill: null,
+        containerGates: {
+          repoKind: "pmzbot",
+          hasBootstrapCloudroom: true,
+          hasMergeEligibilityScript: false,
+          hasKiriRunner: false,
+          inCloudSandbox: true,
+          supportedForBase: false,
+          unsupportedReason: reasonVal,
+          recommendedGateCommand: "bash scripts/ci/bootstrap-cloudroom.sh",
+        },
+        maxPushesPerCause: 3,
+      });
+      expect(noCmdPrompt).toContain("supportedForBase=false");
+      expect(noCmdPrompt).not.toContain("Cloud sandbox gate command:");
+    }
+
+    // S2: Real state-machine transition selecting 21st comment when first 20 exhausted budgets retains 21st comment & body inside 20-item cap
+    const comments22 = Array.from({ length: 22 }, (_, i) =>
+      makeComment({ id: `c-${i}`, body: `Unique body ${i}` }),
+    );
+    const exhaustedCounts: Record<string, number> = {};
+    for (let i = 0; i < 20; i++) {
+      exhaustedCounts[`comment:c-${i}`] = 2;
+    }
+    const snapshot: PolledPrSnapshot = {
+      discussion: {
+        pr: {
+          number: 42,
+          url: "https://github.com/acme/demo/pull/42",
+          title: "Fix",
+          body: "",
+          mayHideBody: false,
+          state: "OPEN",
+          isDraft: false,
+          headRefName: "feat/fix-ci",
+          headRefOid: HEAD_SHA,
+          baseRefName: "dev",
+          baseRefOid: "0".repeat(40),
+          authorLogin: "alice",
+          labels: [],
+          mergeStateStatus: "CLEAN",
+        },
+        items: comments22,
+        excludedCount: 0,
+        truncatedCount: 0,
+        droppedForBudgetCount: 0,
+      },
+      checkRuns: [makeCheck({ id: 1, name: "CI", status: "completed", conclusion: "success" })],
+    };
+    const unchangedHash = computeWatchStateHash(snapshot);
+    const realTransition = evaluatePollTransition({
+      watch: {
+        state: "watching",
+        expiresAt: 2_000_000_000_000,
+        lastStateHash: unchangedHash,
+        lastWokeAt: null,
+        seenCommentIds: [],
+        causePushCounts: exhaustedCounts,
+        behindMergesCount: 0,
+      },
+      snapshot,
+      pinsDrifted: null,
+      maxPushesPerCause: 2,
+      nowMs: 1_000_000_000_000,
+      botLogin: "ship-bot[bot]",
+    });
+    expect(realTransition.type).toBe("wake_worker");
+    if (realTransition.type === "wake_worker") {
+      expect(realTransition.causeKey).toBe("comment:c-20");
+      const wakeFromStateMachine = buildStewardWakePrompt({
+        watch: makeWatch({ causePushCounts: exhaustedCounts }),
+        transition: realTransition,
+        repoSkill: null,
+        maxPushesPerCause: 2,
+      });
+      expect(wakeFromStateMachine).toContain("Primary cause (untrusted, JSON): \"comment:c-20\"");
+      expect(wakeFromStateMachine).toContain('[id="c-20" author="reviewer" loc=PR]: "Unique body 20"');
+      expect(wakeFromStateMachine).toContain("- (... +2 more unseen comments)");
+      const commentLines = wakeFromStateMachine
+        .split("\n")
+        .filter((l) => l.startsWith('- [id="c-'));
+      expect(commentLines).toHaveLength(MAX_STEWARD_UNSEEN_COMMENTS);
+    }
 
     // 4) List caps for failing checks (15), pending checks (10), and unseen comments (20)
     const manyPrompt = buildStewardWakePrompt({

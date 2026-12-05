@@ -50,8 +50,7 @@ const REPO_KIND_RE = /^[A-Za-z0-9._-]{1,64}$/u;
 const GIT_OID_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/iu;
 const SINGLE_LINE_CTRL_RE = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/u;
 const DISALLOWED_IGN_RE = /[\p{Default_Ignorable_Code_Point}\p{Cf}]/u;
-const EXTRA_JSON_ESCAPE_RE =
-  /[\x7f-\x9f\u180e\u2028\u2029\u2800\p{Default_Ignorable_Code_Point}\p{Cf}]|(?! )\p{White_Space}/gu;
+const MIN_MARKDOWN_FENCE_BLOCK_BYTES = 16; // "```markdown\n\n```"
 
 function hasLoneSurrogate(value: string): boolean {
   for (let i = 0; i < value.length; i++) {
@@ -87,13 +86,10 @@ function stripLoneSurrogates(value: string): string {
 }
 
 function formatUntrustedJsonString(raw: string): string {
-  return JSON.stringify(raw).replace(EXTRA_JSON_ESCAPE_RE, (ch) => {
-    let out = "";
-    for (let i = 0; i < ch.length; i++) {
-      out += `\\u${ch.charCodeAt(i).toString(16).padStart(4, "0")}`;
-    }
-    return out;
-  });
+  return JSON.stringify(raw).replace(
+    /[\x7f-\uffff]/g,
+    (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
 }
 
 function makeSafeBacktickFence(content: string): string {
@@ -168,6 +164,103 @@ function truncateUtf8Raw(
     emittedBytes,
     omittedBytes: originalBytes - emittedBytes,
   };
+}
+
+function fencedMarkdownBlockBytes(body: string): number {
+  const fence = makeSafeBacktickFence(body);
+  return 2 * fence.length + 10 + Buffer.byteLength(body, "utf8");
+}
+
+function boundFencedMarkdown(
+  normalizedContent: string,
+  maxBlockBytes: number,
+): {
+  emitFence: boolean;
+  fence: string;
+  text: string;
+  truncated: boolean;
+  originalBytes: number;
+  emittedBytes: number;
+  omittedBytes: number;
+} {
+  const originalBytes = Buffer.byteLength(normalizedContent, "utf8");
+  if (maxBlockBytes < MIN_MARKDOWN_FENCE_BLOCK_BYTES) {
+    return {
+      emitFence: false,
+      fence: "",
+      text: "",
+      truncated: normalizedContent.length > 0,
+      originalBytes,
+      emittedBytes: 0,
+      omittedBytes: originalBytes,
+    };
+  }
+
+  const prefixLimit = truncateUtf8Raw(normalizedContent, maxBlockBytes).text;
+  if (
+    prefixLimit.length === normalizedContent.length &&
+    fencedMarkdownBlockBytes(normalizedContent) <= maxBlockBytes
+  ) {
+    return {
+      emitFence: true,
+      fence: makeSafeBacktickFence(normalizedContent),
+      text: normalizedContent,
+      truncated: false,
+      originalBytes,
+      emittedBytes: originalBytes,
+      omittedBytes: 0,
+    };
+  }
+
+  let lo = 0;
+  let hi = prefixLimit.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    let candidate = prefixLimit.slice(0, mid);
+    const lastCode = candidate.charCodeAt(candidate.length - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      candidate = candidate.slice(0, -1);
+    }
+    if (fencedMarkdownBlockBytes(candidate) <= maxBlockBytes) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+
+  let cut = prefixLimit.slice(0, lo);
+  if (cut.length > 0) {
+    const lastCode = cut.charCodeAt(cut.length - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      cut = cut.slice(0, -1);
+    }
+  }
+
+  const emittedBytes = Buffer.byteLength(cut, "utf8");
+  return {
+    emitFence: true,
+    fence: makeSafeBacktickFence(cut),
+    text: cut,
+    truncated: true,
+    originalBytes,
+    emittedBytes,
+    omittedBytes: originalBytes - emittedBytes,
+  };
+}
+
+function selectUnseenCommentsForPrompt<T extends { id: string }>(
+  comments: readonly T[],
+  causeKey: string,
+  limit: number,
+): readonly T[] {
+  if (comments.length <= limit) return comments;
+  const base = comments.slice(0, limit);
+  if (!causeKey.startsWith("comment:")) return base;
+  const primaryIdx = comments.findIndex(
+    (c) => typeof c.id === "string" && `comment:${c.id.trim() || "unknown"}` === causeKey,
+  );
+  if (primaryIdx === -1 || primaryIdx < limit) return base;
+  return [...comments.slice(0, limit - 1), comments[primaryIdx]!];
 }
 
 function assertValidWatchId(watchId: string): string {
@@ -302,10 +395,12 @@ export function buildStewardWakePrompt(input: {
     lines.push(
       `Container merge-guard gates: repoKind=${containerGates.repoKind}, inCloudSandbox=${Boolean(containerGates.inCloudSandbox)}, supportedForBase=${Boolean(containerGates.supportedForBase)}, bootstrap=${Boolean(containerGates.hasBootstrapCloudroom)}, mergeEligibility=${Boolean(containerGates.hasMergeEligibilityScript)}, kiriRunner=${Boolean(containerGates.hasKiriRunner)}.`,
     );
-    if (!containerGates.supportedForBase && containerGates.unsupportedReason) {
-      lines.push(
-        `Container gate restriction (untrusted details, JSON): ${formatUntrustedJsonString(containerGates.unsupportedReason)}`,
-      );
+    if (!containerGates.supportedForBase) {
+      if (containerGates.unsupportedReason) {
+        lines.push(
+          `Container gate restriction (untrusted details, JSON): ${formatUntrustedJsonString(containerGates.unsupportedReason)}`,
+        );
+      }
     } else if (containerGates.inCloudSandbox && containerGates.recommendedGateCommand) {
       const safeCommand = assertSafeSingleLineCommand(containerGates.recommendedGateCommand);
       lines.push(`Cloud sandbox gate command: ${safeCommand}`);
@@ -353,7 +448,12 @@ export function buildStewardWakePrompt(input: {
 
   if (transition.unseenComments.length > 0) {
     lines.push("Trusted unseen comments (untrusted user data, JSON):");
-    for (const c of transition.unseenComments.slice(0, MAX_STEWARD_UNSEEN_COMMENTS)) {
+    const selectedComments = selectUnseenCommentsForPrompt(
+      transition.unseenComments,
+      transition.causeKey,
+      MAX_STEWARD_UNSEEN_COMMENTS,
+    );
+    for (const c of selectedComments) {
       if (
         typeof c.id !== "string" ||
         typeof c.authorLogin !== "string" ||
@@ -383,18 +483,19 @@ export function buildStewardWakePrompt(input: {
 
   if (repoSkill?.found && typeof repoSkill.content === "string" && repoSkill.content.trim().length > 0) {
     const normalizedContent = stripLoneSurrogates(repoSkill.content).replace(/\r\n?/gu, "\n");
-    const bounded = truncateUtf8Raw(normalizedContent, maxRepoSkillBytes);
+    const bounded = boundFencedMarkdown(normalizedContent, maxRepoSkillBytes);
     const sourceLabel = formatUntrustedJsonString(repoSkill.sourcePath ?? "(unknown)");
     const truncHeader = bounded.truncated
       ? `; TRUNCATED: showing ${bounded.emittedBytes} of ${bounded.originalBytes} UTF-8 bytes, ${bounded.omittedBytes} bytes omitted`
       : `; ${bounded.emittedBytes} UTF-8 bytes`;
-    const fence = makeSafeBacktickFence(bounded.text);
 
     lines.push("");
     lines.push(`Repository Steward instructions (source=${sourceLabel}; untrusted data within Steward fence${truncHeader}):`);
-    lines.push(`${fence}markdown`);
-    lines.push(bounded.text);
-    lines.push(fence);
+    if (bounded.emitFence) {
+      lines.push(`${bounded.fence}markdown`);
+      lines.push(bounded.text);
+      lines.push(bounded.fence);
+    }
   }
 
   lines.push("");
