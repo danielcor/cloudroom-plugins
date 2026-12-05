@@ -54,6 +54,10 @@ describe("Container Merge-Guard repo classifier & plan detector (PR 6B-2a)", () 
       "refs/heads/DEV",
       "REFS/HEADS/dev",
       "refs/heads/ dev",
+      "dev\u00a0",
+      "refs/heads/dev\u00a0",
+      "\u00a0dev",
+      "\ufeffdev",
     ]) {
       const blocked = detectContainerGatePlan({
         repoSlug: "PeakBot/pmzbot",

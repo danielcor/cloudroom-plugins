@@ -91,7 +91,10 @@ export function detectContainerGatePlan(input: {
 
   const rawBaseBranch = typeof input.baseBranch === "string" ? input.baseBranch : null;
   const baseHasControlChars = rawBaseBranch !== null && CTRL_RE.test(rawBaseBranch);
-  const baseBranch = rawBaseBranch === null || baseHasControlChars ? null : rawBaseBranch.trim() || null;
+  const baseBranch =
+    rawBaseBranch === null || baseHasControlChars
+      ? null
+      : rawBaseBranch.replace(/^ +| +$/gu, "") || null;
   const normalizedBase =
     baseBranch === null
       ? null
