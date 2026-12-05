@@ -1,0 +1,263 @@
+import { describe, expect, it } from "vitest";
+import type { GateCheckRun, ParsedGateReceipt } from "../src/gates/container-gates.js";
+import {
+  buildApprovalFacts,
+  evaluateDeterministicWhen,
+  matchGlobPath,
+  type ApprovalPrInfo,
+} from "../src/approvals/facts.js";
+
+const HEAD_SHA = "a".repeat(40);
+const OTHER_SHA = "b".repeat(40);
+
+function makePr(overrides: Partial<ApprovalPrInfo> = {}): ApprovalPrInfo {
+  return {
+    number: 17,
+    title: "Docs tweak",
+    headBranch: "docs/update",
+    headSha: HEAD_SHA,
+    baseBranch: "dev",
+    authorLogin: "Alice",
+    authorAssociation: "MEMBER",
+    labels: ["docs"],
+    isDraft: false,
+    changedFiles: [{ path: "docs/guide.md", additions: 5, deletions: 2 }],
+    ...overrides,
+  };
+}
+
+function makeReceipt(overrides: Partial<ParsedGateReceipt> = {}): ParsedGateReceipt {
+  return {
+    repo: "danielcor/cloudroom-plugins",
+    base: "dev",
+    commit: HEAD_SHA,
+    gate: "smoke",
+    result: "PASS",
+    passedCount: 12,
+    failedCount: 0,
+    skippedCount: 0,
+    wall: "4.2s",
+    host: "cloud",
+    bootstrap: "bootstrap-cloudroom.sh",
+    notRun: "none",
+    sourceAuthor: "cloudroom-ship[bot]",
+    sourceKind: "issue_comment",
+    ...overrides,
+  };
+}
+
+describe("approval facts builder & deterministic predicate evaluator (PR 5B-1)", () => {
+  it("matches POSIX globs safely, normalizes relative segments, preserves case/trailing dots, and rejects hazards", () => {
+    expect(matchGlobPath("docs/*.md", "docs/readme.md")).toBe(true);
+    expect(matchGlobPath("docs/??.md", "docs/ab.md")).toBe(true);
+    expect(matchGlobPath("docs/??.md", "docs/abc.md")).toBe(false);
+
+    // `**` across 0, 1, and multiple nested directories
+    expect(matchGlobPath("docs/**/*.md", "docs/readme.md")).toBe(true);
+    expect(matchGlobPath("docs/**/*.md", "docs/a/readme.md")).toBe(true);
+    expect(matchGlobPath("docs/**/*.md", "docs/a/b/c/readme.md")).toBe(true);
+
+    // `./` and backslash normalization + inner `..` resolution before matching
+    expect(matchGlobPath("./docs\\**\\*.md", ".\\docs\\sub\\a.md")).toBe(true);
+    expect(matchGlobPath("src/**/*.ts", "docs/../src/nested/file.ts")).toBe(true);
+    expect(matchGlobPath("docs/**", "docs/../src/nested/file.ts")).toBe(false);
+
+    // Strict case sensitivity and trailing dot preservation
+    expect(matchGlobPath("docs/**", "DOCS/readme.md")).toBe(false);
+    expect(matchGlobPath("docs/*.md", "docs/readme.md.")).toBe(false);
+
+    // Hazards rejected cleanly
+    for (const [pat, file] of [
+      ["**", "../docs/a.md"],
+      ["**", "docs/../../a.md"],
+      ["**", "/docs/a.md"],
+      ["**", "\\docs\\a.md"],
+      ["**", "."],
+      ["**", ""],
+      ["**", "docs/a\n.md"],
+      ["**", "docs/a\u200b.md"],
+      ["docs/\u200b**", "docs/a.md"],
+      ["../**", "docs/a.md"],
+      ["/docs/**", "docs/a.md"],
+    ] as const) {
+      expect(matchGlobPath(pat, file)).toBe(false);
+    }
+
+    // Linear-time DP avoids catastrophic wildcard backtracking
+    const adversarialPattern = "a*".repeat(12) + "b";
+    const adversarialPath = "a".repeat(300) + "c";
+    expect(matchGlobPath(adversarialPattern, adversarialPath)).toBe(false);
+    expect(matchGlobPath(adversarialPattern, "a".repeat(300) + "b")).toBe(true);
+  });
+
+  it("derives PR facts with strict receipt commit/base/repo provenance, never-edit detection, and fail-closed line totals", () => {
+    const passingReceipt = makeReceipt();
+    const pr = makePr();
+
+    // Valid exact provenance + 0 check runs satisfies sandbox_receipt
+    const receiptFacts = buildApprovalFacts(pr, [], {
+      repo: "DANIELCOR/CLOUDROOM-PLUGINS",
+      sandboxGateReceipt: passingReceipt,
+      hasCloudroomBootstrap: true,
+    });
+    expect(receiptFacts.ciGreen).toBe(true);
+    expect(receiptFacts.gateSource).toBe("sandbox_receipt");
+    expect(receiptFacts.gateSatisfied).toBe(true);
+    expect(receiptFacts.sandboxGateReceipt).toEqual(passingReceipt);
+    expect(receiptFacts.hasCloudroomBootstrap).toBe(true);
+    expect(receiptFacts.totalChangedFiles).toBe(1);
+    expect(receiptFacts.totalChangedLines).toBe(7);
+
+    // Mismatched SHA, wrong case base branch, or wrong repo fails provenance binding
+    for (const [receiptOverride, repoOpt] of [
+      [{ commit: OTHER_SHA }, "danielcor/cloudroom-plugins"],
+      [{ base: "DEV" }, "danielcor/cloudroom-plugins"],
+      [{ repo: "other/repo" }, "danielcor/cloudroom-plugins"],
+    ] as const) {
+      const rejected = buildApprovalFacts(pr, [], {
+        repo: repoOpt,
+        sandboxGateReceipt: makeReceipt(receiptOverride),
+      });
+      expect(rejected.ciGreen).toBe(false);
+      expect(rejected.gateSource).toBe("none");
+      expect(rejected.sandboxGateReceipt).toBeNull();
+    }
+
+    // Failing or pending GitHub check is never overridden by a valid receipt
+    const checks: GateCheckRun[] = [{ status: "completed", conclusion: "failure" }];
+    const checkBlocked = buildApprovalFacts(pr, checks, {
+      repo: "danielcor/cloudroom-plugins",
+      sandboxGateReceipt: passingReceipt,
+    });
+    expect(checkBlocked.ciGreen).toBe(false);
+    expect(checkBlocked.failingChecks).toBe(1);
+    expect(checkBlocked.sandboxGateReceipt).toBeNull();
+
+    // Protected files and collision labels are extracted deterministically
+    const sensitivePr = makePr({
+      labels: ["triage", "\u200bClaude-Ship-Active"],
+      collisionLabels: ["claude-pr-steward-v1", "claude-ship-active"],
+      changedFiles: [
+        { path: ".github/workflows/ci.yml", additions: 1, deletions: 0 },
+        { path: "config/.env.production", additions: 1, deletions: 0 },
+        { path: "src/\u200b.env", additions: 1, deletions: 0 },
+      ],
+    });
+    const sensitiveFacts = buildApprovalFacts(sensitivePr, [{ status: "completed", conclusion: "success" }]);
+    expect(sensitiveFacts.ciGreen).toBe(true);
+    expect(sensitiveFacts.gateSource).toBe("github_checks");
+    expect(sensitiveFacts.touchedNeverEditPaths).toEqual([
+      ".github/workflows/ci.yml",
+      "config/.env.production",
+      "src/\u200b.env",
+    ]);
+    expect(sensitiveFacts.collisionLabels).toEqual(["claude-pr-steward-v1", "claude-ship-active"]);
+
+    // Negative or non-safe-integer line counts fail closed to Infinity
+    for (const badDiff of [
+      { path: "docs/a.md", additions: -1, deletions: 0 },
+      { path: "docs/a.md", additions: Number.NaN, deletions: 1 },
+      { path: "docs/a.md", additions: 1.5, deletions: 0 },
+    ]) {
+      const badLineFacts = buildApprovalFacts(makePr({ changedFiles: [badDiff] }), []);
+      expect(badLineFacts.totalChangedLines).toBe(Number.POSITIVE_INFINITY);
+      const res = evaluateDeterministicWhen({ max_changed_lines: 100 }, badLineFacts);
+      expect(res.matched).toBe(false);
+      expect(res.failedReasons[0]).toContain("max_changed_lines");
+    }
+  });
+
+  it("evaluates all deterministic `when` predicates cleanly and fails closed on unsafe paths or mismatched cases", () => {
+    const receiptFacts = buildApprovalFacts(
+      makePr({
+        labels: ["Docs", "ready\u200b-for-bot"],
+        changedFiles: [
+          { path: "docs/a.md", additions: 3, deletions: 1 },
+          { path: "docs/sub/b.md", additions: 2, deletions: 0 },
+        ],
+      }),
+      [],
+      { sandboxGateReceipt: makeReceipt() },
+    );
+
+    expect(
+      evaluateDeterministicWhen(
+        {
+          all_paths_match: ["docs/**/*.md"],
+          any_path_matches: ["docs/sub/*.md"],
+          no_path_matches: ["src/**"],
+          max_changed_files: 2,
+          max_changed_lines: 6,
+          base_branches: ["dev"],
+          authors: ["alice"],
+          author_associations: ["MEMBER"],
+          labels_include: ["docs", "ready-for-bot"],
+          labels_exclude: ["do-not-merge"],
+          is_draft: false,
+          ci_green: true,
+          gate_receipt_pass: true,
+          no_never_edit_paths: true,
+        },
+        receiptFacts,
+      ),
+    ).toEqual({ matched: true, failedReasons: [] });
+
+    // Empty changedFiles fails all_paths_match; base_branches is strictly case-sensitive
+    const emptyFacts = buildApprovalFacts(makePr({ changedFiles: [] }), []);
+    expect(evaluateDeterministicWhen({ all_paths_match: ["docs/**"] }, emptyFacts).matched).toBe(false);
+    expect(evaluateDeterministicWhen({ base_branches: ["DEV"] }, receiptFacts).matched).toBe(false);
+
+    // Unmatched individual predicates report explicit reasons
+    const failingChecksFacts = buildApprovalFacts(
+      makePr({
+        isDraft: true,
+        authorLogin: "Mallory",
+        authorAssociation: "NONE",
+        labels: ["do-not-merge"],
+        changedFiles: [{ path: "src/app.ts", additions: 10, deletions: 5 }],
+      }),
+      [{ status: "completed", conclusion: "failure" }],
+    );
+    const multiFail = evaluateDeterministicWhen(
+      {
+        all_paths_match: ["docs/**"],
+        any_path_matches: ["docs/*.md"],
+        no_path_matches: ["src/**"],
+        max_changed_files: 0,
+        max_changed_lines: 5,
+        base_branches: ["main"],
+        authors: ["alice"],
+        author_associations: ["OWNER"],
+        labels_include: ["approved"],
+        labels_exclude: ["DO-NOT-MERGE"],
+        is_draft: false,
+        ci_green: true,
+        gate_receipt_pass: true,
+      },
+      failingChecksFacts,
+    );
+    expect(multiFail.matched).toBe(false);
+    expect(multiFail.failedReasons.length).toBe(13);
+
+    // `no_path_matches` also fails closed on unsafe paths (traversal or invisible chars)
+    for (const unsafePath of ["../secret.txt", "/etc/passwd", "docs/a\u200b.md"]) {
+      const unsafeFacts = buildApprovalFacts(
+        makePr({ changedFiles: [{ path: unsafePath, additions: 1, deletions: 0 }] }),
+        [],
+      );
+      const res = evaluateDeterministicWhen({ no_path_matches: ["src/**"] }, unsafeFacts);
+      expect(res.matched).toBe(false);
+      expect(res.failedReasons[0]).toContain("no_path_matches");
+    }
+
+    // `no_never_edit_paths` fails when protected paths were modified
+    const envFacts = buildApprovalFacts(
+      makePr({ changedFiles: [{ path: ".env.local", additions: 1, deletions: 0 }] }),
+      [],
+    );
+    expect(evaluateDeterministicWhen({ no_never_edit_paths: true }, envFacts)).toEqual({
+      matched: false,
+      failedReasons: ["no_never_edit_paths: protected/secret files touched (.env.local)"],
+    });
+  });
+});
