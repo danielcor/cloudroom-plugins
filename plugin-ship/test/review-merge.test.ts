@@ -104,17 +104,30 @@ describe("deterministic cross-seat review finding merger (PR 3A-1b)", () => {
       }),
     ]);
 
-    // When seatA reports two findings at the exact same line with same claim, seatB at that line does NOT arbitrarily pick one
+    // When seatA reports two findings at the exact same line with same claim, ALL seats in that exact-line bucket stay separate
     const exactDuplicate = mergeSeatFindings([
       makeSeat("seatA", [
         makeInputFinding({ id: "F1", line: 10, evidence: "evA1", fix: "fixA1" }),
         makeInputFinding({ id: "F2", line: 10, evidence: "evA2", fix: "fixA2" }),
       ]),
       makeSeat("seatB", [makeInputFinding({ id: "F1", line: 10, evidence: "evB", fix: "fixB" })]),
+      makeSeat("seatC", [makeInputFinding({ id: "F1", line: 10, evidence: "evC", fix: "fixC" })]),
     ]);
-    expect(exactDuplicate).toHaveLength(3);
+    expect(exactDuplicate).toHaveLength(4);
     expect(exactDuplicate.every((f) => !f.shared && f.raisers.length === 1)).toBe(true);
-    expect(exactDuplicate.map((f) => f.evidence)).toEqual(["evA1", "evA2", "evB"]);
+    expect(exactDuplicate.map((f) => f.evidence)).toEqual(["evA1", "evA2", "evB", "evC"]);
+
+    // S1 transitive check: A1@10, A2@10, B@10, C@10, D@11 -> B and C from ambiguous bucket 10 never recombine
+    const exactDupTransitive = mergeSeatFindings([
+      makeSeat("seatA", [
+        makeInputFinding({ id: "F1", line: 10, evidence: "evA1", fix: "fixA1" }),
+        makeInputFinding({ id: "F2", line: 10, evidence: "evA2", fix: "fixA2" }),
+      ]),
+      makeSeat("seatB", [makeInputFinding({ id: "F1", line: 10, evidence: "evB", fix: "fixB" })]),
+      makeSeat("seatC", [makeInputFinding({ id: "F1", line: 10, evidence: "evC", fix: "fixC" })]),
+      makeSeat("seatD", [makeInputFinding({ id: "F1", line: 11, evidence: "evD", fix: "fixD" })]),
+    ]);
+    expect(exactDupTransitive.some((f) => f.raisers.includes("seatB") && f.raisers.includes("seatC"))).toBe(false);
   });
 
   it("keeps ambiguous nearby multi-candidate findings separate (S10) while still merging unambiguous nearby consensus", () => {
@@ -198,24 +211,31 @@ describe("deterministic cross-seat review finding merger (PR 3A-1b)", () => {
     ]);
   });
 
-  it("preserves case and literal backslashes in repository paths and case in claims, while canonicalizing ./ prefixes", () => {
+  it("preserves case, literal backslashes, and invisible characters in repository paths and case in claims, while canonicalizing ./ prefixes (S2)", () => {
     const merged = mergeSeatFindings([
       makeSeat("seatA", [
         makeInputFinding({ id: "F1", file: "./src/Reader.ts", line: 10, claim: "Bad check." }),
         makeInputFinding({ id: "F2", file: "src\\Reader.ts", line: 10, claim: "Bad check" }),
+        makeInputFinding({ id: "F3", file: "src/a\u200Db.ts", line: 10, claim: "Bad check" }),
       ]),
       makeSeat("seatB", [
         makeInputFinding({ id: "F1", file: "src/Reader.ts", line: 10, claim: "Bad check" }),
         makeInputFinding({ id: "F2", file: "src/reader.ts", line: 10, claim: "Bad check" }),
         makeInputFinding({ id: "F3", file: "src/Reader.ts", line: 10, claim: "BAD CHECK" }),
+        makeInputFinding({ id: "F4", file: "src/ab.ts", line: 10, claim: "Bad check" }),
+      ]),
+      makeSeat("seatC", [
+        makeInputFinding({ id: "F1", file: "./src/a\u200Db.ts", line: 10, claim: "Bad check" }),
       ]),
     ]);
 
     expect(merged.map((f) => [f.id, f.file, f.claim, f.raisers, f.shared])).toEqual([
       ["F1", "src/Reader.ts", "BAD CHECK", ["seatB"], false],
       ["F2", "src/Reader.ts", "Bad check.", ["seatA", "seatB"], true],
-      ["F3", "src/reader.ts", "Bad check", ["seatB"], false],
-      ["F4", "src\\Reader.ts", "Bad check", ["seatA"], false],
+      ["F3", "src/ab.ts", "Bad check", ["seatB"], false],
+      ["F4", "src/a\u200Db.ts", "Bad check", ["seatA", "seatC"], true],
+      ["F5", "src/reader.ts", "Bad check", ["seatB"], false],
+      ["F6", "src\\Reader.ts", "Bad check", ["seatA"], false],
     ]);
   });
 });

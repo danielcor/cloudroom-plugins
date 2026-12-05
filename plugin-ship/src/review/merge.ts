@@ -1,5 +1,4 @@
 import { posix } from "node:path";
-import { stripInvisible } from "../safety/invisible.js";
 
 export type FindingSeverity = "BLOCKER" | "MAJOR" | "MINOR" | "NIT";
 
@@ -66,10 +65,10 @@ function normalizeLine(line: number | null): number | null {
   return line !== null && Number.isSafeInteger(line) && line > 0 ? line : null;
 }
 
-/** Case-preserving repository path canonicalization preserving literal backslashes as valid Linux/Git path bytes. */
+/** Case-preserving repository path canonicalization preserving literal backslashes and raw Git path code points. */
 function canonicalizeRepoPath(filePath: string): string {
-  const clean = stripInvisible(filePath).replace(/^(?:\.\/)+/u, "");
-  return posix.normalize(clean).replace(/^\/+/u, "");
+  const withoutDotSlash = filePath.replace(/^(?:\.\/)+/u, "");
+  return posix.normalize(withoutDotSlash).replace(/^\/+/u, "");
 }
 
 function canonicalizeClaim(claim: string): string {
@@ -83,7 +82,7 @@ function areRaiserSetsDisjoint(a: ReadonlySet<string>, b: ReadonlySet<string>): 
   return true;
 }
 
-function setsIntersect(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+function setsIntersect<T>(a: ReadonlySet<T>, b: ReadonlySet<T>): boolean {
   for (const s of a) {
     if (b.has(s)) return true;
   }
@@ -148,6 +147,7 @@ export function mergeSeatFindings(seatOutcomes: readonly MergeSeatOutcomeInput[]
     entries: SeatFindingEntry[];
     raiserSet: Set<string>;
     ambiguousSeats: Set<string>;
+    ambiguousBucketLines: Set<number>;
   }
   interface FinalCluster {
     canonFile: string;
@@ -221,6 +221,7 @@ export function mergeSeatFindings(seatOutcomes: readonly MergeSeatOutcomeInput[]
             entries: [...bucket],
             raiserSet: new Set(bucket.map((e) => e.seatName)),
             ambiguousSeats: new Set(),
+            ambiguousBucketLines: new Set(),
           });
         } else {
           for (const entry of bucket) {
@@ -232,6 +233,7 @@ export function mergeSeatFindings(seatOutcomes: readonly MergeSeatOutcomeInput[]
               entries: [entry],
               raiserSet: new Set([entry.seatName]),
               ambiguousSeats: new Set(),
+              ambiguousBucketLines: line !== null ? new Set([line]) : new Set(),
             });
           }
         }
@@ -285,6 +287,7 @@ export function mergeSeatFindings(seatOutcomes: readonly MergeSeatOutcomeInput[]
             const b = groupClusters[j]!;
             if (b.minLine === null || b.maxLine === null) continue;
             if (!areRaiserSetsDisjoint(a.raiserSet, b.raiserSet)) continue;
+            if (setsIntersect(a.ambiguousBucketLines, b.ambiguousBucketLines)) continue;
             if (setsIntersect(a.ambiguousSeats, b.raiserSet) || setsIntersect(b.ambiguousSeats, a.raiserSet)) {
               continue;
             }
@@ -315,6 +318,7 @@ export function mergeSeatFindings(seatOutcomes: readonly MergeSeatOutcomeInput[]
         target.entries.push(...source.entries);
         for (const r of source.raiserSet) target.raiserSet.add(r);
         for (const s of source.ambiguousSeats) target.ambiguousSeats.add(s);
+        for (const l of source.ambiguousBucketLines) target.ambiguousBucketLines.add(l);
         target.minLine = bestMin;
         target.maxLine = bestMax;
         groupClusters.splice(bestJ, 1);
