@@ -37,6 +37,7 @@ describe("Sol-loop stop-and-split trigger evaluator (PR 3A-1c)", () => {
       currentFindings: [makeCurrent({ file: "src/a.ts" }), makeCurrent({ file: "src/b.ts" })],
       previousRoundFindings: null,
       fixedFiles: ["src/a.ts"],
+      priorSameAreaChurnByFile: { "src/a.ts": 2 },
     });
     expect(Object.getPrototypeOf(r1.nextSameAreaChurnByFile)).toBeNull();
     expect(r1).toEqual({
@@ -44,6 +45,26 @@ describe("Sol-loop stop-and-split trigger evaluator (PR 3A-1c)", () => {
       trigger: null,
       reason: null,
       nextSameAreaChurnByFile: nullProtoRecord(),
+    });
+
+    const filteredSeed = evaluateSolLoopStopTriggers({
+      round: 2,
+      maxRounds: 4,
+      currentFindings: [makeCurrent({ file: "src/z.ts", line: 99, claim: "Fresh area finding" })],
+      previousRoundFindings: [makePrior({ id: "F1" }), makePrior({ id: "F2", file: "src/b.ts" })],
+      fixedFiles: ["src/b.ts"],
+      priorSameAreaChurnByFile: {
+        "src/a.ts": 0.9,
+        "src/b.ts": 1.9,
+        "src/c.ts": -0.5,
+        "src/d.ts": Number.NaN,
+      },
+    });
+    expect(filteredSeed).toEqual({
+      stop: false,
+      trigger: null,
+      reason: null,
+      nextSameAreaChurnByFile: nullProtoRecord({ "src/b.ts": 1 }),
     });
 
     for (const fixedFilesOpt of [[] as string[], undefined]) {

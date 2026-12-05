@@ -137,13 +137,16 @@ export function evaluateSolLoopStopTriggers(input: {
 
   const affectedAreas = new Set((input.fixedFiles ?? []).map(canonicalizeRepoPath));
   const nextChurnMap = new Map<string, number>();
-  for (const [file, count] of Object.entries(input.priorSameAreaChurnByFile ?? {})) {
-    if (!Number.isFinite(count) || count <= 0) continue;
-    const canon = canonicalizeRepoPath(file);
-    nextChurnMap.set(canon, Math.max(nextChurnMap.get(canon) ?? 0, Math.floor(count)));
-  }
 
   if (prevFindings !== null) {
+    for (const [file, count] of Object.entries(input.priorSameAreaChurnByFile ?? {})) {
+      if (!Number.isFinite(count)) continue;
+      const floored = Math.floor(count);
+      if (floored <= 0) continue;
+      const canon = canonicalizeRepoPath(file);
+      nextChurnMap.set(canon, Math.max(nextChurnMap.get(canon) ?? 0, floored));
+    }
+
     const churnedFilesThisRound = new Set<string>();
     for (const finding of newFindings) {
       const canon = canonicalizeRepoPath(finding.file);
