@@ -299,6 +299,10 @@ describe("review brief builders and strict reply parser (PR 3A-1a)", () => {
     expect(
       parseReviewReply(`\`\`\`\n${triad40}\n\`\`\``, { expectedHeadSha: HEAD_SHA, allowedContexts: ["checkout"] }).ok,
     ).toBe(true);
+    // S6: Allow single optional final newline on unfenced 40-line Triad reply
+    expect(
+      parseReviewReply(`${triad40}\n`, { expectedHeadSha: HEAD_SHA, allowedContexts: ["checkout"] }).ok,
+    ).toBe(true);
 
     const triad41Findings = [
       `HEAD: ${HEAD_SHA}`,
@@ -320,6 +324,10 @@ describe("review brief builders and strict reply parser (PR 3A-1a)", () => {
       `\`\`\`\n${triad41Findings}\n\`\`\``,
       triad41WithBlanks,
       `\`\`\`\n${triad41WithBlanks}\n\`\`\``,
+      `\n${triad40}`,
+      `${triad40}\n\n`,
+      `${triad40}\n   `,
+      `${triad40}\n   \n`,
     ]) {
       expect(
         parseReviewReply(overLimit, { expectedHeadSha: HEAD_SHA, allowedContexts: ["checkout"] }).ok,
@@ -336,6 +344,24 @@ describe("review brief builders and strict reply parser (PR 3A-1a)", () => {
     expect(
       parseReviewReply(sol41, { expectedHeadSha: HEAD_SHA, allowedContexts: ["checkout"], allowSolFormat: true }).ok,
     ).toBe(true);
+
+    // S7: Large Sol finding list (>125k items) must not overflow call stack via Math.max(...spread)
+    const sol130k = [
+      `HEAD: ${HEAD_SHA}`,
+      "CONTEXT: checkout",
+      "VERDICT: CHANGES",
+      "SCORE: 8/10",
+      ...Array.from({ length: 130_000 }, (_, idx) => `S${idx + 1} [nit] "src/a.ts":1 Nit. Fix: f`),
+    ].join("\n");
+    const largeSolResult = parseReviewReply(sol130k, {
+      expectedHeadSha: HEAD_SHA,
+      allowedContexts: ["checkout"],
+      allowSolFormat: true,
+    });
+    expect(largeSolResult.ok).toBe(true);
+    expect(largeSolResult.verdict).toBe("CHANGES");
+    expect(largeSolResult.score).toBe(8);
+    expect(largeSolResult.findings).toHaveLength(130_000);
   });
 
   it("canonicalizes valid relative paths (preserving internal backslashes) and rejects canonical leading backslashes and path hazards (S11)", () => {

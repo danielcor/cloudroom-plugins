@@ -175,19 +175,25 @@ function failReply(error: string): ParsedReviewReply {
 }
 
 function unwrapSingleCodeFence(raw: string): string | null {
-  const trimmed = raw.trim();
-  const lines = trimmed.split("\n");
-  if (lines.length >= 2 && /^```[a-zA-Z0-9_-]*$/u.test(lines[0]!.trim()) && lines[lines.length - 1]!.trim() === "```") {
-    const inner = lines.slice(1, -1);
+  const withoutFinalNewline = raw.endsWith("\n") ? raw.slice(0, -1) : raw;
+  const trimmed = withoutFinalNewline.trim();
+  const trimmedLines = trimmed.split("\n");
+  if (
+    trimmedLines.length >= 2 &&
+    /^```[a-zA-Z0-9_-]*$/u.test(trimmedLines[0]!.trim()) &&
+    trimmedLines[trimmedLines.length - 1]!.trim() === "```"
+  ) {
+    const inner = trimmedLines.slice(1, -1);
     if (inner.some((l) => l.trim().startsWith("```"))) {
       return null;
     }
     return inner.join("\n");
   }
-  if (lines.some((l) => l.trim().startsWith("```"))) {
+  const rawLines = withoutFinalNewline.split("\n");
+  if (rawLines.some((l) => l.trim().startsWith("```"))) {
     return null;
   }
-  return trimmed;
+  return withoutFinalNewline;
 }
 
 function isValidRelativeFindingFile(file: string): boolean {
@@ -475,7 +481,11 @@ export function parseReviewReply(
     return failReply("VERDICT: CHANGES requires at least one finding");
   }
 
-  const maxRank = Math.max(...findings.map((f) => SEVERITY_RANK[f.severity]));
+  let maxRank = 0;
+  for (const finding of findings) {
+    const rank = SEVERITY_RANK[finding.severity];
+    if (rank > maxRank) maxRank = rank;
+  }
   if (maxRank === 4 && (score < 0 || score > 4)) {
     return failReply(`SCORE ${score}/10 out of 0-4 band for BLOCKER finding`);
   }
