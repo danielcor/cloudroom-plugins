@@ -100,9 +100,9 @@ describe("GitHub HMAC-SHA256 webhook verification & event classification", () =>
     expect(verifyGitHubWebhookSignature(body, sig, "wrong-secret")).toBe(false);
 
     // Detached and out-of-bounds resizable ArrayBuffer views fail even against a valid empty-body signature
-    const abDetached = new ArrayBuffer(8) as ArrayBuffer & { transfer(): ArrayBuffer };
+    const abDetached = new ArrayBuffer(8);
     const detachedView = new Uint8Array(abDetached, 2, 4);
-    abDetached.transfer();
+    structuredClone(abDetached, { transfer: [abDetached] });
     expect(verifyGitHubWebhookSignature(detachedView, emptySig, secret)).toBe(false);
 
     const ArrayBufferResizable = ArrayBuffer as unknown as {
