@@ -6,14 +6,22 @@ export const SHIP_WEBHOOK_PATH = "/api/v1/plugins/ship/http/webhook/github";
 export const MAX_WEBHOOK_SECRET_LENGTH = 4096;
 export const MAX_WEBHOOK_EVENT_LENGTH = 128;
 
-export const SUPPORTED_GITHUB_WEBHOOK_EVENTS: ReadonlySet<string> = new Set([
+const SUPPORTED_GITHUB_WEBHOOK_EVENT_LIST = [
   "pull_request",
   "check_run",
   "check_suite",
   "issue_comment",
   "pull_request_review",
   "pull_request_review_comment",
-]);
+] as const;
+
+export const SUPPORTED_GITHUB_WEBHOOK_EVENTS: ReadonlySet<string> = new Set(
+  SUPPORTED_GITHUB_WEBHOOK_EVENT_LIST,
+);
+
+const PRIVATE_SUPPORTED_WEBHOOK_EVENTS: ReadonlySet<string> = new Set(
+  SUPPORTED_GITHUB_WEBHOOK_EVENT_LIST,
+);
 
 const GITHUB_SIGNATURE_PREFIX = "sha256=";
 const SHA256_DIGEST_BYTES = 32;
@@ -38,9 +46,21 @@ function hasLoneSurrogate(value: string): boolean {
   return false;
 }
 
+function isUsableUint8Array(value: unknown): value is Uint8Array {
+  if (!types.isUint8Array(value)) return false;
+  try {
+    // Invokes ECMAScript ValidateTypedArray to reject detached and out-of-bounds views while allowing empty views.
+    Uint8Array.prototype.at.call(value, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Verify GitHub `X-Hub-Signature-256` (`sha256=<64-hex>`) in constant time.
- * Fails closed without throwing on invalid runtime types, blank secrets, malformed headers, or lone surrogates.
+ * Verify GitHub `X-Hub-Signature-256` (`sha256=<64-hex>`).
+ * Uses constant-time `timingSafeEqual` for comparing the two 32-byte HMAC-SHA256 digests; input/secret validation and UTF-8 encoding occur beforehand.
+ * Fails closed without throwing on invalid runtime types, detached/out-of-bounds views, blank secrets, malformed headers, or lone surrogates.
  */
 export function verifyGitHubWebhookSignature(
   rawBody: string | Uint8Array,
@@ -72,7 +92,7 @@ export function verifyGitHubWebhookSignature(
   if (typeof rawBody === "string") {
     if (hasLoneSurrogate(rawBody)) return false;
     bodyBytes = Buffer.from(rawBody, "utf8");
-  } else if (types.isUint8Array(rawBody)) {
+  } else if (isUsableUint8Array(rawBody)) {
     bodyBytes = rawBody;
   } else {
     return false;
@@ -121,6 +141,6 @@ export function classifyGitHubWebhookEvent(
 
   const normalized = trimmed.toLowerCase();
   if (normalized === "ping") return "ping";
-  if (SUPPORTED_GITHUB_WEBHOOK_EVENTS.has(normalized)) return "trigger";
+  if (PRIVATE_SUPPORTED_WEBHOOK_EVENTS.has(normalized)) return "trigger";
   return "ignore";
 }

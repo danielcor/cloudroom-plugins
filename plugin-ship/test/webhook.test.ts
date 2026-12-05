@@ -18,7 +18,7 @@ function signPayload(body: string | Uint8Array, secret: string): string {
 }
 
 describe("GitHub HMAC-SHA256 webhook verification & event classification", () => {
-  it("exports expected webhook route constant and supported event allowlist", () => {
+  it("exports expected webhook route constant and supported event allowlist without exposing mutable classifier state", () => {
     expect(SHIP_WEBHOOK_PATH).toBe("/api/v1/plugins/ship/http/webhook/github");
     expect([...SUPPORTED_GITHUB_WEBHOOK_EVENTS]).toEqual([
       "pull_request",
@@ -28,6 +28,14 @@ describe("GitHub HMAC-SHA256 webhook verification & event classification", () =>
       "pull_request_review",
       "pull_request_review_comment",
     ]);
+
+    const mutableView = SUPPORTED_GITHUB_WEBHOOK_EVENTS as Set<string>;
+    mutableView.add("push");
+    try {
+      expect(classifyGitHubWebhookEvent("push")).toBe("ignore");
+    } finally {
+      mutableView.delete("push");
+    }
   });
 
   it("verifies valid signatures for JSON, UTF-8 multibyte, empty payloads, Buffers, Uint8Array views, and cross-realm Uint8Arrays", () => {
@@ -51,12 +59,15 @@ describe("GitHub HMAC-SHA256 webhook verification & event classification", () =>
       verifyGitHubWebhookSignature(utf8Body, signPayload(utf8Body, secret), secret),
     ).toBe(true);
 
-    // Empty string & empty Uint8Array
+    // Empty string, empty Uint8Array, and in-bounds empty subarray
     expect(verifyGitHubWebhookSignature("", signPayload("", secret), secret)).toBe(true);
     const emptyBytes = new Uint8Array(0);
     expect(verifyGitHubWebhookSignature(emptyBytes, signPayload(emptyBytes, secret), secret)).toBe(
       true,
     );
+    const backingForEmpty = new Uint8Array([1, 2, 3, 4]);
+    const emptySubarray = backingForEmpty.subarray(2, 2);
+    expect(verifyGitHubWebhookSignature(emptySubarray, signPayload("", secret), secret)).toBe(true);
 
     // Buffer & Uint8Array subarray with non-zero byteOffset (must NOT read surrounding backing buffer)
     const rawBuf = Buffer.from(jsonBody, "utf8");
@@ -73,21 +84,45 @@ describe("GitHub HMAC-SHA256 webhook verification & event classification", () =>
     expect(verifyGitHubWebhookSignature(crossRealm, signPayload(rawBuf, secret), secret)).toBe(true);
   });
 
-  it("rejects tampered payloads, invalid secrets, malformed headers, lone surrogates, and invalid runtime types without throwing", () => {
+  it("rejects tampered payloads, final-byte mismatches, detached/OOB views, blank/malformed secrets, and invalid headers", () => {
     const secret = "unit-test-hmac-key-02";
     const body = JSON.stringify({ action: "opened", number: 44 });
     const sig = signPayload(body, secret);
+    const emptySig = signPayload("", secret);
 
-    // Tampered body / wrong secret
+    // Tampered body / final-byte digest mismatch / wrong secret
     expect(verifyGitHubWebhookSignature(`${body} `, sig, secret)).toBe(false);
+    const flippedFinalHex = `${sig.slice(0, -1)}${sig.endsWith("0") ? "1" : "0"}`;
+    expect(verifyGitHubWebhookSignature(body, flippedFinalHex, secret)).toBe(false);
     const mutatedBytes = Buffer.from(body, "utf8");
     mutatedBytes[0] ^= 0x01;
     expect(verifyGitHubWebhookSignature(mutatedBytes, sig, secret)).toBe(false);
     expect(verifyGitHubWebhookSignature(body, sig, "wrong-secret")).toBe(false);
 
-    // Empty, whitespace-only, and oversized secrets fail closed
-    expect(verifyGitHubWebhookSignature(body, sig, "")).toBe(false);
-    expect(verifyGitHubWebhookSignature(body, sig, "   \t\n  ")).toBe(false);
+    // Detached and out-of-bounds resizable ArrayBuffer views fail even against a valid empty-body signature
+    const abDetached = new ArrayBuffer(8) as ArrayBuffer & { transfer(): ArrayBuffer };
+    const detachedView = new Uint8Array(abDetached, 2, 4);
+    abDetached.transfer();
+    expect(verifyGitHubWebhookSignature(detachedView, emptySig, secret)).toBe(false);
+
+    const ArrayBufferResizable = ArrayBuffer as unknown as {
+      new (byteLength: number, options: { maxByteLength: number }): ArrayBuffer & {
+        resize(newByteLength: number): void;
+      };
+    };
+    const abResizable = new ArrayBufferResizable(16, { maxByteLength: 32 });
+    const oobFixedView = new Uint8Array(abResizable, 4, 8);
+    const oobAutoView = new Uint8Array(abResizable, 4);
+    abResizable.resize(2);
+    expect(verifyGitHubWebhookSignature(oobFixedView, emptySig, secret)).toBe(false);
+    expect(verifyGitHubWebhookSignature(oobAutoView, emptySig, secret)).toBe(false);
+
+    // Empty, whitespace-only (signed WITH that whitespace key), and oversized secrets fail closed
+    expect(verifyGitHubWebhookSignature(body, signPayload(body, ""), "")).toBe(false);
+    const blankSecret = "   \t\n  ";
+    expect(verifyGitHubWebhookSignature(body, signPayload(body, blankSecret), blankSecret)).toBe(
+      false,
+    );
     const maxSecret = "k".repeat(MAX_WEBHOOK_SECRET_LENGTH);
     expect(verifyGitHubWebhookSignature(body, signPayload(body, maxSecret), maxSecret)).toBe(true);
     const overMaxSecret = "k".repeat(MAX_WEBHOOK_SECRET_LENGTH + 1);
@@ -103,14 +138,16 @@ describe("GitHub HMAC-SHA256 webhook verification & event classification", () =>
     expect(verifyGitHubWebhookSignature(body, paddedSig, paddedSecret.trim())).toBe(false);
     expect(verifyGitHubWebhookSignature(body, trimmedSig, paddedSecret)).toBe(false);
 
-    // Lone surrogates in secret or string body fail closed cleanly
-    expect(verifyGitHubWebhookSignature(body, sig, "bad\uD800secret")).toBe(false);
-    expect(verifyGitHubWebhookSignature("bad\uD800body", signPayload("bad\uFFFDbody", secret), secret)).toBe(
-      false,
-    );
-    expect(verifyGitHubWebhookSignature("bad\uDC00body", signPayload("bad\uFFFDbody", secret), secret)).toBe(
-      false,
-    );
+    // Lone surrogates in secret (signed with U+FFFD replacement form) or string body fail closed
+    const replacementSecretSig = signPayload(body, "bad\uFFFDsecret");
+    expect(verifyGitHubWebhookSignature(body, replacementSecretSig, "bad\uD800secret")).toBe(false);
+    expect(verifyGitHubWebhookSignature(body, replacementSecretSig, "bad\uDC00secret")).toBe(false);
+    expect(
+      verifyGitHubWebhookSignature("bad\uD800body", signPayload("bad\uFFFDbody", secret), secret),
+    ).toBe(false);
+    expect(
+      verifyGitHubWebhookSignature("bad\uDC00body", signPayload("bad\uFFFDbody", secret), secret),
+    ).toBe(false);
 
     // Malformed / oversized / whitespace / multi-value signature headers
     const validHex = sig.slice("sha256=".length);
@@ -133,19 +170,27 @@ describe("GitHub HMAC-SHA256 webhook verification & event classification", () =>
     }
 
     // Invalid runtime types (non-Uint8Array TypedArray, numbers, objects) never throw
-    expect(verifyGitHubWebhookSignature(new Uint16Array([1, 2]) as unknown as Uint8Array, sig, secret)).toBe(
-      false,
-    );
+    expect(
+      verifyGitHubWebhookSignature(new Uint16Array([1, 2]) as unknown as Uint8Array, sig, secret),
+    ).toBe(false);
     expect(verifyGitHubWebhookSignature(null as unknown as string, sig, secret)).toBe(false);
     expect(verifyGitHubWebhookSignature(123 as unknown as string, sig, secret)).toBe(false);
     expect(verifyGitHubWebhookSignature(body, 123 as unknown as string, secret)).toBe(false);
     expect(verifyGitHubWebhookSignature(body, sig, null as unknown as string)).toBe(false);
   });
 
-  it("classifies ping and supported webhook events strictly while ignoring invalid or unexpected headers", () => {
+  it("classifies ping and supported webhook events strictly while enforcing exact length cap", () => {
     expect(classifyGitHubWebhookEvent("ping")).toBe("ping");
     expect(classifyGitHubWebhookEvent("PING")).toBe("ping");
     expect(classifyGitHubWebhookEvent("  ping  ")).toBe("ping");
+
+    // Boundary test: valid padded "ping" at exact cap vs one char over cap
+    const pingAtCap = `${" ".repeat(MAX_WEBHOOK_EVENT_LENGTH - 4)}ping`;
+    const pingOverCap = `${" ".repeat(MAX_WEBHOOK_EVENT_LENGTH - 3)}ping`;
+    expect(pingAtCap.length).toBe(MAX_WEBHOOK_EVENT_LENGTH);
+    expect(pingOverCap.length).toBe(MAX_WEBHOOK_EVENT_LENGTH + 1);
+    expect(classifyGitHubWebhookEvent(pingAtCap)).toBe("ping");
+    expect(classifyGitHubWebhookEvent(pingOverCap)).toBe("ignore");
 
     for (const ev of SUPPORTED_GITHUB_WEBHOOK_EVENTS) {
       expect(classifyGitHubWebhookEvent(ev)).toBe("trigger");
@@ -171,7 +216,6 @@ describe("GitHub HMAC-SHA256 webhook verification & event classification", () =>
       "\u00A0ping",
       "ping\u200B",
       "ping\uD800",
-      "p".repeat(MAX_WEBHOOK_EVENT_LENGTH + 1),
       123 as unknown as string,
     ]) {
       expect(classifyGitHubWebhookEvent(ignored), `expected ignored: ${String(ignored)}`).toBe(
