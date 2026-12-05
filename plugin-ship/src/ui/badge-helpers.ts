@@ -2,7 +2,6 @@ import { stripInvisible } from "../safety/invisible.js";
 
 export type ShipBadgeTone = "is-ok" | "is-warn" | "is-err" | "is-info" | "is-neu";
 
-const MAX_AUDIT_DETAIL_JSON_CHARS = 16_384;
 const MAX_SUMMARY_ITEMS = 3;
 const MAX_SUMMARY_KEY_CHARS = 32;
 const MAX_SUMMARY_VALUE_CHARS = 80;
@@ -120,11 +119,7 @@ export function formatShortTime(ts: number): string {
  * Summarize up to three bounded, sanitized scalar entries from a JSON audit detail object.
  */
 export function summarizeAuditDetail(detailJson: string): string {
-  if (
-    typeof detailJson !== "string" ||
-    detailJson.length === 0 ||
-    detailJson.length > MAX_AUDIT_DETAIL_JSON_CHARS
-  ) {
+  if (typeof detailJson !== "string" || detailJson.length === 0) {
     return "";
   }
 

@@ -97,7 +97,7 @@ describe("UI badge-helpers", () => {
       );
     });
 
-    it("returns empty string for non-objects, invalid JSON, empty input, and oversized payloads", () => {
+    it("returns empty string for non-objects, invalid JSON, and empty input", () => {
       for (const invalid of [
         "",
         "   ",
@@ -108,10 +108,18 @@ describe("UI badge-helpers", () => {
         "true",
         "null",
         null as unknown as string,
-        `{"msg":"${"a".repeat(17_000)}"}`,
       ]) {
         expect(summarizeAuditDetail(invalid)).toBe("");
       }
+    });
+
+    it("preserves scalar summary when a large nested field is skipped", () => {
+      const detail = JSON.stringify({
+        nested: { payload: "x".repeat(20_000) },
+        verdict: "APPROVE",
+        head: "abc123",
+      });
+      expect(summarizeAuditDetail(detail)).toBe("verdict=APPROVE · head=abc123");
     });
 
     it("escapes delimiter characters, enforces escaped truncation bounds, and keeps UTF-16 well-formed", () => {
