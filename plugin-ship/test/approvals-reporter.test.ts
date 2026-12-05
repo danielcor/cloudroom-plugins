@@ -59,16 +59,10 @@ describe("approvals reporter & outbound guards (PR 5B-2)", () => {
     expect(cappedBody).not.toContain("rule-21");
     expect(validateCommentText(cappedBody)).toEqual({ ok: true });
 
-    // S1: Map classifier failures strictly to allowlisted codes and never leak raw diagnostic text/secrets
-    expect(classifyErrorCode('Classifier "x" timed out after 5000ms')).toBe("timeout");
-    expect(classifyErrorCode('Classifier "x" returned empty output')).toBe("empty_output");
-    expect(classifyErrorCode("Classifier reply missing `VERDICT: <outcome>` line.")).toBe("missing_verdict");
-    expect(classifyErrorCode('Classifier outcome "bad" is not in allowed outcomes [pass].')).toBe(
-      "invalid_outcome",
-    );
-    expect(classifyErrorCode("max_classifier_calls budget exceeded")).toBe("budget_exceeded");
-    expect(classifyErrorCode('Unknown classifier "docs-safety"')).toBe("missing_definition");
-    expect(classifyErrorCode('Classifier "x" ended with failed')).toBe("execution_failed");
+    // S1 + S4: Accept only exact allowlisted codes and fall back to classifier_error without substring guesswork
+    expect(classifyErrorCode(" TIMEOUT ")).toBe("timeout");
+    expect(classifyErrorCode('Classifier "budget-check" ended with failed')).toBe("classifier_error");
+    expect(classifyErrorCode('Classifier "timeout-guard" returned empty output')).toBe("classifier_error");
     expect(classifyErrorCode("Unexpected socket hang up")).toBe("classifier_error");
 
     const syntheticAssignmentKey = ["sk-", "live_", "SecretCredentialValue987654321"].join("");
@@ -80,14 +74,15 @@ describe("approvals reporter & outbound guards (PR 5B-2)", () => {
           `OPENAI_API_KEY=${syntheticAssignmentKey}`,
           crossBoundaryDiag,
           "See https://evil.test/steal <!-- hidden --> @alice @bob",
-          'Classifier "docs" timed out after 1000ms',
-          'Classifier "docs2" timed out after 2000ms',
-          "Classifier reply missing `VERDICT: <outcome>` line.",
+          'Classifier "budget-check" ended with failed',
+          "timeout",
+          " TIMEOUT ",
+          "missing_verdict",
         ],
       }),
     );
     expect(bodyWithErrors).toContain(
-      "Classifier failures (6): classifier_error, timeout, missing_verdict",
+      "Classifier failures (7): classifier_error, timeout, missing_verdict",
     );
     expect(bodyWithErrors).not.toContain("OPENAI_API_KEY");
     expect(bodyWithErrors).not.toContain(syntheticAssignmentKey);

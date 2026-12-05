@@ -73,8 +73,8 @@ function hasLoneSurrogate(value: string): boolean {
 }
 
 /**
- * Map a raw classifier error message onto a closed set of allowlisted summary codes
- * so arbitrary exception or diagnostic text can never leak into PR review comments.
+ * Accept only exact allowlisted classifier error codes and fall back to `"classifier_error"`
+ * for unstructured messages so arbitrary exception text can never leak or be misclassified.
  */
 export function classifyErrorCode(raw: string): ClassifierErrorCode {
   if (typeof raw !== "string") {
@@ -83,31 +83,6 @@ export function classifyErrorCode(raw: string): ClassifierErrorCode {
   const norm = raw.trim().toLowerCase();
   if (CLASSIFIER_ERROR_CODE_SET.has(norm)) {
     return norm as ClassifierErrorCode;
-  }
-  if (norm.includes("timed out") || norm.includes("timeout")) {
-    return "timeout";
-  }
-  if (norm.includes("empty output")) {
-    return "empty_output";
-  }
-  if (norm.includes("missing") && norm.includes("verdict")) {
-    return "missing_verdict";
-  }
-  if (norm.includes("not in allowed outcomes") || norm.includes("invalid outcome")) {
-    return "invalid_outcome";
-  }
-  if (norm.includes("max_classifier_calls") || norm.includes("budget")) {
-    return "budget_exceeded";
-  }
-  if (
-    norm.includes("unknown classifier") ||
-    norm.includes("missing classifier") ||
-    norm.includes("not found")
-  ) {
-    return "missing_definition";
-  }
-  if (norm.includes("execution failed") || norm.includes("ended with")) {
-    return "execution_failed";
   }
   return "classifier_error";
 }
