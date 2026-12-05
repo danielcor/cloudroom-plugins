@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  CLASSIFIER_ERROR_CODES,
+  classifyErrorCode,
   computeApprovalSignals,
   formatApprovalReviewBody,
   reportApprovalDecision,
@@ -26,7 +28,7 @@ function makeDecision(overrides: Partial<ApprovalDecisionForReport> = {}): Appro
 }
 
 describe("approvals reporter & outbound guards (PR 5B-2)", () => {
-  it("formats safe marked review bodies, caps rule lists, neutralizes injection tokens, and validates inputs", () => {
+  it("formats safe marked bodies using strict rule IDs and allowlisted classifier error codes without leaking diagnostics (S1)", () => {
     const emptyFallback = formatApprovalReviewBody(
       "observe",
       makeDecision({ matchedRuleIds: [], usedFallbackDefault: true }),
@@ -57,45 +59,63 @@ describe("approvals reporter & outbound guards (PR 5B-2)", () => {
     expect(cappedBody).not.toContain("rule-21");
     expect(validateCommentText(cappedBody)).toEqual({ ok: true });
 
-    // Hostile injection tokens across rule IDs and classifier errors are neutralized without breaking comment safety
-    const truncatedBackslash = `${"r".repeat(199)}\\tail`;
-    const hostile = formatApprovalReviewBody(
+    // S1: Map classifier failures strictly to allowlisted codes and never leak raw diagnostic text/secrets
+    expect(classifyErrorCode('Classifier "x" timed out after 5000ms')).toBe("timeout");
+    expect(classifyErrorCode('Classifier "x" returned empty output')).toBe("empty_output");
+    expect(classifyErrorCode("Classifier reply missing `VERDICT: <outcome>` line.")).toBe("missing_verdict");
+    expect(classifyErrorCode('Classifier outcome "bad" is not in allowed outcomes [pass].')).toBe(
+      "invalid_outcome",
+    );
+    expect(classifyErrorCode("max_classifier_calls budget exceeded")).toBe("budget_exceeded");
+    expect(classifyErrorCode('Unknown classifier "docs-safety"')).toBe("missing_definition");
+    expect(classifyErrorCode('Classifier "x" ended with failed')).toBe("execution_failed");
+    expect(classifyErrorCode("Unexpected socket hang up")).toBe("classifier_error");
+
+    const syntheticAssignmentKey = ["sk-", "live_", "SecretCredentialValue987654321"].join("");
+    const crossBoundaryDiag = `${"d".repeat(190)}_TOKEN_${["ghp_", "0123456789abcdef0123456789abcdef0123"].join("")}`;
+    const bodyWithErrors = formatApprovalReviewBody(
       "enforce",
       makeDecision({
-        matchedRuleIds: [
-          "<!<!---->-- hidden -->rule\u200B\uFE0F\uD800",
-          "<!-- only -->",
-        ],
         classifierErrors: [
-          `See https://evil.test/steal //cdn.example/x www.bad.test <mailto:a@b.test> <alice@example.com> !! [not] ![img](https://x) [a](javascript:alert) href=bad @alice @@bob\r\n\x07`,
-          truncatedBackslash,
-          "third error",
-          "fourth error ignored in summary",
+          `OPENAI_API_KEY=${syntheticAssignmentKey}`,
+          crossBoundaryDiag,
+          "See https://evil.test/steal <!-- hidden --> @alice @bob",
+          'Classifier "docs" timed out after 1000ms',
+          'Classifier "docs2" timed out after 2000ms',
+          "Classifier reply missing `VERDICT: <outcome>` line.",
         ],
       }),
     );
-    expect(hostile).toContain("at-alice");
-    expect(hostile).toContain("at-bob");
-    expect(hostile).not.toContain("@@");
-    expect(hostile).not.toContain("![");
-    expect(hostile).not.toContain("](");
-    expect(hostile).not.toContain("fourth error");
-    expect(hostile).toContain("Classifier failures (4):");
-    expect(validateCommentText(hostile)).toEqual({ ok: true });
-
-    // Completely stripped non-empty arrays use safe placeholders
-    const allStripped = formatApprovalReviewBody(
-      "enforce",
-      makeDecision({
-        matchedRuleIds: ["\u200B\n<!-- -->"],
-        classifierErrors: ["<!--\u200B-->"],
-      }),
+    expect(bodyWithErrors).toContain(
+      "Classifier failures (6): classifier_error, timeout, missing_verdict",
     );
-    expect(allStripped).toContain("Matched rules: (sanitized)");
-    expect(allStripped).toContain("Classifier failures (1): (redacted)");
-    expect(validateCommentText(allStripped)).toEqual({ ok: true });
+    expect(bodyWithErrors).not.toContain("OPENAI_API_KEY");
+    expect(bodyWithErrors).not.toContain(syntheticAssignmentKey);
+    expect(bodyWithErrors).not.toContain("SecretCredential");
+    expect(bodyWithErrors).not.toContain("ghp_");
+    expect(bodyWithErrors).not.toContain("evil.test");
+    expect(bodyWithErrors).not.toContain("hidden");
+    expect(bodyWithErrors).not.toContain("@alice");
+    expect(validateCommentText(bodyWithErrors)).toEqual({ ok: true });
+    for (const code of CLASSIFIER_ERROR_CODES) {
+      expect(classifyErrorCode(code)).toBe(code);
+    }
 
-    // Invalid inputs throw
+    // Reject invalid/malformed rule IDs rather than sanitizing or truncating them
+    for (const badRuleId of [
+      "DocsOnly",
+      "docs only",
+      "rule\u200B",
+      "<!--x-->",
+      "r".repeat(65),
+      "",
+    ]) {
+      expect(() =>
+        formatApprovalReviewBody("enforce", makeDecision({ matchedRuleIds: [badRuleId] })),
+      ).toThrow(/Invalid approval rule id/u);
+    }
+
+    // Invalid core decision fields throw
     expect(() =>
       formatApprovalReviewBody("bad" as "enforce", makeDecision()),
     ).toThrow(/Invalid approvals mode/u);
@@ -111,9 +131,15 @@ describe("approvals reporter & outbound guards (PR 5B-2)", () => {
     expect(() =>
       formatApprovalReviewBody("enforce", makeDecision({ requiredSeats: -1 })),
     ).toThrow(/Invalid approval requiredSeats/u);
+    expect(() =>
+      formatApprovalReviewBody(
+        "enforce",
+        makeDecision({ classifierErrors: [123 as unknown as string] }),
+      ),
+    ).toThrow(/Invalid approval classifierErrors entry/u);
   });
 
-  it("derives observe vs enforce status and review signals with fail-closed error precedence and code-point truncation", () => {
+  it("derives observe vs enforce status and review signals with fail-closed precedence and complete rule-ID bounds", () => {
     // observe stays non-blocking even on classifier errors and request_changes
     expect(
       computeApprovalSignals(
@@ -203,20 +229,27 @@ describe("approvals reporter & outbound guards (PR 5B-2)", () => {
       reviewEvent: "COMMENT",
     });
 
-    // Code-point truncation never splits astral emoji surrogate pairs
-    const emojiSignals = computeApprovalSignals(
+    // Multiple 64-char rule IDs stay within 140 chars without mid-token truncation
+    const longRule1 = `a-${"1".repeat(62)}`;
+    const longRule2 = `b-${"2".repeat(62)}`;
+    const longRule3 = `c-${"3".repeat(62)}`;
+    const boundedSignals = computeApprovalSignals(
       "enforce",
-      makeDecision({ matchedRuleIds: [`${"🚀".repeat(50)}-end`, "r2", "r3", "r4", "r5", "r6"] }),
+      makeDecision({
+        verdict: "approve",
+        requiredSeats: 0,
+        matchedRuleIds: [longRule1, longRule2, longRule3],
+      }),
     );
-    expect(Array.from(emojiSignals.statusDescription).length).toBeLessThanOrEqual(140);
-    expect(emojiSignals.statusDescription).not.toMatch(/[\uD800-\uDFFF]/u);
+    expect(boundedSignals.statusDescription.length).toBeLessThanOrEqual(140);
+    expect(boundedSignals.statusDescription).toBe(`Approved by policy (${longRule1},+2)`);
 
     expect(() =>
       computeApprovalSignals("off" as "observe", makeDecision()),
     ).toThrow(/Invalid non-off approvals mode/u);
   });
 
-  it("posts via dedicated GitHubBotClient and aborts fail-closed on missing bot, secret hits, invalid fields, or partial failures", async () => {
+  it("snapshots inputs against TOCTOU mutation (S2), validates prNumber/repo before writes (S3), and gates outbound secrets", async () => {
     const requests: Array<{ url: string; body: Record<string, unknown> }> = [];
     const botSecret = ["github_pat_", "approvals_bot_token_123456"].join("");
     const botClient = new GitHubBotClient({
@@ -327,10 +360,104 @@ describe("approvals reporter & outbound guards (PR 5B-2)", () => {
       error: null,
     });
 
+    // 5) S2: Mutating decision fields while awaiting secret scan cannot alter posted statusContext, headSha, or review body
+    const mutableMatchedIds = ["docs-only"];
+    const mutableDecision: ApprovalDecisionForReport = {
+      ...makeDecision(),
+      matchedRuleIds: mutableMatchedIds,
+    };
+    const statusSpy = vi.fn(
+      async (
+        _repo: string,
+        _sha: string,
+        _payload: { state: string; context: string; description: string },
+      ) => ({ id: 801, state: "success" }),
+    );
+    const reviewSpy = vi.fn(
+      async (
+        _repo: string,
+        _pr: number,
+        _payload: { commitId: string; event: string; body?: string },
+      ) => ({ id: 802, state: "APPROVED" }),
+    );
+    const toctouRes = await reportApprovalDecision({
+      repo: "acme/demo",
+      prNumber: 42,
+      root: "/tmp/wt",
+      effectiveMode: "enforce",
+      decision: mutableDecision,
+      botClient: { postCommitStatus: statusSpy, submitReview: reviewSpy },
+      scanOutboundForLocalSecrets: async () => {
+        mutableDecision.statusContext = "mutated/unscanned-ctx";
+        mutableDecision.headSha = "f".repeat(40);
+        mutableMatchedIds.push("injected-rule");
+        return { ok: true, matchedSource: null };
+      },
+    });
+    expect(toctouRes).toMatchObject({ statusPosted: true, reviewPosted: true, error: null });
+    expect(statusSpy).toHaveBeenCalledWith("acme/demo", HEAD_SHA, {
+      state: "success",
+      context: "ship/approvals",
+      description: "Approved by policy (docs-only)",
+    });
+    expect(reviewSpy).toHaveBeenCalledWith("acme/demo", 42, {
+      commitId: HEAD_SHA,
+      event: "APPROVE",
+      body: expect.stringContaining("Matched rules: docs-only"),
+    });
+    expect(reviewSpy.mock.calls[0]![2].body).not.toContain("injected-rule");
+
     const countBeforeFailures = requests.length;
 
-    // 5) Invalid statusContext aborts before scanner or HTTP calls
-    for (const badContext of ["   ", "ship/approvals\u200B", "ship/approvals\n", "ship/\uD800"]) {
+    // 6) S3: Malformed prNumber or repo fails closed with zero calls to postCommitStatus, submitReview, or scanner
+    const spyBot = {
+      postCommitStatus: vi.fn(async () => ({ id: 1, state: "success" })),
+      submitReview: vi.fn(async () => ({ id: 2, state: "APPROVED" })),
+    };
+    const spyScanner = vi.fn(async () => ({ ok: true, matchedSource: null }));
+    for (const badPr of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const badPrRes = await reportApprovalDecision({
+        repo: "acme/demo",
+        prNumber: badPr,
+        root: "/tmp/wt",
+        effectiveMode: "enforce",
+        decision: makeDecision(),
+        botClient: spyBot,
+        scanOutboundForLocalSecrets: spyScanner,
+      });
+      expect(badPrRes.statusPosted).toBe(false);
+      expect(badPrRes.reviewPosted).toBe(false);
+      expect(badPrRes.error).toContain("PR number");
+    }
+    for (const badRepo of ["", "not-a-slug", "acme/demo ", "acme/demo\n"]) {
+      const badRepoRes = await reportApprovalDecision({
+        repo: badRepo,
+        prNumber: 42,
+        root: "/tmp/wt",
+        effectiveMode: "enforce",
+        decision: makeDecision(),
+        botClient: spyBot,
+        scanOutboundForLocalSecrets: spyScanner,
+      });
+      expect(badRepoRes.statusPosted).toBe(false);
+      expect(badRepoRes.reviewPosted).toBe(false);
+      expect(badRepoRes.error).toContain("repository slug");
+    }
+    expect(spyBot.postCommitStatus).not.toHaveBeenCalled();
+    expect(spyBot.submitReview).not.toHaveBeenCalled();
+    expect(spyScanner).not.toHaveBeenCalled();
+
+    // 7) Invalid / whitespace-padded / secret-containing statusContext aborts before scanner or HTTP calls
+    const syntheticPat = ["ghp_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].join("");
+    for (const badContext of [
+      "   ",
+      " ship/approvals",
+      "ship/approvals ",
+      "ship/approvals\u200B",
+      "ship/approvals\n",
+      "ship/\uD800",
+      `ship/${syntheticPat}`,
+    ]) {
       const badCtxRes = await reportApprovalDecision({
         repo: "acme/demo",
         prNumber: 42,
@@ -345,22 +472,7 @@ describe("approvals reporter & outbound guards (PR 5B-2)", () => {
     }
     expect(requests).toHaveLength(countBeforeFailures);
 
-    // 6) Secret pattern inside classifierErrors survives inline sanitization and is caught by validateCommentText
-    const syntheticPat = ["ghp_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].join("");
-    const secretInBodyRes = await reportApprovalDecision({
-      repo: "acme/demo",
-      prNumber: 42,
-      root: "/tmp/wt",
-      effectiveMode: "enforce",
-      decision: makeDecision({ classifierErrors: [`failed auth token ${syntheticPat}`] }),
-      botClient,
-      scanOutboundForLocalSecrets: scannerOk,
-    });
-    expect(secretInBodyRes.statusPosted).toBe(false);
-    expect(secretInBodyRes.error).toContain("outbound text validation");
-    expect(requests).toHaveLength(countBeforeFailures);
-
-    // 7) Local secret match (even in statusContext) aborts before HTTP fetch
+    // 8) Local secret match (even in statusContext) aborts before HTTP fetch
     const localSecretRes = await reportApprovalDecision({
       repo: "acme/demo",
       prNumber: 42,
@@ -377,7 +489,7 @@ describe("approvals reporter & outbound guards (PR 5B-2)", () => {
     expect(localSecretRes.error).toContain("TOKEN in .env");
     expect(requests).toHaveLength(countBeforeFailures);
 
-    // 8) Throwing local secret scanner fails closed before HTTP fetch
+    // 9) Throwing local secret scanner fails closed before HTTP fetch
     const scannerThrowRes = await reportApprovalDecision({
       repo: "acme/demo",
       prNumber: 42,
@@ -393,7 +505,7 @@ describe("approvals reporter & outbound guards (PR 5B-2)", () => {
     expect(scannerThrowRes.error).toContain("disk unreadable");
     expect(requests).toHaveLength(countBeforeFailures);
 
-    // 9) Partial failure when postCommitStatus succeeds and submitReview throws preserves statusPosted & statusId
+    // 10) Partial failure when postCommitStatus succeeds and submitReview throws preserves statusPosted & statusId
     const partialRes = await reportApprovalDecision({
       repo: "acme/demo",
       prNumber: 42,
