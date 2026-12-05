@@ -51,24 +51,22 @@ describe("review route policy helpers (PR 3A-2a-1)", () => {
     const nowMs = Date.parse(IN_MARKET_HOURS_ISO);
     const hourMs = 3_600_000;
 
-    expect(
-      isRouteInCooldown({ providerId: "codex", model: "gpt-6.2-sol", hostId: "h", kind: "quota", failedAtMs: nowMs }, nowMs),
-    ).toBe(true);
-    expect(
-      isRouteInCooldown({ providerId: "codex", model: "gpt-6.2-sol", hostId: "h", kind: "quota", failedAtMs: nowMs - (6 * hourMs - 1) }, nowMs),
-    ).toBe(true);
-    expect(
-      isRouteInCooldown({ providerId: "codex", model: "gpt-6.2-sol", hostId: "h", kind: "quota", failedAtMs: nowMs - 6 * hourMs }, nowMs),
-    ).toBe(false);
-    expect(
-      isRouteInCooldown({ providerId: "claude-code", model: "claude-opus-5-5", hostId: "h", kind: "auth", failedAtMs: nowMs - 5 * hourMs }, nowMs),
-    ).toBe(true);
-    expect(
-      isRouteInCooldown({ providerId: "agy", model: "m", hostId: "h", kind: "entitlement", failedAtMs: nowMs - (24 * hourMs - 1) }, nowMs),
-    ).toBe(true);
-    expect(
-      isRouteInCooldown({ providerId: "agy", model: "m", hostId: "h", kind: "unknown_model", failedAtMs: nowMs - 24 * hourMs }, nowMs),
-    ).toBe(false);
+    for (const [kind, ttlMs] of [
+      ["quota", 6 * hourMs],
+      ["auth", 6 * hourMs],
+      ["entitlement", 24 * hourMs],
+      ["unknown_model", 24 * hourMs],
+    ] as const) {
+      expect(
+        isRouteInCooldown({ providerId: "codex", model: "gpt-6.2-sol", hostId: "h", kind, failedAtMs: nowMs }, nowMs),
+      ).toBe(true);
+      expect(
+        isRouteInCooldown({ providerId: "codex", model: "gpt-6.2-sol", hostId: "h", kind, failedAtMs: nowMs - (ttlMs - 1) }, nowMs),
+      ).toBe(true);
+      expect(
+        isRouteInCooldown({ providerId: "codex", model: "gpt-6.2-sol", hostId: "h", kind, failedAtMs: nowMs - ttlMs }, nowMs),
+      ).toBe(false);
+    }
     expect(
       isRouteInCooldown({ providerId: "codex", model: "gpt-6.2-sol", hostId: "h", kind: "quota", failedAtMs: nowMs + 1000 }, nowMs),
     ).toBe(false);
