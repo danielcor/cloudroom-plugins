@@ -28,8 +28,8 @@ describe("Container Merge-Guard repo classifier & plan detector (PR 6B-2a)", () 
     }
   });
 
-  it("enforces pmzbot dev-only sandbox bootstrap restriction and detects repo gate commands", () => {
-    for (const allowedDevBase of ["dev", " DEV ", "refs/heads/dev"]) {
+  it("enforces case-sensitive pmzbot dev-only restriction, rejects control chars, and asserts exact gate commands (S1, S3)", () => {
+    for (const allowedDevBase of ["dev", " dev ", "refs/heads/dev"]) {
       const pmzDev = detectContainerGatePlan({
         repoSlug: "PeakBot/pmzbot",
         baseBranch: allowedDevBase,
@@ -41,11 +41,20 @@ describe("Container Merge-Guard repo classifier & plan detector (PR 6B-2a)", () 
       expect(pmzDev.repoKind).toBe("pmzbot");
       expect(pmzDev.supportedForBase).toBe(true);
       expect(pmzDev.unsupportedReason).toBeNull();
-      expect(pmzDev.recommendedGateCommand).toContain("PMZBOT_UNIT_TMP_ROOT=/tmp");
-      expect(pmzDev.recommendedGateCommand).toContain("bootstrap-cloudroom.sh");
+      expect(pmzDev.recommendedGateCommand).toBe(
+        "PMZBOT_UNIT_TMP_ROOT=/tmp bash scripts/ci/bootstrap-cloudroom.sh && source /etc/profile.d/pmzbot-ci.sh && bash scripts/ci/self-hosted-runner/guest/container-smoke.sh smoke && ./run-unit-tests.sh -c Release && ./run-integration-tests.sh -c Release",
+      );
     }
 
-    for (const explicitUnsupported of ["beta", "master", "refs/heads/master"]) {
+    for (const explicitUnsupported of [
+      "beta",
+      "master",
+      "refs/heads/master",
+      "DEV",
+      "refs/heads/DEV",
+      "REFS/HEADS/dev",
+      "refs/heads/ dev",
+    ]) {
       const blocked = detectContainerGatePlan({
         repoSlug: "PeakBot/pmzbot",
         baseBranch: explicitUnsupported,
@@ -74,18 +83,27 @@ describe("Container Merge-Guard repo classifier & plan detector (PR 6B-2a)", () 
       expect(blocked.unsupportedReason).toContain('explicit base branch of "dev"');
     }
 
-    // Control characters in base branch name are sanitized in unsupportedReason
-    const injectedBase = detectContainerGatePlan({
-      repoSlug: "PeakBot/pmzbot",
-      baseBranch: "master\n\tinjected\u2028",
-      hasBootstrapCloudroom: true,
-      hasMergeEligibilityScript: false,
-      kiriFiles: [],
-      inCloudSandbox: true,
-    });
-    expect(injectedBase.supportedForBase).toBe(false);
-    expect(injectedBase.unsupportedReason).not.toMatch(/[\r\n\t\u2028\u2029]/u);
-    expect(injectedBase.unsupportedReason).toContain("master injected");
+    // Control characters anywhere in baseBranch fail closed before trimming
+    for (const [ctrlInput, expectedSanitized] of [
+      ["dev\n", "dev"],
+      ["refs/heads/\tdev", "refs/heads/ dev"],
+      ["master\n\tinjected\u2028", "master injected"],
+    ] as const) {
+      const injectedBase = detectContainerGatePlan({
+        repoSlug: "PeakBot/pmzbot",
+        baseBranch: ctrlInput,
+        hasBootstrapCloudroom: true,
+        hasMergeEligibilityScript: false,
+        kiriFiles: [],
+        inCloudSandbox: true,
+      });
+      expect(injectedBase.baseBranch).toBeNull();
+      expect(injectedBase.supportedForBase).toBe(false);
+      expect(injectedBase.recommendedGateCommand).toBeNull();
+      expect(injectedBase.unsupportedReason).not.toMatch(/[\r\n\t\u2028\u2029]/u);
+      expect(injectedBase.unsupportedReason).toContain("control characters");
+      expect(injectedBase.unsupportedReason).toContain(expectedSanitized);
+    }
 
     const aiBot = detectContainerGatePlan({
       repoSlug: "PeakBot/AiTradingBot",
@@ -97,7 +115,9 @@ describe("Container Merge-Guard repo classifier & plan detector (PR 6B-2a)", () 
     });
     expect(aiBot.repoKind).toBe("AiTradingBot");
     expect(aiBot.supportedForBase).toBe(true);
-    expect(aiBot.recommendedGateCommand).toContain("run-with-postgres.sh");
+    expect(aiBot.recommendedGateCommand).toBe(
+      "bash scripts/ci/bootstrap-cloudroom.sh && /opt/aitradingbot-ci/run-with-postgres.sh smoke",
+    );
 
     const rustRepo = detectContainerGatePlan({
       repoSlug: "PeakBot/rust-pmz-copytrading",
@@ -108,7 +128,9 @@ describe("Container Merge-Guard repo classifier & plan detector (PR 6B-2a)", () 
       inCloudSandbox: false,
     });
     expect(rustRepo.repoKind).toBe("rust-pmz-copytrading");
-    expect(rustRepo.recommendedGateCommand).toContain("--gate full --smoke-release");
+    expect(rustRepo.recommendedGateCommand).toBe(
+      "bash scripts/ci/bootstrap-cloudroom.sh --gate full --smoke-release",
+    );
 
     // Generic slug falls back to repoDirName when classifying archetype
     const dirFallback = detectContainerGatePlan({
@@ -121,6 +143,9 @@ describe("Container Merge-Guard repo classifier & plan detector (PR 6B-2a)", () 
       inCloudSandbox: true,
     });
     expect(dirFallback.repoKind).toBe("rust-pmz-copytrading");
+    expect(dirFallback.recommendedGateCommand).toBe(
+      "bash scripts/ci/bootstrap-cloudroom.sh --gate full --smoke-release",
+    );
 
     const genericRepo = detectContainerGatePlan({
       repoSlug: "danielcor/cloudroom-plugins",
@@ -134,7 +159,61 @@ describe("Container Merge-Guard repo classifier & plan detector (PR 6B-2a)", () 
     expect(genericRepo.recommendedGateCommand).toBe("bash scripts/ci/bootstrap-cloudroom.sh");
   });
 
-  it("handles missing bootstrap scripts, blank/explicit script paths, kiri file normalization, and constraint isolation", () => {
+  it("uses resolved bootstrapScriptPath safely (S2), handles missing/blank paths, and isolates kiri/constraint arrays", () => {
+    const customPmz = detectContainerGatePlan({
+      repoSlug: "PeakBot/pmzbot",
+      baseBranch: "dev",
+      hasBootstrapCloudroom: true,
+      bootstrapScriptPath: "scripts/custom-bootstrap.sh",
+      hasMergeEligibilityScript: false,
+      kiriFiles: [],
+      inCloudSandbox: true,
+    });
+    expect(customPmz.bootstrapScriptPath).toBe("scripts/custom-bootstrap.sh");
+    expect(customPmz.recommendedGateCommand).toBe(
+      "PMZBOT_UNIT_TMP_ROOT=/tmp bash scripts/custom-bootstrap.sh && source /etc/profile.d/pmzbot-ci.sh && bash scripts/ci/self-hosted-runner/guest/container-smoke.sh smoke && ./run-unit-tests.sh -c Release && ./run-integration-tests.sh -c Release",
+    );
+
+    const quotedBootstrap = detectContainerGatePlan({
+      repoSlug: "PeakBot/rust-pmz-copytrading",
+      baseBranch: "main",
+      hasBootstrapCloudroom: true,
+      bootstrapScriptPath: "scripts/my 'boot'$(id).sh",
+      hasMergeEligibilityScript: false,
+      kiriFiles: [],
+      inCloudSandbox: true,
+    });
+    expect(quotedBootstrap.bootstrapScriptPath).toBe("scripts/my 'boot'$(id).sh");
+    expect(quotedBootstrap.recommendedGateCommand).toBe(
+      "bash 'scripts/my '\\''boot'\\''$(id).sh' --gate full --smoke-release",
+    );
+
+    const dashBootstrap = detectContainerGatePlan({
+      repoSlug: "danielcor/cloudroom-plugins",
+      baseBranch: "main",
+      hasBootstrapCloudroom: true,
+      bootstrapScriptPath: "-c",
+      hasMergeEligibilityScript: false,
+      kiriFiles: [],
+      inCloudSandbox: true,
+    });
+    expect(dashBootstrap.bootstrapScriptPath).toBe("-c");
+    expect(dashBootstrap.recommendedGateCommand).toBe("bash -- '-c'");
+
+    const ctrlBootstrap = detectContainerGatePlan({
+      repoSlug: "danielcor/cloudroom-plugins",
+      baseBranch: "main",
+      hasBootstrapCloudroom: true,
+      bootstrapScriptPath: "scripts/bad\npath.sh",
+      hasMergeEligibilityScript: true,
+      mergeEligibilityScriptPath: "scripts/bad\rpath.sh",
+      kiriFiles: [],
+      inCloudSandbox: true,
+    });
+    expect(ctrlBootstrap.bootstrapScriptPath).toBeNull();
+    expect(ctrlBootstrap.mergeEligibilityScriptPath).toBeNull();
+    expect(ctrlBootstrap.recommendedGateCommand).toBeNull();
+
     const noBootstrap = detectContainerGatePlan({
       repoSlug: "danielcor/cloudroom-plugins",
       hasBootstrapCloudroom: false,

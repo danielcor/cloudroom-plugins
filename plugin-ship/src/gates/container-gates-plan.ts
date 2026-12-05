@@ -18,7 +18,9 @@ export interface ContainerGateInspection {
   containerConstraints: string[];
 }
 
+const CTRL_RE = /[\x00-\x1F\x7F-\x9F\u2028\u2029]/u;
 const CTRL_RUN_RE = /[\x00-\x1F\x7F-\x9F\u2028\u2029]+/gu;
+const SIMPLE_UNQUOTED_PATH_RE = /^[A-Za-z0-9._/@+-]+$/u;
 
 const CONTAINER_CONSTRAINTS: readonly string[] = [
   "/var/tmp is noexec (set PMZBOT_UNIT_TMP_ROOT=/tmp)",
@@ -27,12 +29,20 @@ const CONTAINER_CONSTRAINTS: readonly string[] = [
   "no Docker-in-Docker",
 ];
 
-function sanitizeOptionalScriptPath(value: string | null | undefined, fallback: string): string {
+function sanitizeOptionalScriptPath(value: string | null | undefined, fallback: string): string | null {
   if (typeof value === "string") {
+    if (CTRL_RE.test(value)) return null;
     const trimmed = value.trim();
     if (trimmed.length > 0) return trimmed;
   }
   return fallback;
+}
+
+function formatShellArg(value: string): string {
+  if (SIMPLE_UNQUOTED_PATH_RE.test(value) && !value.startsWith("-")) {
+    return value;
+  }
+  return `'${value.replace(/'/gu, "'\\''")}'`;
 }
 
 function compareStringsCodeUnit(a: string, b: string): number {
@@ -79,42 +89,59 @@ export function detectContainerGatePlan(input: {
   const repoKind =
     kindFromSlug !== "generic" ? kindFromSlug : classifyContainerGateRepo(input.repoDirName);
 
-  const baseBranch = typeof input.baseBranch === "string" ? input.baseBranch.trim() || null : null;
-  const normalizedBase = baseBranch
-    ? baseBranch.replace(/^refs\/heads\//iu, "").trim().toLowerCase() || null
-    : null;
+  const rawBaseBranch = typeof input.baseBranch === "string" ? input.baseBranch : null;
+  const baseHasControlChars = rawBaseBranch !== null && CTRL_RE.test(rawBaseBranch);
+  const baseBranch = rawBaseBranch === null || baseHasControlChars ? null : rawBaseBranch.trim() || null;
+  const normalizedBase =
+    baseBranch === null
+      ? null
+      : baseBranch.startsWith("refs/heads/")
+        ? baseBranch.slice("refs/heads/".length)
+        : baseBranch;
 
   let supportedForBase = true;
   let unsupportedReason: string | null = null;
 
   if (repoKind === "pmzbot") {
-    if (normalizedBase === null) {
+    if (baseHasControlChars) {
+      const safeBase = rawBaseBranch!.replace(CTRL_RUN_RE, " ").trim();
+      supportedForBase = false;
+      unsupportedReason = `pmzbot sandbox bootstrap rejected base branch containing control characters ("${safeBase}").`;
+    } else if (normalizedBase === null || normalizedBase === "") {
       supportedForBase = false;
       unsupportedReason =
         'pmzbot sandbox bootstrap requires an explicit base branch of "dev" (beta/master and unknown bases are unsupported).';
     } else if (normalizedBase !== "dev") {
-      const safeBase = baseBranch!.replace(CTRL_RUN_RE, " ").trim();
       supportedForBase = false;
-      unsupportedReason = `pmzbot sandbox bootstrap is supported for base branch "dev" only (beta/master are unsupported; got "${safeBase}").`;
+      unsupportedReason = `pmzbot sandbox bootstrap is supported for base branch "dev" only (beta/master are unsupported; got "${baseBranch}").`;
     }
   }
 
+  const bootstrapScriptPath = input.hasBootstrapCloudroom
+    ? sanitizeOptionalScriptPath(input.bootstrapScriptPath, "scripts/ci/bootstrap-cloudroom.sh")
+    : null;
+  const mergeEligibilityScriptPath = input.hasMergeEligibilityScript
+    ? sanitizeOptionalScriptPath(input.mergeEligibilityScriptPath, "scripts/ci/merge-eligibility.sh")
+    : null;
+
   let recommendedGateCommand: string | null = null;
-  if (input.hasBootstrapCloudroom && supportedForBase) {
+  if (input.hasBootstrapCloudroom && supportedForBase && bootstrapScriptPath !== null) {
+    const bashBootstrap = bootstrapScriptPath.startsWith("-")
+      ? `bash -- ${formatShellArg(bootstrapScriptPath)}`
+      : `bash ${formatShellArg(bootstrapScriptPath)}`;
     switch (repoKind) {
       case "pmzbot":
         recommendedGateCommand =
-          "PMZBOT_UNIT_TMP_ROOT=/tmp bash scripts/ci/bootstrap-cloudroom.sh && source /etc/profile.d/pmzbot-ci.sh && bash scripts/ci/self-hosted-runner/guest/container-smoke.sh smoke && ./run-unit-tests.sh -c Release && ./run-integration-tests.sh -c Release";
+          `PMZBOT_UNIT_TMP_ROOT=/tmp ${bashBootstrap} && source /etc/profile.d/pmzbot-ci.sh && bash scripts/ci/self-hosted-runner/guest/container-smoke.sh smoke && ./run-unit-tests.sh -c Release && ./run-integration-tests.sh -c Release`;
         break;
       case "AiTradingBot":
-        recommendedGateCommand =
-          "bash scripts/ci/bootstrap-cloudroom.sh && /opt/aitradingbot-ci/run-with-postgres.sh smoke";
+        recommendedGateCommand = `${bashBootstrap} && /opt/aitradingbot-ci/run-with-postgres.sh smoke`;
         break;
       case "rust-pmz-copytrading":
-        recommendedGateCommand = "bash scripts/ci/bootstrap-cloudroom.sh --gate full --smoke-release";
+        recommendedGateCommand = `${bashBootstrap} --gate full --smoke-release`;
         break;
       default:
-        recommendedGateCommand = "bash scripts/ci/bootstrap-cloudroom.sh";
+        recommendedGateCommand = bashBootstrap;
         break;
     }
   }
@@ -130,13 +157,9 @@ export function detectContainerGatePlan(input: {
   return {
     repoKind,
     hasBootstrapCloudroom: input.hasBootstrapCloudroom,
-    bootstrapScriptPath: input.hasBootstrapCloudroom
-      ? sanitizeOptionalScriptPath(input.bootstrapScriptPath, "scripts/ci/bootstrap-cloudroom.sh")
-      : null,
+    bootstrapScriptPath,
     hasMergeEligibilityScript: input.hasMergeEligibilityScript,
-    mergeEligibilityScriptPath: input.hasMergeEligibilityScript
-      ? sanitizeOptionalScriptPath(input.mergeEligibilityScriptPath, "scripts/ci/merge-eligibility.sh")
-      : null,
+    mergeEligibilityScriptPath,
     hasKiriRunner: kiriFiles.length > 0,
     kiriFiles,
     inCloudSandbox: input.inCloudSandbox,
