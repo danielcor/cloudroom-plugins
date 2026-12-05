@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { GateCheckRun, ParsedGateReceipt } from "../src/gates/container-gates.js";
 import {
+  MAX_GLOB_WORK_STEPS,
   buildApprovalFacts,
   evaluateDeterministicWhen,
   matchGlobPath,
@@ -57,18 +58,27 @@ describe("approval facts builder & deterministic predicate evaluator (PR 5B-1)",
     expect(matchGlobPath("docs/**/*.md", "docs/a/readme.md")).toBe(true);
     expect(matchGlobPath("docs/**/*.md", "docs/a/b/c/readme.md")).toBe(true);
 
-    // `./` and backslash normalization + inner `..` resolution before matching
-    expect(matchGlobPath("./docs\\**\\*.md", ".\\docs\\sub\\a.md")).toBe(true);
-    expect(matchGlobPath("src/**/*.ts", "docs/../src/nested/file.ts")).toBe(true);
-    expect(matchGlobPath("docs/**", "docs/../src/nested/file.ts")).toBe(false);
+    // Unicode code-point `?` matching (S4): 1 code point = `?`, not 1 UTF-16 code unit
+    expect(matchGlobPath("docs/?.md", "docs/🌿.md")).toBe(true);
+    expect(matchGlobPath("docs/??.md", "docs/🌿.md")).toBe(false);
+
+    // Relative `./` prefix allowed; backslashes (S1) and raw `..`/`.`/`//` segments (S3) rejected
+    expect(matchGlobPath("./docs/**/*.md", "./docs/sub/a.md")).toBe(true);
+    expect(matchGlobPath("docs/*.md", "docs\\guide.md")).toBe(false);
+    expect(matchGlobPath("docs\\*.md", "docs/guide.md")).toBe(false);
+    expect(matchGlobPath("docs\\sub\\*.md", "docs\\sub\\a.md")).toBe(false);
+    expect(matchGlobPath("src/**/*.ts", "docs/../src/nested/file.ts")).toBe(false);
+    expect(matchGlobPath("docs/**", "docs/./a.md")).toBe(false);
+    expect(matchGlobPath("docs/**", "docs//a.md")).toBe(false);
 
     // Strict case sensitivity and trailing dot preservation
     expect(matchGlobPath("docs/**", "DOCS/readme.md")).toBe(false);
     expect(matchGlobPath("docs/*.md", "docs/readme.md.")).toBe(false);
 
-    // Hazards rejected cleanly
+    // Hazards including lone UTF-16 surrogates (S3) rejected cleanly
     for (const [pat, file] of [
       ["**", "../docs/a.md"],
+      ["**", "docs/../notes.md"],
       ["**", "docs/../../a.md"],
       ["**", "/docs/a.md"],
       ["**", "\\docs\\a.md"],
@@ -76,6 +86,8 @@ describe("approval facts builder & deterministic predicate evaluator (PR 5B-1)",
       ["**", ""],
       ["**", "docs/a\n.md"],
       ["**", "docs/a\u200b.md"],
+      ["**", "docs/\ud800.md"],
+      ["**", "docs/\udc00.md"],
       ["docs/\u200b**", "docs/a.md"],
       ["../**", "docs/a.md"],
       ["/docs/**", "docs/a.md"],
@@ -83,11 +95,16 @@ describe("approval facts builder & deterministic predicate evaluator (PR 5B-1)",
       expect(matchGlobPath(pat, file)).toBe(false);
     }
 
-    // Linear-time DP avoids catastrophic wildcard backtracking
+    // Bounded product-time matching with fail-closed work budget (S5)
+    expect(MAX_GLOB_WORK_STEPS).toBe(100_000);
     const adversarialPattern = "a*".repeat(12) + "b";
-    const adversarialPath = "a".repeat(300) + "c";
-    expect(matchGlobPath(adversarialPattern, adversarialPath)).toBe(false);
+    expect(matchGlobPath(adversarialPattern, "a".repeat(300) + "c")).toBe(false);
     expect(matchGlobPath(adversarialPattern, "a".repeat(300) + "b")).toBe(true);
+    expect(matchGlobPath("**/".repeat(50) + "x", "a/".repeat(50) + "x")).toBe(true);
+
+    // Scaling BOTH pattern and path beyond MAX_GLOB_WORK_STEPS fails closed (returns false)
+    expect(matchGlobPath("a*".repeat(250) + "b", "a".repeat(500) + "b")).toBe(false);
+    expect(matchGlobPath("**/".repeat(400) + "x", "a/".repeat(400) + "x")).toBe(false);
   });
 
   it("derives PR facts with strict receipt commit/base/repo provenance, never-edit detection, and fail-closed line totals", () => {
@@ -152,6 +169,40 @@ describe("approval facts builder & deterministic predicate evaluator (PR 5B-1)",
       "src/\u200b.env",
     ]);
     expect(sensitiveFacts.collisionLabels).toEqual(["claude-pr-steward-v1", "claude-ship-active"]);
+
+    // S2: Renames evaluate BOTH endpoints while counting as 1 file and 1 line-total entry
+    const protectedRenameFacts = buildApprovalFacts(
+      makePr({
+        changedFiles: [
+          {
+            path: "docs/guide.md",
+            previousPath: ".github/workflows/ci.yml",
+            additions: 2,
+            deletions: 1,
+          },
+        ],
+      }),
+      [],
+    );
+    expect(protectedRenameFacts.totalChangedFiles).toBe(1);
+    expect(protectedRenameFacts.totalChangedLines).toBe(3);
+    expect(protectedRenameFacts.changedPaths).toEqual(["docs/guide.md", ".github/workflows/ci.yml"]);
+    expect(protectedRenameFacts.touchedNeverEditPaths).toEqual([".github/workflows/ci.yml"]);
+    expect(evaluateDeterministicWhen({ all_paths_match: ["docs/**"] }, protectedRenameFacts).matched).toBe(false);
+    expect(evaluateDeterministicWhen({ no_path_matches: [".github/**"] }, protectedRenameFacts).matched).toBe(false);
+    expect(evaluateDeterministicWhen({ no_never_edit_paths: true }, protectedRenameFacts).matched).toBe(false);
+
+    const pureDocsRenameFacts = buildApprovalFacts(
+      makePr({
+        changedFiles: [{ path: "docs/new.md", previousPath: "docs/old.md", additions: 1, deletions: 1 }],
+      }),
+      [],
+    );
+    expect(pureDocsRenameFacts.totalChangedFiles).toBe(1);
+    expect(pureDocsRenameFacts.totalChangedLines).toBe(2);
+    expect(
+      evaluateDeterministicWhen({ all_paths_match: ["docs/**"], max_changed_files: 1 }, pureDocsRenameFacts),
+    ).toEqual({ matched: true, failedReasons: [] });
 
     // Negative or non-safe-integer line counts fail closed to Infinity
     for (const badDiff of [
@@ -239,8 +290,16 @@ describe("approval facts builder & deterministic predicate evaluator (PR 5B-1)",
     expect(multiFail.matched).toBe(false);
     expect(multiFail.failedReasons.length).toBe(13);
 
-    // `no_path_matches` also fails closed on unsafe paths (traversal or invisible chars)
-    for (const unsafePath of ["../secret.txt", "/etc/passwd", "docs/a\u200b.md"]) {
+    // `no_path_matches` also fails closed on backslashes (S1), raw `..`/surrogates/invisibles (S3), Unicode `?` (S4), and budget-exceeded patterns (S5)
+    for (const unsafePath of [
+      "../secret.txt",
+      "docs/../notes.md",
+      "/etc/passwd",
+      "docs\\guide.md",
+      "docs/a\u200b.md",
+      "docs/\ud800.md",
+      "docs/\udc00.md",
+    ]) {
       const unsafeFacts = buildApprovalFacts(
         makePr({ changedFiles: [{ path: unsafePath, additions: 1, deletions: 0 }] }),
         [],
@@ -250,7 +309,33 @@ describe("approval facts builder & deterministic predicate evaluator (PR 5B-1)",
       expect(res.failedReasons[0]).toContain("no_path_matches");
     }
 
-    // `no_never_edit_paths` fails when protected paths were modified
+    expect(
+      evaluateDeterministicWhen(
+        { no_path_matches: ["docs/?.md"] },
+        buildApprovalFacts(makePr({ changedFiles: [{ path: "docs/🌿.md", additions: 1, deletions: 0 }] }), []),
+      ).matched,
+    ).toBe(false);
+
+    expect(
+      evaluateDeterministicWhen(
+        { no_path_matches: ["**/".repeat(400) + "x"] },
+        buildApprovalFacts(makePr({ changedFiles: [{ path: "a/".repeat(400) + "x", additions: 1, deletions: 0 }] }), []),
+      ).matched,
+    ).toBe(false);
+
+    // Backslash path rejected on positive predicate too (S1)
+    expect(
+      evaluateDeterministicWhen(
+        { all_paths_match: ["docs/*.md"] },
+        buildApprovalFacts(makePr({ changedFiles: [{ path: "docs\\guide.md", additions: 1, deletions: 0 }] }), []),
+      ).matched,
+    ).toBe(false);
+
+    // S6: `no_never_edit_paths` compares actual boolean strictly (`false` requires protected path touched; `true` forbids it)
+    const docsOnlyFacts = buildApprovalFacts(
+      makePr({ changedFiles: [{ path: "docs/guide.md", additions: 1, deletions: 0 }] }),
+      [],
+    );
     const envFacts = buildApprovalFacts(
       makePr({ changedFiles: [{ path: ".env.local", additions: 1, deletions: 0 }] }),
       [],
@@ -258,6 +343,14 @@ describe("approval facts builder & deterministic predicate evaluator (PR 5B-1)",
     expect(evaluateDeterministicWhen({ no_never_edit_paths: true }, envFacts)).toEqual({
       matched: false,
       failedReasons: ["no_never_edit_paths: protected/secret files touched (.env.local)"],
+    });
+    expect(evaluateDeterministicWhen({ no_never_edit_paths: false }, docsOnlyFacts)).toEqual({
+      matched: false,
+      failedReasons: ["no_never_edit_paths: expected protected/secret file(s) to be touched, got none"],
+    });
+    expect(evaluateDeterministicWhen({ no_never_edit_paths: false }, envFacts)).toEqual({
+      matched: true,
+      failedReasons: [],
     });
   });
 });

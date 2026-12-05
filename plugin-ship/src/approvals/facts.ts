@@ -1,4 +1,3 @@
-import { posix } from "node:path";
 import {
   evaluateEffectiveGateStatus,
   type GateCheckRun,
@@ -9,9 +8,13 @@ import { isNeverEditPath, isSecretFilename } from "../safety/never-edit.js";
 import { findCollisionLabels } from "../steward/state-machine.js";
 import type { ApprovalWhen } from "./parser.js";
 
+/** Maximum aggregate state evaluations permitted per `matchGlobPath` call before failing closed. */
+export const MAX_GLOB_WORK_STEPS = 100_000;
+
 /** Changed file metadata supplied for deterministic approval rule evaluation. */
 export interface ApprovalChangedFile {
   path: string;
+  previousPath?: string | null;
   additions: number;
   deletions: number;
 }
@@ -56,48 +59,78 @@ export interface ApprovalFacts {
 const CTRL_RE = /[\x00-\x1F\x7F-\x9F\u2028\u2029]/u;
 const GIT_SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/iu;
 
+function hasLoneSurrogate(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      if (next < 0xdc00 || next > 0xdfff) {
+        return true;
+      }
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function normalizeSafeRelativePosixPath(raw: string): string | null {
-  if (typeof raw !== "string" || raw.length === 0 || CTRL_RE.test(raw)) {
-    return null;
-  }
-  if (stripInvisible(raw) !== raw) {
-    return null;
-  }
-  const slashed = raw.replace(/\\/gu, "/");
-  if (slashed.startsWith("/")) {
-    return null;
-  }
-  const normalized = posix.normalize(slashed);
   if (
-    normalized === "" ||
-    normalized === "." ||
-    normalized === ".." ||
-    normalized.startsWith("../") ||
-    normalized.startsWith("/")
+    typeof raw !== "string" ||
+    raw.length === 0 ||
+    hasLoneSurrogate(raw) ||
+    CTRL_RE.test(raw) ||
+    stripInvisible(raw) !== raw
   ) {
     return null;
   }
-  const clean =
-    normalized.endsWith("/") && normalized.length > 1
-      ? normalized.slice(0, -1)
-      : normalized;
-  const segments = clean.split("/");
-  if (segments.some((s) => s === "" || s === "." || s === "..")) {
+  if (raw.includes("\\") || raw.startsWith("/") || raw.endsWith("/")) {
     return null;
   }
-  return clean;
+  const withoutDotPrefix = raw.replace(/^(?:\.\/)+/u, "");
+  if (withoutDotPrefix.length === 0) {
+    return null;
+  }
+  const rawSegments = withoutDotPrefix.split("/");
+  if (rawSegments.some((s) => s === "" || s === "." || s === "..")) {
+    return null;
+  }
+  return rawSegments.join("/");
 }
 
-function matchSingleSegment(pattern: string, segment: string): boolean {
-  // Iterative DP wildcard matcher (* matches 0+ chars, ? matches 1 char) — linear-time, no ReDoS.
-  const m = pattern.length;
-  const n = segment.length;
+function matchSingleSegment(
+  pattern: string,
+  segment: string,
+  budget: { remaining: number },
+): "match" | "no_match" | "budget_exceeded" {
+  if (
+    pattern.length > 0 &&
+    segment.length > 0 &&
+    Math.ceil(pattern.length / 2) * Math.ceil(segment.length / 2) > budget.remaining
+  ) {
+    budget.remaining = -1;
+    return "budget_exceeded";
+  }
+
+  // Iterative DP wildcard matcher over Unicode code points (* matches 0+ code points, ? matches 1 code point).
+  const p = Array.from(pattern);
+  const s = Array.from(segment);
+  const m = p.length;
+  const n = s.length;
+  const cost = m * n;
+  if (cost > budget.remaining) {
+    budget.remaining = -1;
+    return "budget_exceeded";
+  }
+  budget.remaining -= cost;
+
   let prev = new Array<boolean>(n + 1).fill(false);
   let curr = new Array<boolean>(n + 1).fill(false);
   prev[0] = true;
 
   for (let i = 1; i <= m; i++) {
-    const pch = pattern[i - 1]!;
+    const pch = p[i - 1]!;
     curr.fill(false);
     if (pch === "*") {
       curr[0] = prev[0]!;
@@ -106,7 +139,7 @@ function matchSingleSegment(pattern: string, segment: string): boolean {
       }
     } else {
       for (let j = 1; j <= n; j++) {
-        if (pch === "?" || pch === segment[j - 1]!) {
+        if (pch === "?" || pch === s[j - 1]!) {
           curr[j] = prev[j - 1]!;
         }
       }
@@ -115,22 +148,26 @@ function matchSingleSegment(pattern: string, segment: string): boolean {
     prev = curr;
     curr = tmp;
   }
-  return prev[n]!;
+  return prev[n]! ? "match" : "no_match";
 }
 
-/**
- * Deterministic, ReDoS-safe, case-sensitive POSIX glob matcher supporting `**`, `*`, and `?`.
- * Rejects control characters, invisible characters, absolute paths, and `..` path traversals.
- */
-export function matchGlobPath(globPattern: string, filePath: string): boolean {
+function evaluateGlobMatch(
+  globPattern: string,
+  filePath: string,
+): "match" | "no_match" | "invalid_or_budget" {
   const normPattern = normalizeSafeRelativePosixPath(globPattern);
   const normPath = normalizeSafeRelativePosixPath(filePath);
-  if (normPattern === null || normPath === null) return false;
+  if (normPattern === null || normPath === null) return "invalid_or_budget";
 
   const pSegs = normPattern.split("/");
   const fSegs = normPath.split("/");
   const m = pSegs.length;
   const n = fSegs.length;
+  const budget = { remaining: MAX_GLOB_WORK_STEPS };
+  if (m * n > budget.remaining) {
+    return "invalid_or_budget";
+  }
+  budget.remaining -= m * n;
 
   let prev = new Array<boolean>(n + 1).fill(false);
   let curr = new Array<boolean>(n + 1).fill(false);
@@ -146,16 +183,26 @@ export function matchGlobPath(globPattern: string, filePath: string): boolean {
       }
     } else {
       for (let j = 1; j <= n; j++) {
-        if (prev[j - 1]! && matchSingleSegment(pat, fSegs[j - 1]!)) {
-          curr[j] = true;
-        }
+        if (!prev[j - 1]!) continue;
+        const segRes = matchSingleSegment(pat, fSegs[j - 1]!, budget);
+        if (segRes === "budget_exceeded") return "invalid_or_budget";
+        if (segRes === "match") curr[j] = true;
       }
     }
     const tmp = prev;
     prev = curr;
     curr = tmp;
   }
-  return prev[n]!;
+  return prev[n]! ? "match" : "no_match";
+}
+
+/**
+ * Deterministic, ReDoS-safe, case-sensitive POSIX glob matcher over Unicode code points (`**`, `*`, `?`),
+ * running in bounded `O(|pattern| × |path|)` product-time with a fail-closed `MAX_GLOB_WORK_STEPS` limit.
+ * Rejects backslashes, control characters, lone UTF-16 surrogates, invisible characters, absolute paths, and `..` segments.
+ */
+export function matchGlobPath(globPattern: string, filePath: string): boolean {
+  return evaluateGlobMatch(globPattern, filePath) === "match";
 }
 
 function bindProvenanceReceipt(
@@ -200,7 +247,14 @@ export function buildApprovalFacts(
     hasCloudroomBootstrap?: boolean;
   } = {},
 ): ApprovalFacts {
-  const changedPaths = pr.changedFiles.map((f) => f.path);
+  const changedPathsSet = new Set<string>();
+  for (const file of pr.changedFiles) {
+    changedPathsSet.add(file.path);
+    if (typeof file.previousPath === "string" && file.previousPath.length > 0) {
+      changedPathsSet.add(file.previousPath);
+    }
+  }
+  const changedPaths = [...changedPathsSet];
 
   let totalChangedLines = 0;
   for (const file of pr.changedFiles) {
@@ -237,7 +291,7 @@ export function buildApprovalFacts(
 
   return {
     changedPaths,
-    totalChangedFiles: changedPaths.length,
+    totalChangedFiles: pr.changedFiles.length,
     totalChangedLines,
     baseBranch: pr.baseBranch,
     authorLogin: pr.authorLogin,
@@ -292,7 +346,7 @@ export function evaluateDeterministicWhen(
     const blockedOrUnsafe = facts.changedPaths.filter(
       (file) =>
         normalizeSafeRelativePosixPath(file) === null ||
-        when.no_path_matches!.some((pat) => matchGlobPath(pat, file)),
+        when.no_path_matches!.some((pat) => evaluateGlobMatch(pat, file) !== "no_match"),
     );
     if (blockedOrUnsafe.length > 0) {
       failedReasons.push(
@@ -386,10 +440,15 @@ export function evaluateDeterministicWhen(
     }
   }
 
-  if (when.no_never_edit_paths && facts.touchedNeverEditPaths.length > 0) {
-    failedReasons.push(
-      `no_never_edit_paths: protected/secret files touched (${facts.touchedNeverEditPaths.slice(0, 3).join(", ")})`,
-    );
+  if (when.no_never_edit_paths !== undefined) {
+    const hasNoNeverEditPaths = facts.touchedNeverEditPaths.length === 0;
+    if (hasNoNeverEditPaths !== when.no_never_edit_paths) {
+      failedReasons.push(
+        when.no_never_edit_paths
+          ? `no_never_edit_paths: protected/secret files touched (${facts.touchedNeverEditPaths.slice(0, 3).join(", ")})`
+          : "no_never_edit_paths: expected protected/secret file(s) to be touched, got none",
+      );
+    }
   }
 
   return {
