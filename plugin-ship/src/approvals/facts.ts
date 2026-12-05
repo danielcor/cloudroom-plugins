@@ -10,6 +10,8 @@ import type { ApprovalWhen } from "./parser.js";
 
 /** Maximum aggregate state evaluations permitted per `matchGlobPath` call before failing closed. */
 export const MAX_GLOB_WORK_STEPS = 100_000;
+/** Maximum cumulative glob work budget shared across all path predicates in one `evaluateDeterministicWhen` call. */
+export const MAX_RULE_GLOB_WORK_STEPS = 250_000;
 
 /** Changed file metadata supplied for deterministic approval rule evaluation. */
 export interface ApprovalChangedFile {
@@ -154,20 +156,36 @@ function matchSingleSegment(
 function evaluateGlobMatch(
   globPattern: string,
   filePath: string,
-): "match" | "no_match" | "invalid_or_budget" {
+  sharedBudget?: { remaining: number },
+): "match" | "no_match" | "invalid" | "budget_exceeded" {
+  if (sharedBudget !== undefined) {
+    if (sharedBudget.remaining <= 0) {
+      return "budget_exceeded";
+    }
+    sharedBudget.remaining -= 1;
+  }
+
   const normPattern = normalizeSafeRelativePosixPath(globPattern);
   const normPath = normalizeSafeRelativePosixPath(filePath);
-  if (normPattern === null || normPath === null) return "invalid_or_budget";
+  if (normPattern === null || normPath === null) return "invalid";
 
   const pSegs = normPattern.split("/");
   const fSegs = normPath.split("/");
   const m = pSegs.length;
   const n = fSegs.length;
-  const budget = { remaining: MAX_GLOB_WORK_STEPS };
-  if (m * n > budget.remaining) {
-    return "invalid_or_budget";
+  const callLimit =
+    sharedBudget !== undefined
+      ? Math.min(MAX_GLOB_WORK_STEPS, sharedBudget.remaining)
+      : MAX_GLOB_WORK_STEPS;
+  const callBudget = { remaining: callLimit };
+
+  if (m * n > callBudget.remaining) {
+    if (sharedBudget !== undefined) {
+      sharedBudget.remaining = Math.max(0, sharedBudget.remaining - callLimit);
+    }
+    return "budget_exceeded";
   }
-  budget.remaining -= m * n;
+  callBudget.remaining -= m * n;
 
   let prev = new Array<boolean>(n + 1).fill(false);
   let curr = new Array<boolean>(n + 1).fill(false);
@@ -184,14 +202,24 @@ function evaluateGlobMatch(
     } else {
       for (let j = 1; j <= n; j++) {
         if (!prev[j - 1]!) continue;
-        const segRes = matchSingleSegment(pat, fSegs[j - 1]!, budget);
-        if (segRes === "budget_exceeded") return "invalid_or_budget";
+        const segRes = matchSingleSegment(pat, fSegs[j - 1]!, callBudget);
+        if (segRes === "budget_exceeded") {
+          if (sharedBudget !== undefined) {
+            sharedBudget.remaining = Math.max(0, sharedBudget.remaining - callLimit);
+          }
+          return "budget_exceeded";
+        }
         if (segRes === "match") curr[j] = true;
       }
     }
     const tmp = prev;
     prev = curr;
     curr = tmp;
+  }
+
+  if (sharedBudget !== undefined) {
+    const spent = callLimit - callBudget.remaining;
+    sharedBudget.remaining = Math.max(0, sharedBudget.remaining - spent);
   }
   return prev[n]! ? "match" : "no_match";
 }
@@ -250,8 +278,8 @@ export function buildApprovalFacts(
   const changedPathsSet = new Set<string>();
   for (const file of pr.changedFiles) {
     changedPathsSet.add(file.path);
-    if (typeof file.previousPath === "string" && file.previousPath.length > 0) {
-      changedPathsSet.add(file.previousPath);
+    if (file.previousPath !== undefined && file.previousPath !== null) {
+      changedPathsSet.add(typeof file.previousPath === "string" ? file.previousPath : "");
     }
   }
   const changedPaths = [...changedPathsSet];
@@ -311,6 +339,10 @@ export function buildApprovalFacts(
   };
 }
 
+function formatPathLabel(file: string): string {
+  return file.length > 0 ? file : "(empty path)";
+}
+
 /**
  * Evaluate free deterministic `when` conditions; any unmet condition returns `matched: false`.
  */
@@ -319,36 +351,88 @@ export function evaluateDeterministicWhen(
   facts: ApprovalFacts,
 ): { matched: boolean; failedReasons: string[] } {
   const failedReasons: string[] = [];
+  const globBudget = { remaining: MAX_RULE_GLOB_WORK_STEPS };
 
   if (when.all_paths_match) {
     if (facts.changedPaths.length === 0) {
       failedReasons.push("all_paths_match: PR has no changed file paths");
     } else {
-      const nonMatching = facts.changedPaths.filter(
-        (file) => !when.all_paths_match!.some((pat) => matchGlobPath(pat, file)),
-      );
-      if (nonMatching.length > 0) {
+      const nonMatching: string[] = [];
+      let budgetExceeded = false;
+      for (const file of facts.changedPaths) {
+        let matchedFile = false;
+        for (const pat of when.all_paths_match) {
+          const res = evaluateGlobMatch(pat, file, globBudget);
+          if (res === "budget_exceeded") {
+            budgetExceeded = true;
+            break;
+          }
+          if (res === "match") {
+            matchedFile = true;
+            break;
+          }
+        }
+        if (budgetExceeded) break;
+        if (!matchedFile) {
+          nonMatching.push(formatPathLabel(file));
+        }
+      }
+      if (budgetExceeded) {
+        failedReasons.push("all_paths_match: glob evaluation work budget exceeded");
+      } else if (nonMatching.length > 0) {
         failedReasons.push(`all_paths_match: ${nonMatching.slice(0, 3).join(", ")} outside allowed globs`);
       }
     }
   }
 
   if (when.any_path_matches) {
-    const anyHit = facts.changedPaths.some((file) =>
-      when.any_path_matches!.some((pat) => matchGlobPath(pat, file)),
-    );
-    if (!anyHit) {
+    let anyHit = false;
+    let budgetExceeded = false;
+    for (const file of facts.changedPaths) {
+      for (const pat of when.any_path_matches) {
+        const res = evaluateGlobMatch(pat, file, globBudget);
+        if (res === "budget_exceeded") {
+          budgetExceeded = true;
+          break;
+        }
+        if (res === "match") {
+          anyHit = true;
+          break;
+        }
+      }
+      if (budgetExceeded || anyHit) break;
+    }
+    if (budgetExceeded) {
+      failedReasons.push("any_path_matches: glob evaluation work budget exceeded");
+    } else if (!anyHit) {
       failedReasons.push("any_path_matches: no changed file matched");
     }
   }
 
   if (when.no_path_matches) {
-    const blockedOrUnsafe = facts.changedPaths.filter(
-      (file) =>
-        normalizeSafeRelativePosixPath(file) === null ||
-        when.no_path_matches!.some((pat) => evaluateGlobMatch(pat, file) !== "no_match"),
-    );
-    if (blockedOrUnsafe.length > 0) {
+    const blockedOrUnsafe: string[] = [];
+    let budgetExceeded = false;
+    for (const file of facts.changedPaths) {
+      if (normalizeSafeRelativePosixPath(file) === null) {
+        blockedOrUnsafe.push(formatPathLabel(file));
+        continue;
+      }
+      for (const pat of when.no_path_matches) {
+        const res = evaluateGlobMatch(pat, file, globBudget);
+        if (res === "budget_exceeded") {
+          budgetExceeded = true;
+          break;
+        }
+        if (res === "match" || res === "invalid") {
+          blockedOrUnsafe.push(formatPathLabel(file));
+          break;
+        }
+      }
+      if (budgetExceeded) break;
+    }
+    if (budgetExceeded) {
+      failedReasons.push("no_path_matches: glob evaluation work budget exceeded");
+    } else if (blockedOrUnsafe.length > 0) {
       failedReasons.push(
         `no_path_matches: excluded or unsafe file(s) touched (${blockedOrUnsafe.slice(0, 3).join(", ")})`,
       );

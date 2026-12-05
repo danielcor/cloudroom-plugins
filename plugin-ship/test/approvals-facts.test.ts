@@ -2,11 +2,13 @@ import { describe, expect, it } from "vitest";
 import type { GateCheckRun, ParsedGateReceipt } from "../src/gates/container-gates.js";
 import {
   MAX_GLOB_WORK_STEPS,
+  MAX_RULE_GLOB_WORK_STEPS,
   buildApprovalFacts,
   evaluateDeterministicWhen,
   matchGlobPath,
   type ApprovalPrInfo,
 } from "../src/approvals/facts.js";
+import { parseApprovalsPolicy } from "../src/approvals/parser.js";
 
 const HEAD_SHA = "a".repeat(40);
 const OTHER_SHA = "b".repeat(40);
@@ -204,6 +206,33 @@ describe("approval facts builder & deterministic predicate evaluator (PR 5B-1)",
       evaluateDeterministicWhen({ all_paths_match: ["docs/**"], max_changed_files: 1 }, pureDocsRenameFacts),
     ).toEqual({ matched: true, failedReasons: [] });
 
+    // S8: Explicit empty string `previousPath: ""` is malformed and fails closed (`null` / omitted remain absent)
+    const emptyPreviousFacts = buildApprovalFacts(
+      makePr({
+        changedFiles: [{ path: "docs/guide.md", previousPath: "", additions: 1, deletions: 0 }],
+      }),
+      [],
+    );
+    expect(emptyPreviousFacts.totalChangedFiles).toBe(1);
+    expect(emptyPreviousFacts.changedPaths).toEqual(["docs/guide.md", ""]);
+    expect(evaluateDeterministicWhen({ all_paths_match: ["docs/**"] }, emptyPreviousFacts)).toEqual({
+      matched: false,
+      failedReasons: ["all_paths_match: (empty path) outside allowed globs"],
+    });
+    expect(evaluateDeterministicWhen({ no_path_matches: ["src/**"] }, emptyPreviousFacts)).toEqual({
+      matched: false,
+      failedReasons: ["no_path_matches: excluded or unsafe file(s) touched ((empty path))"],
+    });
+    const nullPreviousFacts = buildApprovalFacts(
+      makePr({
+        changedFiles: [{ path: "docs/guide.md", previousPath: null, additions: 1, deletions: 0 }],
+      }),
+      [],
+    );
+    expect(
+      evaluateDeterministicWhen({ all_paths_match: ["docs/**"], no_path_matches: ["src/**"] }, nullPreviousFacts),
+    ).toEqual({ matched: true, failedReasons: [] });
+
     // Negative or non-safe-integer line counts fail closed to Infinity
     for (const badDiff of [
       { path: "docs/a.md", additions: -1, deletions: 0 },
@@ -351,6 +380,49 @@ describe("approval facts builder & deterministic predicate evaluator (PR 5B-1)",
     expect(evaluateDeterministicWhen({ no_never_edit_paths: false }, envFacts)).toEqual({
       matched: true,
       failedReasons: [],
+    });
+
+    // S7: Cumulative shared rule glob budget fails closed on 1,000-file × 100-glob parser-validated rule
+    expect(MAX_RULE_GLOB_WORK_STEPS).toBe(250_000);
+    const exclusionGlobs = Array.from({ length: 100 }, (_, i) => `pkg-${i}/**/item-*-*.ts`);
+    const policyYaml = [
+      "version: 1",
+      "default_action: comment",
+      "rules:",
+      "  - id: cumul-budget",
+      "    when:",
+      "      no_path_matches:",
+      ...exclusionGlobs.map((g) => `        - "${g}"`),
+      "    action: approve",
+      "    seats: 0",
+    ].join("\n");
+    const parsedPolicy = parseApprovalsPolicy(policyYaml);
+    const parsedGlobs = parsedPolicy.rules[0]!.when.no_path_matches!;
+    expect(parsedGlobs).toHaveLength(100);
+
+    const manyFiles = Array.from({ length: 1000 }, (_, j) => ({
+      path: `src/dir/file-${j}-padding-segment.ts`,
+      additions: 1,
+      deletions: 0,
+    }));
+    const largePrFacts = buildApprovalFacts(makePr({ changedFiles: manyFiles }), []);
+
+    const noPathBudgetRes = evaluateDeterministicWhen({ no_path_matches: parsedGlobs }, largePrFacts);
+    expect(noPathBudgetRes).toEqual({
+      matched: false,
+      failedReasons: ["no_path_matches: glob evaluation work budget exceeded"],
+    });
+
+    const allPathBudgetRes = evaluateDeterministicWhen({ all_paths_match: parsedGlobs }, largePrFacts);
+    expect(allPathBudgetRes).toEqual({
+      matched: false,
+      failedReasons: ["all_paths_match: glob evaluation work budget exceeded"],
+    });
+
+    const anyPathBudgetRes = evaluateDeterministicWhen({ any_path_matches: parsedGlobs }, largePrFacts);
+    expect(anyPathBudgetRes).toEqual({
+      matched: false,
+      failedReasons: ["any_path_matches: glob evaluation work budget exceeded"],
     });
   });
 });
