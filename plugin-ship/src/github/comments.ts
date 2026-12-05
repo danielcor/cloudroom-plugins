@@ -198,7 +198,7 @@ export function stripBlockquotes(body: string): string {
   return kept.join("\n").replace(/\n{3,}/gu, "\n\n").trim();
 }
 
-const LEADING_SHIP_MARKER_RE = /^(<!-- cloudroom-ship(?: reviewed=(?:[0-9a-f]{40}|[0-9a-f]{64}))? -->(?:\r?\n|$))/u;
+export const LEADING_SHIP_MARKER_RE = /^(<!-- cloudroom-ship(?: reviewed=(?:[0-9a-f]{40}|[0-9a-f]{64}))? -->(?:\r?\n|$))/u;
 
 /**
  * Strip invisible/bidi characters and non-marker HTML comments (which hide prompt injections
@@ -317,6 +317,7 @@ export interface TrustedPrComment {
   mayHide: boolean;
   truncated: boolean;
   trustReason: "author" | "trusted_bot" | "collaborator";
+  hasLeadingShipMarker?: boolean;
 }
 
 export interface FilteredPrDiscussion {
@@ -437,6 +438,7 @@ export function filterTrustedPrComments(input: FilterCommentsInput): FilteredPrD
     }
 
     const sanitized = sanitizeHiddenMarkup(raw.body ?? "");
+    const hasLeadingShipMarker = LEADING_SHIP_MARKER_RE.test(sanitized.text);
     const stripped = stripBlockquotes(sanitized.text);
     const bounded = truncateUtf8(stripped, MAX_COMMENT_BYTES);
 
@@ -480,6 +482,7 @@ export function filterTrustedPrComments(input: FilterCommentsInput): FilteredPrD
         mayHide: sanitized.mayHide,
         truncated: squeezed.truncated,
         trustReason,
+        hasLeadingShipMarker,
       });
       continue;
     }
@@ -502,6 +505,7 @@ export function filterTrustedPrComments(input: FilterCommentsInput): FilteredPrD
       mayHide: sanitized.mayHide,
       truncated: bounded.truncated,
       trustReason,
+      hasLeadingShipMarker,
     });
   }
 
