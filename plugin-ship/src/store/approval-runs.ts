@@ -494,8 +494,7 @@ function parseStrictClassifierCacheJson(
       return null;
     }
     entries.push(entry);
-    const canonicalKey = GIT_OID_RE.test(key) ? entry.classifierSha : key;
-    canonical[canonicalKey] = entry;
+    canonical[key] = entry;
   }
 
   return { json: JSON.stringify(canonical), entries };

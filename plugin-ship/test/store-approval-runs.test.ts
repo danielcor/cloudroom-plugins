@@ -13,6 +13,7 @@ const SHA256_A = "c".repeat(64);
 const SHA256_B = "d".repeat(64);
 const CLS_SHA_A = "1".repeat(40);
 const CLS_SHA_B = "2".repeat(64);
+const CLS_SHA_HEX = "ab".repeat(20);
 
 const CORRUPT_VERDICT_JSON = JSON.stringify({
   verdict: "request_changes",
@@ -122,7 +123,7 @@ describe("ApprovalRunStore", () => {
     const db = createDb();
     const store = new ApprovalRunStore(db);
 
-    const cacheEntry = makeCacheEntry({ classifierSha: CLS_SHA_B });
+    const cacheEntry = makeCacheEntry({ classifierSha: CLS_SHA_HEX });
     const minimalInserted = store.insertApprovalRun({
       id: "apr_min",
       repo: "  ACME/Demo.Repo  ",
@@ -150,8 +151,11 @@ describe("ApprovalRunStore", () => {
     expect(store.getApprovalRun("apr_min")).toEqual(minimalInserted);
     expect(store.getApprovalRun("missing_id")).toBeNull();
 
-    const cacheJson = JSON.stringify({ [CLS_SHA_B.toUpperCase()]: cacheEntry });
-    const canonicalCacheJson = JSON.stringify({ [CLS_SHA_B]: cacheEntry });
+    const upperHexKey = CLS_SHA_HEX.toUpperCase();
+    const cacheJson = JSON.stringify({
+      [upperHexKey]: makeCacheEntry({ classifierSha: upperHexKey }),
+    });
+    const canonicalCacheJson = JSON.stringify({ [upperHexKey]: cacheEntry });
     const fullInserted = store.insertApprovalRun(
       makeRunInput({
         id: "apr_full",
@@ -181,6 +185,13 @@ describe("ApprovalRunStore", () => {
       createdAt: 200,
     });
     expect(store.getApprovalRun("apr_full")).toEqual(fullInserted);
+    expect(JSON.parse(fullInserted.classifierCacheJson)[upperHexKey]).toEqual(cacheEntry);
+    expect(store.getCachedClassifierResult("owner/k", 9, SHA256_B, upperHexKey)).toEqual(
+      cacheEntry,
+    );
+    expect(store.getCachedClassifierResult("owner/k", 9, SHA256_B, CLS_SHA_HEX)).toEqual(
+      cacheEntry,
+    );
 
     // Default createdAt when omitted
     const defaulted = store.insertApprovalRun({
@@ -884,17 +895,24 @@ describe("ApprovalRunStore", () => {
       ),
     ).toThrow();
 
-    // Whitespace-padded valid JSON is canonicalized on insert so JS and SQLite json_extract always see one representation
+    // Whitespace-padded valid JSON is canonicalized on insert while preserving validated cache keys (S2/S5)
+    const upperHexKey = CLS_SHA_HEX.toUpperCase();
+    const expectedCanonicalCache = JSON.stringify({
+      [upperHexKey]: makeCacheEntry({ classifierSha: CLS_SHA_HEX }),
+    });
     const spacedVerdict = '{\n  "verdict": "approve",\n  "requiredSeats": -0\n}';
     const inserted = store.insertApprovalRun(
       makeRunInput({
         id: "apr_canonical_json",
         verdictJson: spacedVerdict,
-        classifierCacheJson: `{\n  "${CLS_SHA_A.toUpperCase()}": ${JSON.stringify(makeCacheEntry())}\n}`,
+        classifierCacheJson: `{\n  "${upperHexKey}": ${JSON.stringify(makeCacheEntry({ classifierSha: upperHexKey }))}\n}`,
       }),
     );
     expect(inserted.verdictJson).toBe('{"verdict":"approve","requiredSeats":0}');
-    expect(inserted.classifierCacheJson).toBe(JSON.stringify({ [CLS_SHA_A]: makeCacheEntry() }));
+    expect(inserted.classifierCacheJson).toBe(expectedCanonicalCache);
+    expect(JSON.parse(inserted.classifierCacheJson)[upperHexKey]).toEqual(
+      makeCacheEntry({ classifierSha: CLS_SHA_HEX }),
+    );
     const dbRaw = db
       .prepare(
         "SELECT verdict_json, json_extract(verdict_json, '$.verdict') AS sql_verdict, classifier_cache_json FROM approval_runs WHERE id = ?",
@@ -906,7 +924,7 @@ describe("ApprovalRunStore", () => {
     };
     expect(dbRaw.verdict_json).toBe('{"verdict":"approve","requiredSeats":0}');
     expect(dbRaw.sql_verdict).toBe("approve");
-    expect(dbRaw.classifier_cache_json).toBe(JSON.stringify({ [CLS_SHA_A]: makeCacheEntry() }));
+    expect(dbRaw.classifier_cache_json).toBe(expectedCanonicalCache);
 
     // Externally injected duplicate-key rows fail closed on read and are skipped for cache lookups
     insertRawRow(db, {
