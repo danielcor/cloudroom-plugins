@@ -545,7 +545,9 @@ export type AuthorAssociation = z.infer<typeof authorAssociationSchema>;
 export const outcomeLabelSchema = z
   .string()
   .refine(
-    (v) => isSafeIdentifier(v, OUTCOME_LABEL_RE),
+    (v) =>
+      isSafeIdentifier(v, OUTCOME_LABEL_RE) &&
+      !RESERVED_IDENTIFIER_NAMES.has(v.toLowerCase()),
     "Invalid outcome label (expected alphanumeric start, 1-64 chars of [A-Za-z0-9_-])",
   );
 

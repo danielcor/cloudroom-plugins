@@ -613,10 +613,11 @@ ${authors.map((a) => `        - ${JSON.stringify(a)}`).join("\n")}
     action: approve
 `);
 
-    expect(withAuthors(["danielcor", "dependabot[bot]", "a"]).rules[0]!.when.authors).toEqual([
+    expect(withAuthors(["danielcor", "dependabot[bot]", "a", "Constructor"]).rules[0]!.when.authors).toEqual([
       "danielcor",
       "dependabot[bot]",
       "a",
+      "Constructor",
     ]);
 
     for (const badAuthor of ["@danielcor", "a b", "-bad", "bad-", "bad_", "foo[bot]bar"]) {
@@ -636,7 +637,16 @@ ${outcomes.map((o) => `  - ${JSON.stringify(o)}`).join("\n")}
       "pass",
       "Needs_Review-2",
     ]);
-    for (const badOutcome of ["needs review", "pass:ok", "pass\nfail", "-fail", "constructor"]) {
+    for (const badOutcome of [
+      "needs review",
+      "pass:ok",
+      "pass\nfail",
+      "-fail",
+      "constructor",
+      "Constructor",
+      "PROTOTYPE",
+      "__PROTO__",
+    ]) {
       expect(() => withOutcomes([badOutcome]), `expected bad outcome rejected: ${badOutcome}`).toThrow();
     }
   });
