@@ -1,7 +1,7 @@
 import { types } from "node:util";
 import { parseRepoSlug } from "../github/repo-slug.js";
 import { stripInvisible } from "../safety/invisible.js";
-import { isSecretFilename } from "../safety/never-edit.js";
+import { isSecretFilename, normalizePathForCheck } from "../safety/never-edit.js";
 import { findSecrets } from "../safety/secrets.js";
 import {
   BINARY_FILE_NOTICE,
@@ -27,6 +27,13 @@ export const MAX_CLASSIFIER_REASON_CHARS = 240;
 /** Maximum reply length accepted by `parseClassifierReply`. */
 export const MAX_CLASSIFIER_REPLY_CHARS = 8_192;
 
+export const WITHHELD_CONFLICTING_PATH_NOTICE =
+  "[FILE CONTENT WITHHELD: file rename metadata conflicts with PR summary]";
+export const INCOMPLETE_DIFF_OLD_UNAVAILABLE_NOTICE =
+  "[FILE DIFF INCOMPLETE: pre-change content unavailable]";
+export const INCOMPLETE_DIFF_NEW_UNAVAILABLE_NOTICE =
+  "[FILE DIFF INCOMPLETE: post-change content unavailable]";
+
 export type ClassifierReplyErrorCode = "empty_output" | "missing_verdict" | "invalid_outcome";
 
 export type ParsedClassifierReply =
@@ -48,9 +55,12 @@ export interface ClassifierPromptPrInfo {
   }[];
 }
 
+export type ClassifierPromptFileChangeType = "added" | "deleted" | "modified" | "renamed";
+
 /** Structured pre/post file contents redacted and diffed into the classifier prompt. */
 export interface ClassifierPromptFileInput {
   path: string;
+  changeType: ClassifierPromptFileChangeType;
   previousPath?: string | null;
   oldContent: string | null;
   newContent: string | null;
@@ -72,10 +82,15 @@ export interface BuildClassifierPromptInput {
   maxDiffBytes?: number;
 }
 
-type DiffOp =
-  | { readonly type: "equal"; readonly oldIdx: number; readonly newIdx: number }
-  | { readonly type: "delete"; readonly oldIdx: number }
-  | { readonly type: "insert"; readonly newIdx: number };
+type DiffRun =
+  | {
+      readonly type: "equal";
+      readonly oldStart: number;
+      readonly newStart: number;
+      readonly count: number;
+    }
+  | { readonly type: "delete"; readonly oldStart: number; readonly count: number }
+  | { readonly type: "insert"; readonly newStart: number; readonly count: number };
 
 const GIT_OID_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/iu;
 const CLASSIFIER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
@@ -86,10 +101,16 @@ const RESERVED_IDENTIFIER_NAMES: ReadonlySet<string> = new Set([
   "constructor",
   "prototype",
 ]);
+const VALID_CHANGE_TYPES: ReadonlySet<string> = new Set([
+  "added",
+  "deleted",
+  "modified",
+  "renamed",
+]);
 
 const REPLY_CTRL_RE = /[\x00-\x09\x0B\x0C\x0E-\x1F\x7F-\x9F\u2028\u2029]/u;
 const MULTILINE_CTRL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/u;
-const DISALLOWED_IGN_RE = /[\p{Default_Ignorable_Code_Point}\p{Cf}]/u;
+const DISALLOWED_IGN_RE = /[\u2800\p{Default_Ignorable_Code_Point}\p{Cf}]/u;
 const NON_ASCII_SPACE_WHITESPACE_RE = /(?! )\p{White_Space}/u;
 const EXTRA_JSON_ESCAPE_RE =
   /[\x7f-\x9f\u180e\u2028\u2029\u2800\p{Default_Ignorable_Code_Point}\p{Cf}]|(?! )\p{White_Space}/gu;
@@ -135,6 +156,7 @@ const CHANGED_FILE_CONSUMED_KEYS: ReadonlySet<string> = new Set([
 ]);
 const PROMPT_FILE_CONSUMED_KEYS: ReadonlySet<string> = new Set([
   "path",
+  "changeType",
   "previousPath",
   "oldContent",
   "newContent",
@@ -142,6 +164,7 @@ const PROMPT_FILE_CONSUMED_KEYS: ReadonlySet<string> = new Set([
 ]);
 const PROMPT_FILE_REQUIRED_KEYS: ReadonlySet<string> = new Set([
   "path",
+  "changeType",
   "oldContent",
   "newContent",
 ]);
@@ -331,7 +354,7 @@ function buildOutcomeMap(allowedOutcomes: readonly string[]): {
     if (
       typeof outcome !== "string" ||
       !OUTCOME_LABEL_RE.test(outcome) ||
-      RESERVED_IDENTIFIER_NAMES.has(outcome)
+      RESERVED_IDENTIFIER_NAMES.has(outcome.toLowerCase())
     ) {
       throw new Error(`Invalid allowed outcome label at index ${i}.`);
     }
@@ -399,19 +422,42 @@ function redactUntrustedMetadataJson(raw: string, isPath: boolean): string {
   return formatUntrustedJsonString(raw);
 }
 
-function splitRedactedLines(text: string): {
-  readonly lines: readonly string[];
-  readonly noTrailingNewline: boolean;
-} {
+/**
+ * Split redacted text into LF lines preserving each line's `\n` terminator so equality checks
+ * distinguish `"line"` (no trailing newline) from `"line\n"`.
+ */
+function splitLinesWithTerminators(text: string): string[] {
   if (text.length === 0) {
-    return { lines: [], noTrailingNewline: false };
+    return [];
   }
-  const hasTrailingNewline = text.endsWith("\n");
-  const body = hasTrailingNewline ? text.slice(0, -1) : text;
-  return {
-    lines: body.split("\n"),
-    noTrailingNewline: !hasTrailingNewline,
-  };
+  const hasTrailingLf = text.endsWith("\n");
+  const raw = (hasTrailingLf ? text.slice(0, -1) : text).split("\n");
+  const last = raw.length - 1;
+  const out = new Array<string>(raw.length);
+  for (let i = 0; i < raw.length; i++) {
+    out[i] = i < last || hasTrailingLf ? `${raw[i]!}\n` : raw[i]!;
+  }
+  return out;
+}
+
+function escapeDisplayedDiffLine(body: string): string {
+  return body.replace(/[\r\u2028\u2029]/gu, (ch) => {
+    if (ch === "\r") return "\\r";
+    return ch === "\u2028" ? "\\u2028" : "\\u2029";
+  });
+}
+
+function emitFormattedDiffLine(
+  out: string[],
+  prefix: " " | "-" | "+",
+  lineWithTerm: string,
+): void {
+  const hasNl = lineWithTerm.endsWith("\n");
+  const body = hasNl ? lineWithTerm.slice(0, -1) : lineWithTerm;
+  out[out.length] = `${prefix}${escapeDisplayedDiffLine(body)}`;
+  if (!hasNl) {
+    out[out.length] = "\\ No newline at end of file";
+  }
 }
 
 function formatHunkRange(start: number, count: number): string {
@@ -423,48 +469,85 @@ function formatHunkRange(start: number, count: number): string {
 
 function formatSingleSideHunk(
   side: "add" | "delete",
-  lines: readonly string[],
-  noTrailingNewline: boolean,
+  linesWithTerms: readonly string[],
 ): string {
-  if (lines.length === 0) {
+  if (linesWithTerms.length === 0) {
     return "(empty file)";
   }
   const out: string[] = [];
-  if (side === "add") {
-    out[out.length] = `@@ -0,0 +${formatHunkRange(1, lines.length)} @@`;
-  } else {
-    out[out.length] = `@@ -${formatHunkRange(1, lines.length)} +0,0 @@`;
-  }
+  out[0] =
+    side === "add"
+      ? `@@ -0,0 +${formatHunkRange(1, linesWithTerms.length)} @@`
+      : `@@ -${formatHunkRange(1, linesWithTerms.length)} +0,0 @@`;
   const prefix = side === "add" ? "+" : "-";
-  for (let i = 0; i < lines.length; i++) {
-    out[out.length] = `${prefix}${lines[i]!}`;
-  }
-  if (noTrailingNewline) {
-    out[out.length] = "\\ No newline at end of file";
+  for (let i = 0; i < linesWithTerms.length; i++) {
+    emitFormattedDiffLine(out, prefix, linesWithTerms[i]!);
   }
   return out.join("\n");
 }
 
-function computeBoundedMyersOps(
-  midA: readonly string[],
-  midB: readonly string[],
-  prefixLen: number,
-): DiffOp[] {
-  const n = midA.length;
-  const m = midB.length;
-  if (n === 0) {
-    const out = new Array<DiffOp>(m);
-    for (let j = 0; j < m; j++) {
-      out[j] = { type: "insert", newIdx: prefixLen + j };
+function mergeRunInto(runs: DiffRun[], next: DiffRun, coalesceReverse: boolean): void {
+  if (next.count <= 0) {
+    return;
+  }
+  const prev = runs.length > 0 ? runs[runs.length - 1] : undefined;
+  if (prev && prev.type === next.type) {
+    const earlier = coalesceReverse ? next : prev;
+    const later = coalesceReverse ? prev : next;
+    if (
+      earlier.type === "equal" &&
+      later.type === "equal" &&
+      earlier.oldStart + earlier.count === later.oldStart &&
+      earlier.newStart + earlier.count === later.newStart
+    ) {
+      runs[runs.length - 1] = {
+        type: "equal",
+        oldStart: earlier.oldStart,
+        newStart: earlier.newStart,
+        count: earlier.count + later.count,
+      };
+      return;
     }
-    return out;
+    if (
+      earlier.type === "delete" &&
+      later.type === "delete" &&
+      earlier.oldStart + earlier.count === later.oldStart
+    ) {
+      runs[runs.length - 1] = {
+        type: "delete",
+        oldStart: earlier.oldStart,
+        count: earlier.count + later.count,
+      };
+      return;
+    }
+    if (
+      earlier.type === "insert" &&
+      later.type === "insert" &&
+      earlier.newStart + earlier.count === later.newStart
+    ) {
+      runs[runs.length - 1] = {
+        type: "insert",
+        newStart: earlier.newStart,
+        count: earlier.count + later.count,
+      };
+      return;
+    }
+  }
+  runs[runs.length] = next;
+}
+
+function computeBoundedMyersRuns(
+  a: readonly string[],
+  b: readonly string[],
+  prefixLen: number,
+  n: number,
+  m: number,
+): DiffRun[] {
+  if (n === 0) {
+    return m > 0 ? [{ type: "insert", newStart: prefixLen, count: m }] : [];
   }
   if (m === 0) {
-    const out = new Array<DiffOp>(n);
-    for (let i = 0; i < n; i++) {
-      out[i] = { type: "delete", oldIdx: prefixLen + i };
-    }
-    return out;
+    return n > 0 ? [{ type: "delete", oldStart: prefixLen, count: n }] : [];
   }
 
   const maxD = Math.min(MAX_MYERS_D, n + m);
@@ -483,7 +566,7 @@ function computeBoundedMyersOps(
           ? v[offset + k + 1]!
           : v[offset + k - 1]! + 1;
       let y = x - k;
-      while (x < n && y < m && midA[x] === midB[y]) {
+      while (x < n && y < m && a[prefixLen + x] === b[prefixLen + y]) {
         x += 1;
         y += 1;
       }
@@ -499,17 +582,13 @@ function computeBoundedMyersOps(
   }
 
   if (foundD === -1) {
-    const fallback = new Array<DiffOp>(n + m);
-    for (let i = 0; i < n; i++) {
-      fallback[i] = { type: "delete", oldIdx: prefixLen + i };
-    }
-    for (let j = 0; j < m; j++) {
-      fallback[n + j] = { type: "insert", newIdx: prefixLen + j };
-    }
-    return fallback;
+    return [
+      { type: "delete", oldStart: prefixLen, count: n },
+      { type: "insert", newStart: prefixLen, count: m },
+    ];
   }
 
-  const rev: DiffOp[] = [];
+  const rev: DiffRun[] = [];
   let x = n;
   let y = m;
   for (let d = foundD; d > 0; d--) {
@@ -521,161 +600,188 @@ function computeBoundedMyersOps(
         : k - 1;
     const prevX = prevV[offset + prevK]!;
     const prevY = prevX - prevK;
-    while (x > prevX && y > prevY) {
-      x -= 1;
-      y -= 1;
-      rev[rev.length] = { type: "equal", oldIdx: prefixLen + x, newIdx: prefixLen + y };
+    const snakeLen = Math.min(x - prevX, y - prevY);
+    if (snakeLen > 0) {
+      x -= snakeLen;
+      y -= snakeLen;
+      mergeRunInto(
+        rev,
+        { type: "equal", oldStart: prefixLen + x, newStart: prefixLen + y, count: snakeLen },
+        true,
+      );
     }
     if (prevK === k + 1) {
       y -= 1;
-      rev[rev.length] = { type: "insert", newIdx: prefixLen + y };
+      mergeRunInto(rev, { type: "insert", newStart: prefixLen + y, count: 1 }, true);
     } else {
       x -= 1;
-      rev[rev.length] = { type: "delete", oldIdx: prefixLen + x };
+      mergeRunInto(rev, { type: "delete", oldStart: prefixLen + x, count: 1 }, true);
     }
   }
-  while (x > 0 && y > 0) {
-    x -= 1;
-    y -= 1;
-    rev[rev.length] = { type: "equal", oldIdx: prefixLen + x, newIdx: prefixLen + y };
+  if (x > 0) {
+    mergeRunInto(rev, { type: "equal", oldStart: prefixLen, newStart: prefixLen, count: x }, true);
   }
 
-  const ops = new Array<DiffOp>(rev.length);
+  const out = new Array<DiffRun>(rev.length);
   for (let i = 0; i < rev.length; i++) {
-    ops[i] = rev[rev.length - 1 - i]!;
+    out[i] = rev[rev.length - 1 - i]!;
   }
-  return ops;
+  return out;
 }
 
-function formatUnifiedLineDiff(oldText: string, newText: string, contextLines = DEFAULT_CONTEXT_LINES): string {
-  const oldParsed = splitRedactedLines(oldText);
-  const newParsed = splitRedactedLines(newText);
-  const A = oldParsed.lines;
-  const B = newParsed.lines;
+function formatUnifiedLineDiff(
+  oldText: string,
+  newText: string,
+  contextLines = DEFAULT_CONTEXT_LINES,
+): string {
+  const a = splitLinesWithTerminators(oldText);
+  const b = splitLinesWithTerminators(newText);
 
-  const minLen = Math.min(A.length, B.length);
+  const minLen = Math.min(a.length, b.length);
   let prefixLen = 0;
-  while (prefixLen < minLen && A[prefixLen] === B[prefixLen]) {
+  while (prefixLen < minLen && a[prefixLen] === b[prefixLen]) {
     prefixLen += 1;
   }
   let suffixLen = 0;
   while (
     suffixLen < minLen - prefixLen &&
-    A[A.length - 1 - suffixLen] === B[B.length - 1 - suffixLen]
+    a[a.length - 1 - suffixLen] === b[b.length - 1 - suffixLen]
   ) {
     suffixLen += 1;
   }
 
-  const midOps = computeBoundedMyersOps(
-    A.slice(prefixLen, A.length - suffixLen),
-    B.slice(prefixLen, B.length - suffixLen),
-    prefixLen,
-  );
-  let ops = new Array<DiffOp>(prefixLen + midOps.length + suffixLen);
-  for (let i = 0; i < prefixLen; i++) {
-    ops[i] = { type: "equal", oldIdx: i, newIdx: i };
+  const midOldLen = a.length - prefixLen - suffixLen;
+  const midNewLen = b.length - prefixLen - suffixLen;
+  const midRuns = computeBoundedMyersRuns(a, b, prefixLen, midOldLen, midNewLen);
+
+  const allRuns: DiffRun[] = [];
+  if (prefixLen > 0) {
+    mergeRunInto(allRuns, { type: "equal", oldStart: 0, newStart: 0, count: prefixLen }, false);
   }
-  for (let i = 0; i < midOps.length; i++) {
-    ops[prefixLen + i] = midOps[i]!;
+  for (let i = 0; i < midRuns.length; i++) {
+    mergeRunInto(allRuns, midRuns[i]!, false);
   }
-  const oldSufStart = A.length - suffixLen;
-  const newSufStart = B.length - suffixLen;
-  for (let i = 0; i < suffixLen; i++) {
-    ops[prefixLen + midOps.length + i] = {
-      type: "equal",
-      oldIdx: oldSufStart + i,
-      newIdx: newSufStart + i,
-    };
-  }
-  // When trailing-newline state changed on an otherwise identical last line, split that equal op.
-  if (
-    ops.length > 0 &&
-    ops[ops.length - 1]!.type === "equal" &&
-    oldParsed.noTrailingNewline !== newParsed.noTrailingNewline
-  ) {
-    const lastOp = ops[ops.length - 1] as { type: "equal"; oldIdx: number; newIdx: number };
-    const splitOps = new Array<DiffOp>(ops.length + 1);
-    for (let i = 0; i < ops.length - 1; i++) {
-      splitOps[i] = ops[i]!;
-    }
-    splitOps[ops.length - 1] = { type: "delete", oldIdx: lastOp.oldIdx };
-    splitOps[ops.length] = { type: "insert", newIdx: lastOp.newIdx };
-    ops = splitOps;
+  if (suffixLen > 0) {
+    mergeRunInto(
+      allRuns,
+      {
+        type: "equal",
+        oldStart: a.length - suffixLen,
+        newStart: b.length - suffixLen,
+        count: suffixLen,
+      },
+      false,
+    );
   }
 
-  const oldConsumedBefore = new Int32Array(ops.length);
-  const newConsumedBefore = new Int32Array(ops.length);
-  let oc = 0;
-  let nc = 0;
-  for (let i = 0; i < ops.length; i++) {
-    oldConsumedBefore[i] = oc;
-    newConsumedBefore[i] = nc;
-    const t = ops[i]!.type;
-    if (t === "equal" || t === "delete") oc += 1;
-    if (t === "equal" || t === "insert") nc += 1;
-  }
+  const hunks: string[] = [];
+  let inHunk = false;
+  let hunkOldStart0 = 0;
+  let hunkNewStart0 = 0;
+  let hunkOldCount = 0;
+  let hunkNewCount = 0;
+  let hunkLines: string[] = [];
 
-  const ranges: Array<{ start: number; end: number }> = [];
-  let idx = 0;
-  while (idx < ops.length) {
-    if (ops[idx]!.type === "equal") {
-      idx += 1;
-      continue;
+  const flushHunk = (): void => {
+    if (!inHunk) {
+      return;
     }
-    const start = Math.max(0, idx - contextLines);
-    while (idx < ops.length && ops[idx]!.type !== "equal") {
-      idx += 1;
+    const oldStart = hunkOldCount > 0 ? hunkOldStart0 + 1 : hunkOldStart0;
+    const newStart = hunkNewCount > 0 ? hunkNewStart0 + 1 : hunkNewStart0;
+    const header = `@@ -${formatHunkRange(oldStart, hunkOldCount)} +${formatHunkRange(newStart, hunkNewCount)} @@`;
+    const combined = new Array<string>(hunkLines.length + 1);
+    combined[0] = header;
+    for (let i = 0; i < hunkLines.length; i++) {
+      combined[i + 1] = hunkLines[i]!;
     }
-    const end = Math.min(ops.length - 1, idx - 1 + contextLines);
-    const prev = ranges.length > 0 ? ranges[ranges.length - 1]! : undefined;
-    if (prev && start <= prev.end + 1) {
-      prev.end = end;
-    } else {
-      ranges[ranges.length] = { start, end };
-    }
-  }
+    hunks[hunks.length] = combined.join("\n");
+    inHunk = false;
+    hunkLines = [];
+    hunkOldCount = 0;
+    hunkNewCount = 0;
+  };
 
-  const out: string[] = [];
-  for (let r = 0; r < ranges.length; r++) {
-    const { start, end } = ranges[r]!;
-    let oldCount = 0;
-    let newCount = 0;
-    for (let k = start; k <= end; k++) {
-      const t = ops[k]!.type;
-      if (t === "equal" || t === "delete") oldCount += 1;
-      if (t === "equal" || t === "insert") newCount += 1;
-    }
-    const oldStart = oldCount > 0 ? oldConsumedBefore[start]! + 1 : oldConsumedBefore[start]!;
-    const newStart = newCount > 0 ? newConsumedBefore[start]! + 1 : newConsumedBefore[start]!;
-    out[out.length] = `@@ -${formatHunkRange(oldStart, oldCount)} +${formatHunkRange(newStart, newCount)} @@`;
+  let oldCursor = 0;
+  let newCursor = 0;
 
-    for (let k = start; k <= end; k++) {
-      const op = ops[k]!;
-      if (op.type === "equal") {
-        out[out.length] = ` ${A[op.oldIdx]!}`;
-        if (
-          op.oldIdx === A.length - 1 &&
-          op.newIdx === B.length - 1 &&
-          oldParsed.noTrailingNewline &&
-          newParsed.noTrailingNewline
-        ) {
-          out[out.length] = "\\ No newline at end of file";
+  for (let r = 0; r < allRuns.length; r++) {
+    const run = allRuns[r]!;
+    const isLastRun = r === allRuns.length - 1;
+    if (run.type === "equal") {
+      if (!inHunk) {
+        if (!isLastRun) {
+          const ctx = Math.min(run.count, contextLines);
+          const off = run.count - ctx;
+          inHunk = true;
+          hunkOldStart0 = run.oldStart + off;
+          hunkNewStart0 = run.newStart + off;
+          for (let i = 0; i < ctx; i++) {
+            emitFormattedDiffLine(hunkLines, " ", a[run.oldStart + off + i]!);
+          }
+          hunkOldCount = ctx;
+          hunkNewCount = ctx;
         }
-      } else if (op.type === "delete") {
-        out[out.length] = `-${A[op.oldIdx]!}`;
-        if (op.oldIdx === A.length - 1 && oldParsed.noTrailingNewline) {
-          out[out.length] = "\\ No newline at end of file";
+      } else if (isLastRun) {
+        const ctx = Math.min(run.count, contextLines);
+        for (let i = 0; i < ctx; i++) {
+          emitFormattedDiffLine(hunkLines, " ", a[run.oldStart + i]!);
         }
+        hunkOldCount += ctx;
+        hunkNewCount += ctx;
+        flushHunk();
+      } else if (run.count <= 2 * contextLines) {
+        for (let i = 0; i < run.count; i++) {
+          emitFormattedDiffLine(hunkLines, " ", a[run.oldStart + i]!);
+        }
+        hunkOldCount += run.count;
+        hunkNewCount += run.count;
       } else {
-        out[out.length] = `+${B[op.newIdx]!}`;
-        if (op.newIdx === B.length - 1 && newParsed.noTrailingNewline) {
-          out[out.length] = "\\ No newline at end of file";
+        for (let i = 0; i < contextLines; i++) {
+          emitFormattedDiffLine(hunkLines, " ", a[run.oldStart + i]!);
         }
+        hunkOldCount += contextLines;
+        hunkNewCount += contextLines;
+        flushHunk();
+
+        const tailOff = run.count - contextLines;
+        inHunk = true;
+        hunkOldStart0 = run.oldStart + tailOff;
+        hunkNewStart0 = run.newStart + tailOff;
+        for (let i = 0; i < contextLines; i++) {
+          emitFormattedDiffLine(hunkLines, " ", a[run.oldStart + tailOff + i]!);
+        }
+        hunkOldCount = contextLines;
+        hunkNewCount = contextLines;
       }
+      oldCursor += run.count;
+      newCursor += run.count;
+    } else if (run.type === "delete") {
+      if (!inHunk) {
+        inHunk = true;
+        hunkOldStart0 = oldCursor;
+        hunkNewStart0 = newCursor;
+      }
+      for (let i = 0; i < run.count; i++) {
+        emitFormattedDiffLine(hunkLines, "-", a[run.oldStart + i]!);
+      }
+      hunkOldCount += run.count;
+      oldCursor += run.count;
+    } else {
+      if (!inHunk) {
+        inHunk = true;
+        hunkOldStart0 = oldCursor;
+        hunkNewStart0 = newCursor;
+      }
+      for (let i = 0; i < run.count; i++) {
+        emitFormattedDiffLine(hunkLines, "+", b[run.newStart + i]!);
+      }
+      hunkNewCount += run.count;
+      newCursor += run.count;
     }
   }
 
-  return out.join("\n");
+  flushHunk();
+  return hunks.join("\n");
 }
 
 function truncateUtf8Raw(
@@ -752,7 +858,7 @@ function makeSafeBacktickFence(content: string): string {
 /**
  * Parse a strict two-line `VERDICT:` / `REASON:` reply from a diff-only classifier thread
  * (allowing at most one terminal newline), failing closed on preamble, blank lines,
- * whitespace lookalikes, invisible chars, or unlisted outcomes.
+ * whitespace lookalikes, invisible or Braille-blank chars, or unlisted outcomes.
  */
 export function parseClassifierReply(
   text: string,
@@ -850,7 +956,7 @@ export function parseClassifierReply(
   });
 }
 
-function formatOptionalPreviousPath(
+function readOptionalPreviousPath(
   snap: Record<string, unknown>,
   label: string,
 ): string | null {
@@ -863,11 +969,106 @@ function formatOptionalPreviousPath(
   return snap.previousPath;
 }
 
+function addSummaryPrevMapping(
+  map: Map<string, Set<string | null>>,
+  key: string,
+  prevPath: string | null,
+): void {
+  let set = map.get(key);
+  if (!set) {
+    set = new Set<string | null>();
+    map.set(key, set);
+  }
+  set.add(prevPath);
+}
+
+function formatFileHeaderLine(path: string, previousPath: string | null): string {
+  const safePath = redactUntrustedMetadataJson(path, true);
+  return previousPath !== null
+    ? `File: ${safePath} (from ${redactUntrustedMetadataJson(previousPath, true)})`
+    : `File: ${safePath}`;
+}
+
+function reconcileFileWithSummary(
+  path: string,
+  changeType: ClassifierPromptFileChangeType,
+  previousPath: string | null,
+  summaryPrevByExactPath: ReadonlyMap<string, ReadonlySet<string | null>>,
+  summaryPrevByNormPath: ReadonlyMap<string, ReadonlySet<string | null>>,
+  secretRenamedNormPaths: ReadonlySet<string>,
+): {
+  readonly outcome: "ok" | "withheld_secret_file" | "withheld_conflict";
+  readonly effectivePreviousPath: string | null;
+} {
+  const normPath = normalizePathForCheck(path, true);
+  const summaryPrevSet =
+    summaryPrevByExactPath.get(path) ?? summaryPrevByNormPath.get(normPath);
+
+  let effectivePreviousPath = previousPath;
+  if (
+    previousPath === null &&
+    summaryPrevSet &&
+    summaryPrevSet.size === 1
+  ) {
+    const onlySummaryPrev = summaryPrevSet.values().next().value as string | null;
+    if (onlySummaryPrev !== null && changeType === "renamed") {
+      effectivePreviousPath = onlySummaryPrev;
+    }
+  }
+
+  let hasSecretPath =
+    isSecretFilename(path) ||
+    (previousPath !== null && isSecretFilename(previousPath)) ||
+    secretRenamedNormPaths.has(normPath);
+  if (!hasSecretPath && summaryPrevSet) {
+    for (const candidatePrev of summaryPrevSet) {
+      if (candidatePrev !== null && isSecretFilename(candidatePrev)) {
+        hasSecretPath = true;
+        break;
+      }
+    }
+  }
+  if (hasSecretPath) {
+    let secretHeaderPrev = effectivePreviousPath;
+    if (secretHeaderPrev === null && summaryPrevSet && summaryPrevSet.size === 1) {
+      secretHeaderPrev = summaryPrevSet.values().next().value as string | null;
+    }
+    return { outcome: "withheld_secret_file", effectivePreviousPath: secretHeaderPrev };
+  }
+
+  let hasConflict = false;
+  if (summaryPrevSet) {
+    if (summaryPrevSet.size > 1) {
+      hasConflict = true;
+    } else {
+      const onlySummaryPrev = summaryPrevSet.values().next().value as string | null;
+      if (onlySummaryPrev !== null) {
+        if (previousPath !== null && previousPath !== onlySummaryPrev) {
+          hasConflict = true;
+        } else if (changeType !== "renamed") {
+          hasConflict = true;
+        } else {
+          effectivePreviousPath = onlySummaryPrev;
+        }
+      } else if (previousPath !== null || changeType === "renamed") {
+        hasConflict = true;
+      }
+    }
+  }
+  if (changeType === "renamed" && effectivePreviousPath === null) {
+    hasConflict = true;
+  }
+
+  return hasConflict
+    ? { outcome: "withheld_conflict", effectivePreviousPath: previousPath }
+    : { outcome: "ok", effectivePreviousPath };
+}
+
 /**
  * Build a tool-free diff-only prompt for a `.claude/classifiers/<name>/def.yml` check:
- * validates untrusted inputs strictly, redacts complete pre/post file contents via
- * `redactFileContent`, formats bounded unified hunks on the pre-redacted text, truncates
- * by UTF-8 bytes prior to choosing a dynamic backtick fence, and escapes metadata JSON.
+ * reconciles PR changed-file rename summaries before redaction, redacts full file contents via
+ * `redactFileContent`, formats bounded range-based Myers unified diffs with embedded separator
+ * escaping and trailing-newline fidelity, and wraps diffs in dynamic backtick fences.
  */
 export function buildClassifierPrompt(input: BuildClassifierPromptInput): string {
   assertCleanRuntimePrototype();
@@ -888,7 +1089,7 @@ export function buildClassifierPrompt(input: BuildClassifierPromptInput): string
   if (
     typeof classifierSnap.name !== "string" ||
     !CLASSIFIER_NAME_RE.test(classifierSnap.name) ||
-    RESERVED_IDENTIFIER_NAMES.has(classifierSnap.name)
+    RESERVED_IDENTIFIER_NAMES.has(classifierSnap.name.toLowerCase())
   ) {
     throw new Error("Invalid classifier name.");
   }
@@ -899,6 +1100,7 @@ export function buildClassifierPrompt(input: BuildClassifierPromptInput): string
   if (typeof inputSnap.repo !== "string" || !parseRepoSlug(inputSnap.repo)) {
     throw new Error("Invalid repository slug: expected owner/name.");
   }
+  const safeRepo = redactUntrustedMetadataJson(inputSnap.repo, true);
 
   const prSnap = snapshotPlainObject(
     inputSnap.pr,
@@ -931,6 +1133,10 @@ export function buildClassifierPrompt(input: BuildClassifierPromptInput): string
   const displayedCount = Math.min(changedFilesSnap.length, MAX_CLASSIFIER_FILES);
   const extraFilesCount = changedFilesSnap.length - displayedCount;
   const fileLines = new Array<string>(displayedCount + (extraFilesCount > 0 ? 1 : 0));
+  const summaryPrevByExactPath = new Map<string, Set<string | null>>();
+  const summaryPrevByNormPath = new Map<string, Set<string | null>>();
+  const secretRenamedNormPaths = new Set<string>();
+
   for (let i = 0; i < changedFilesSnap.length; i++) {
     const fileSnap = snapshotPlainObject(
       changedFilesSnap[i],
@@ -939,7 +1145,7 @@ export function buildClassifierPrompt(input: BuildClassifierPromptInput): string
       "PR changedFiles entry",
     );
     const path = fileSnap.path;
-    const prevPath = formatOptionalPreviousPath(fileSnap, "PR changedFiles entry");
+    const prevPath = readOptionalPreviousPath(fileSnap, "PR changedFiles entry");
     const additions = fileSnap.additions;
     const deletions = fileSnap.deletions;
     if (typeof path !== "string" || path.length === 0) {
@@ -955,6 +1161,14 @@ export function buildClassifierPrompt(input: BuildClassifierPromptInput): string
     ) {
       throw new Error(`Invalid PR changedFiles line counts at index ${i}.`);
     }
+
+    const normPath = normalizePathForCheck(path, true);
+    addSummaryPrevMapping(summaryPrevByExactPath, path, prevPath);
+    addSummaryPrevMapping(summaryPrevByNormPath, normPath, prevPath);
+    if (prevPath !== null && isSecretFilename(prevPath)) {
+      secretRenamedNormPaths.add(normPath);
+    }
+
     if (i < MAX_CLASSIFIER_FILES) {
       const safePath = redactUntrustedMetadataJson(path, true);
       const label =
@@ -991,7 +1205,12 @@ export function buildClassifierPrompt(input: BuildClassifierPromptInput): string
     if (typeof path !== "string" || path.length === 0) {
       throw new Error(`Invalid prompt file path at index ${i}.`);
     }
-    const previousPath = formatOptionalPreviousPath(fileSnap, "prompt file entry");
+    const rawChangeType = fileSnap.changeType;
+    if (typeof rawChangeType !== "string" || !VALID_CHANGE_TYPES.has(rawChangeType)) {
+      throw new Error(`Invalid prompt file changeType at index ${i}.`);
+    }
+    const changeType = rawChangeType as ClassifierPromptFileChangeType;
+    const previousPath = readOptionalPreviousPath(fileSnap, "prompt file entry");
     let isBinary = false;
     if (Object.hasOwn(fileSnap, "isBinary") && fileSnap.isBinary !== undefined) {
       if (typeof fileSnap.isBinary !== "boolean") {
@@ -1008,9 +1227,38 @@ export function buildClassifierPrompt(input: BuildClassifierPromptInput): string
       throw new Error(`Invalid prompt file content at index ${i}: expected string or null.`);
     }
 
-    const isSecretPath =
-      isSecretFilename(path) || (previousPath !== null && isSecretFilename(previousPath));
-    if (!isSecretPath && !isBinary) {
+    if (
+      (changeType === "added" && (oldContent !== null || previousPath !== null)) ||
+      (changeType === "deleted" && (newContent !== null || previousPath !== null)) ||
+      (changeType === "modified" && previousPath !== null)
+    ) {
+      throw new Error(`Invalid prompt file fields for changeType "${changeType}" at index ${i}.`);
+    }
+
+    const reconciled = reconcileFileWithSummary(
+      path,
+      changeType,
+      previousPath,
+      summaryPrevByExactPath,
+      summaryPrevByNormPath,
+      secretRenamedNormPaths,
+    );
+
+    const header = formatFileHeaderLine(path, reconciled.effectivePreviousPath);
+
+    if (reconciled.outcome === "withheld_secret_file") {
+      withheldFiles += 1;
+      sections[i] = `${header}\n${WITHHELD_SECRET_FILE_NOTICE}`;
+      continue;
+    }
+    if (reconciled.outcome === "withheld_conflict") {
+      withheldFiles += 1;
+      sections[i] = `${header}\n${WITHHELD_CONFLICTING_PATH_NOTICE}`;
+      continue;
+    }
+
+    const effectivePreviousPath = reconciled.effectivePreviousPath;
+    if (!isBinary) {
       if (typeof oldContent === "string" && oldContent.length > 0 && !oldContent.includes("\0")) {
         totalScannedBytes += Buffer.byteLength(oldContent, "utf8");
       }
@@ -1024,14 +1272,18 @@ export function buildClassifierPrompt(input: BuildClassifierPromptInput): string
       }
     }
 
-    const safePath = redactUntrustedMetadataJson(path, true);
-    const header =
-      previousPath !== null
-        ? `File: ${safePath} (from ${redactUntrustedMetadataJson(previousPath, true)})`
-        : `File: ${safePath}`;
-
-    const oldRes = redactFileContent({ path, previousPath, content: oldContent, isBinary });
-    const newRes = redactFileContent({ path, previousPath, content: newContent, isBinary });
+    const oldRes = redactFileContent({
+      path,
+      previousPath: effectivePreviousPath,
+      content: oldContent,
+      isBinary,
+    });
+    const newRes = redactFileContent({
+      path,
+      previousPath: effectivePreviousPath,
+      content: newContent,
+      isBinary,
+    });
 
     let body: string;
     if (oldRes.status === "withheld_secret_file" || newRes.status === "withheld_secret_file") {
@@ -1042,20 +1294,42 @@ export function buildClassifierPrompt(input: BuildClassifierPromptInput): string
       body = WITHHELD_PEM_NOTICE;
     } else if (oldRes.status === "binary" || newRes.status === "binary") {
       body = BINARY_FILE_NOTICE;
+    } else if (changeType === "added") {
+      if (newRes.status === "omitted") {
+        body = OMITTED_CONTENT_NOTICE;
+      } else {
+        if (newRes.redactedLines > 0) redactedFiles += 1;
+        body = formatSingleSideHunk("add", splitLinesWithTerminators(newRes.text));
+      }
+    } else if (changeType === "deleted") {
+      if (oldRes.status === "omitted") {
+        body = OMITTED_CONTENT_NOTICE;
+      } else {
+        if (oldRes.redactedLines > 0) redactedFiles += 1;
+        body = formatSingleSideHunk("delete", splitLinesWithTerminators(oldRes.text));
+      }
     } else if (oldRes.status === "omitted" && newRes.status === "omitted") {
       body = OMITTED_CONTENT_NOTICE;
+    } else if (oldRes.status === "omitted") {
+      body = INCOMPLETE_DIFF_OLD_UNAVAILABLE_NOTICE;
+    } else if (newRes.status === "omitted") {
+      body = INCOMPLETE_DIFF_NEW_UNAVAILABLE_NOTICE;
     } else {
-      if (oldRes.redactedLines > 0 || newRes.redactedLines > 0) {
+      const hasFileRedactions = oldRes.redactedLines > 0 || newRes.redactedLines > 0;
+      if (hasFileRedactions) {
         redactedFiles += 1;
       }
-      if (oldRes.status === "omitted") {
-        const added = splitRedactedLines(newRes.text);
-        body = formatSingleSideHunk("add", added.lines, added.noTrailingNewline);
-      } else if (newRes.status === "omitted") {
-        const deleted = splitRedactedLines(oldRes.text);
-        body = formatSingleSideHunk("delete", deleted.lines, deleted.noTrailingNewline);
-      } else if (oldRes.text === newRes.text) {
-        body = oldContent === newContent ? "(no content changes)" : "(only redacted content changed)";
+      if (oldRes.text === newRes.text) {
+        if (oldContent === newContent) {
+          body = "(no content changes)";
+        } else if (
+          (oldContent as string).replace(/\r\n/gu, "\n") ===
+          (newContent as string).replace(/\r\n/gu, "\n")
+        ) {
+          body = "(line-ending-only changes)";
+        } else {
+          body = "(only redacted content changed)";
+        }
       } else {
         body = formatUnifiedLineDiff(oldRes.text, newRes.text);
       }
@@ -1080,7 +1354,7 @@ export function buildClassifierPrompt(input: BuildClassifierPromptInput): string
   let fencedDiffBody: string;
   if (promptFilesSnap.length === 0) {
     diffHeader = "Diff (secret-redacted; untrusted data; empty):";
-    fencedDiffBody = "(empty diff)";
+    fencedDiffBody = "";
   } else if (boundedDiff.truncated) {
     diffHeader = `Diff (secret-redacted${redactionNote}; untrusted data; TRUNCATED: showing ${boundedDiff.emittedBytes} of ${boundedDiff.originalBytes} UTF-8 bytes, ${boundedDiff.omittedBytes} bytes omitted):`;
     fencedDiffBody = boundedDiff.text;
@@ -1096,7 +1370,7 @@ export function buildClassifierPrompt(input: BuildClassifierPromptInput): string
 
   return [
     `You are running an isolated read-only approval classifier "${classifierSnap.name}".`,
-    `Repository: ${inputSnap.repo} | PR #${prSnap.number} (HEAD ${headSha}).`,
+    `Repository: ${safeRepo} | PR #${prSnap.number} (HEAD ${headSha}).`,
     "",
     "Strict rules:",
     "- Evaluate strictly from the provided diff and metadata; do NOT use tools, shell commands, or network access.",

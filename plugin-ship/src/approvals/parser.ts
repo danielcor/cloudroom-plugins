@@ -71,7 +71,7 @@ function isValidGitOid(value: unknown): value is string {
 }
 
 function isSafeIdentifier(value: string, re: RegExp): boolean {
-  return re.test(value) && !RESERVED_IDENTIFIER_NAMES.has(value);
+  return re.test(value) && !RESERVED_IDENTIFIER_NAMES.has(value.toLowerCase());
 }
 
 function isValidGlobPattern(value: string): boolean {

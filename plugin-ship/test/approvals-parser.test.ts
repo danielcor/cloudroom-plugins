@@ -636,7 +636,16 @@ ${outcomes.map((o) => `  - ${JSON.stringify(o)}`).join("\n")}
       "pass",
       "Needs_Review-2",
     ]);
-    for (const badOutcome of ["needs review", "pass:ok", "pass\nfail", "-fail", "constructor"]) {
+    for (const badOutcome of [
+      "needs review",
+      "pass:ok",
+      "pass\nfail",
+      "-fail",
+      "constructor",
+      "Constructor",
+      "PROTOTYPE",
+      "__PROTO__",
+    ]) {
       expect(() => withOutcomes([badOutcome]), `expected bad outcome rejected: ${badOutcome}`).toThrow();
     }
   });
