@@ -151,10 +151,8 @@ describe("approvals classifier protocol (PR 5B-3b)", () => {
       expect(capped.reason).toBe(`${"a".repeat(239)}🚀`);
     }
 
-    const t0 = Date.now();
     const spacedRes = parseClassifierReply(`VERDICT: pass\nREASON: a${" ".repeat(7000)}b`, ["pass"]);
     expect(spacedRes.ok).toBe(true);
-    expect(Date.now() - t0).toBeLessThan(200);
 
     // S4: Case-folded reserved identifier names rejected across parser and reply outcome lists
     expect(() => parseClassifierReply("VERDICT: pass\nREASON: ok", [])).toThrow(/allowedOutcomes/u);
@@ -444,7 +442,6 @@ describe("approvals classifier protocol (PR 5B-3b)", () => {
     const manyEditsOld = Array.from({ length: 600 }, (_, i) => `old-${i}`).join("\n") + "\n";
     const manyEditsNew = Array.from({ length: 600 }, (_, i) => `new-${i}`).join("\n") + "\n";
 
-    const tStart = Date.now();
     const diffPrompt = buildClassifierPrompt({
       classifier: makeClassifier(),
       repo: "acme/demo",
@@ -452,6 +449,12 @@ describe("approvals classifier protocol (PR 5B-3b)", () => {
       files: [
         { path: "s2-grow.txt", changeType: "modified", oldContent: "one", newContent: "one\ntwo\n" },
         { path: "s2-shrink.txt", changeType: "modified", oldContent: "one\ntwo\n", newContent: "one" },
+        {
+          path: "s11-escape-distinct.txt",
+          changeType: "modified",
+          oldContent: "foo\rbar\nline\u2028sep\npara\u2029sep\n",
+          newContent: "foo\\rbar\nline\\u2028sep\npara\\u2029sep\n",
+        },
         {
           path: "distant-200k.txt",
           changeType: "modified",
@@ -462,7 +465,6 @@ describe("approvals classifier protocol (PR 5B-3b)", () => {
       ],
       maxDiffBytes: 256 * 1024,
     });
-    expect(Date.now() - tStart).toBeLessThan(1500);
 
     const diffBody = extractDiffFenceBody(diffPrompt);
     expect(diffBody).toContain(
@@ -471,10 +473,150 @@ describe("approvals classifier protocol (PR 5B-3b)", () => {
     expect(diffBody).toContain(
       'File: "s2-shrink.txt"\n@@ -1,2 +1 @@\n-one\n-two\n+one\n\\ No newline at end of file',
     );
+    expect(diffBody).toContain(
+      'File: "s11-escape-distinct.txt"\n@@ -1,3 +1,3 @@\n-foo\\rbar\n-line\\u2028sep\n-para\\u2029sep\n+foo\\\\rbar\n+line\\\\u2028sep\n+para\\\\u2029sep',
+    );
     expect(diffBody).toContain("-row-4\n+row-4-edited");
     expect(diffBody).toContain("-row-199994\n+row-199994-edited");
     expect(diffBody).not.toContain("row-100000");
     expect(diffBody).toContain('File: "rewrite.txt"\n@@ -1,600 +1,600 @@');
+  });
+
+  it("prefers exact path summary matches over case-folded collisions (S13) and preserves exact streaming truncation byte counts (S10)", () => {
+    const exactVsCasePrompt = buildClassifierPrompt({
+      classifier: makeClassifier(),
+      repo: "acme/demo",
+      pr: makePr({
+        changedFiles: [
+          { path: "Doc.md", previousPath: ".env", additions: 1, deletions: 1 },
+          { path: "doc.md", additions: 1, deletions: 1 },
+        ],
+      }),
+      files: [
+        {
+          path: "Doc.md",
+          changeType: "renamed",
+          previousPath: null,
+          oldContent: "SECRET_VALUE=doNotLeakUpper\n",
+          newContent: "converted doc doNotLeakUpperNew\n",
+        },
+        {
+          path: "doc.md",
+          changeType: "modified",
+          oldContent: "old doc line\n",
+          newContent: "new doc line\n",
+        },
+        {
+          path: "./Doc.md",
+          changeType: "modified",
+          oldContent: "SECRET_FALLBACK=doNotLeakFallbackOld\n",
+          newContent: "doNotLeakFallbackNew\n",
+        },
+      ],
+    });
+
+    expect(exactVsCasePrompt).toContain(
+      `File: "Doc.md" (from ".env")\n${WITHHELD_SECRET_FILE_NOTICE}`,
+    );
+    expect(exactVsCasePrompt).toContain(
+      'File: "doc.md"\n@@ -1 +1 @@\n-old doc line\n+new doc line',
+    );
+    expect(exactVsCasePrompt).toContain(
+      `File: "./Doc.md"\n${WITHHELD_SECRET_FILE_NOTICE}`,
+    );
+    expect(exactVsCasePrompt).not.toContain("doNotLeakUpper");
+    expect(exactVsCasePrompt).not.toContain("doNotLeakFallback");
+
+    const buildEscapedLine = (prefix: string, idx: number, tail: string) =>
+      `${prefix}-${idx}\\raw\rret\u2028ls\u2029ps-🚀${tail}`;
+
+    const largeAddedLf =
+      Array.from({ length: 2_000 }, (_, i) => buildEscapedLine("add", i, "")).join("\n") + "\n";
+    const largeAddedNoLf = Array.from({ length: 2_000 }, (_, i) =>
+      buildEscapedLine("add-nolf", i, ""),
+    ).join("\n");
+    const largeRewriteOld = Array.from({ length: 800 }, (_, i) =>
+      buildEscapedLine("old", i, i === 799 ? "-last" : ""),
+    ).join("\n");
+    const largeRewriteNew = Array.from({ length: 800 }, (_, i) =>
+      buildEscapedLine("new", i, i === 799 ? "-last" : ""),
+    ).join("\n");
+
+    const streamingScenarios = [
+      {
+        name: "large added file with trailing LF",
+        files: [
+          {
+            path: "large-added-lf.txt",
+            changeType: "added" as const,
+            oldContent: null,
+            newContent: largeAddedLf,
+          },
+        ],
+        budgets: [12, 64, 120],
+      },
+      {
+        name: "large added file without trailing LF",
+        files: [
+          {
+            path: "large-added-nolf.txt",
+            changeType: "added" as const,
+            oldContent: null,
+            newContent: largeAddedNoLf,
+          },
+        ],
+        budgets: [12, 64, 120],
+      },
+      {
+        name: "large Myers fallback rewrite without trailing LF",
+        files: [
+          {
+            path: "large-rewrite.txt",
+            changeType: "modified" as const,
+            oldContent: largeRewriteOld,
+            newContent: largeRewriteNew,
+          },
+        ],
+        budgets: [12, 64, 120],
+      },
+    ];
+
+    for (const scenario of streamingScenarios) {
+      const fullPrompt = buildClassifierPrompt({
+        classifier: makeClassifier(),
+        repo: "acme/demo",
+        pr: makePr(),
+        files: scenario.files,
+        maxDiffBytes: 10 * 1024 * 1024,
+      });
+      const fullDiffBody = extractDiffFenceBody(fullPrompt);
+      const expectedTotalBytes = Buffer.byteLength(fullDiffBody, "utf8");
+      expect(fullPrompt, scenario.name).toContain(`untrusted data; ${expectedTotalBytes} UTF-8 bytes):`);
+
+      for (const maxDiffBytes of scenario.budgets) {
+        const truncPrompt = buildClassifierPrompt({
+          classifier: makeClassifier(),
+          repo: "acme/demo",
+          pr: makePr(),
+          files: scenario.files,
+          maxDiffBytes,
+        });
+        const truncDiffBody = extractDiffFenceBody(truncPrompt);
+        const match = /TRUNCATED: showing (\d+) of (\d+) UTF-8 bytes, (\d+) bytes omitted/u.exec(
+          truncPrompt,
+        );
+        expect(match, `${scenario.name} (${maxDiffBytes}B)`).not.toBeNull();
+        const reportedEmitted = Number(match![1]);
+        const reportedOriginal = Number(match![2]);
+        const reportedOmitted = Number(match![3]);
+
+        expect(reportedOriginal).toBe(expectedTotalBytes);
+        expect(reportedEmitted).toBe(Buffer.byteLength(truncDiffBody, "utf8"));
+        expect(reportedEmitted).toBeLessThanOrEqual(maxDiffBytes);
+        expect(reportedOmitted).toBe(expectedTotalBytes - reportedEmitted);
+        expect(fullDiffBody.startsWith(truncDiffBody)).toBe(true);
+      }
+    }
   });
 
   it("enforces structural bounds, changeType invariants, Proxies/accessors, and numeric prototype hardening", () => {

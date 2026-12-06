@@ -71,7 +71,7 @@ function isValidGitOid(value: unknown): value is string {
 }
 
 function isSafeIdentifier(value: string, re: RegExp): boolean {
-  return re.test(value) && !RESERVED_IDENTIFIER_NAMES.has(value.toLowerCase());
+  return re.test(value) && !RESERVED_IDENTIFIER_NAMES.has(value);
 }
 
 function isValidGlobPattern(value: string): boolean {
@@ -545,7 +545,9 @@ export type AuthorAssociation = z.infer<typeof authorAssociationSchema>;
 export const outcomeLabelSchema = z
   .string()
   .refine(
-    (v) => isSafeIdentifier(v, OUTCOME_LABEL_RE),
+    (v) =>
+      isSafeIdentifier(v, OUTCOME_LABEL_RE) &&
+      !RESERVED_IDENTIFIER_NAMES.has(v.toLowerCase()),
     "Invalid outcome label (expected alphanumeric start, 1-64 chars of [A-Za-z0-9_-])",
   );
 

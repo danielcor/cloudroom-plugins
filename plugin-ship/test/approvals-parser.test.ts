@@ -613,10 +613,11 @@ ${authors.map((a) => `        - ${JSON.stringify(a)}`).join("\n")}
     action: approve
 `);
 
-    expect(withAuthors(["danielcor", "dependabot[bot]", "a"]).rules[0]!.when.authors).toEqual([
+    expect(withAuthors(["danielcor", "dependabot[bot]", "a", "Constructor"]).rules[0]!.when.authors).toEqual([
       "danielcor",
       "dependabot[bot]",
       "a",
+      "Constructor",
     ]);
 
     for (const badAuthor of ["@danielcor", "a b", "-bad", "bad-", "bad_", "foo[bot]bar"]) {

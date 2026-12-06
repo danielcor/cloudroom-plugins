@@ -118,6 +118,9 @@ const PEM_ANY_MARKER_RE =
   /-----(?:BEGIN|END) [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----/u;
 const STRICT_VERDICT_LINE_RE = /^VERDICT: ([A-Za-z0-9][A-Za-z0-9_-]{0,63})$/u;
 
+const DISPLAY_ESCAPE_RE = /[\\\r\u2028\u2029]/gu;
+const NO_NEWLINE_MARKER = "\\ No newline at end of file";
+const NO_NEWLINE_MARKER_BYTES = Buffer.byteLength(NO_NEWLINE_MARKER, "utf8");
 const MAX_MYERS_D = 512;
 const DEFAULT_CONTEXT_LINES = 3;
 
@@ -441,23 +444,163 @@ function splitLinesWithTerminators(text: string): string[] {
 }
 
 function escapeDisplayedDiffLine(body: string): string {
-  return body.replace(/[\r\u2028\u2029]/gu, (ch) => {
+  return body.replace(DISPLAY_ESCAPE_RE, (ch) => {
+    if (ch === "\\") return "\\\\";
     if (ch === "\r") return "\\r";
     return ch === "\u2028" ? "\\u2028" : "\\u2029";
   });
 }
 
-function emitFormattedDiffLine(
-  out: string[],
+function escapedDiffLineUtf8Bytes(text: string): number {
+  let bytes = Buffer.byteLength(text, "utf8");
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code === 0x5c || code === 0x0d) {
+      bytes += 1;
+    } else if (code === 0x2028 || code === 0x2029) {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function sliceUtf8Prefix(text: string, maxBytes: number): string {
+  if (maxBytes <= 0 || text.length === 0) {
+    return "";
+  }
+  const adjustBoundary = (idx: number): number => {
+    if (idx > 0 && idx < text.length) {
+      const prev = text.charCodeAt(idx - 1);
+      const curr = text.charCodeAt(idx);
+      if (prev >= 0xd800 && prev <= 0xdbff && curr >= 0xdc00 && curr <= 0xdfff) {
+        return idx - 1;
+      }
+    }
+    return idx;
+  };
+
+  let lo = 0;
+  let hi = Math.min(text.length, maxBytes);
+  while (lo < hi) {
+    const mid = lo + Math.floor((hi - lo + 1) / 2);
+    const candidateLen = adjustBoundary(mid);
+    if (Buffer.byteLength(text.slice(0, candidateLen), "utf8") <= maxBytes) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return text.slice(0, adjustBoundary(lo));
+}
+
+/**
+ * Streaming collector that retains only the bounded UTF-8 prefix of rendered diff output
+ * while tracking exact emitted, omitted, and total bytes.
+ */
+class BoundedDiffCollector {
+  private readonly maxBytes: number;
+  private readonly kept: string[] = [];
+  private emittedBytesCount = 0;
+  private totalBytesCount = 0;
+  private isTruncatedFlag = false;
+
+  constructor(maxBytes: number) {
+    this.maxBytes = maxBytes;
+  }
+
+  get isTruncated(): boolean {
+    return this.isTruncatedFlag;
+  }
+
+  get originalBytes(): number {
+    return this.totalBytesCount;
+  }
+
+  get emittedBytes(): number {
+    return this.emittedBytesCount;
+  }
+
+  get omittedBytes(): number {
+    return this.totalBytesCount - this.emittedBytesCount;
+  }
+
+  append(chunk: string): void {
+    if (chunk.length === 0) {
+      return;
+    }
+    const chunkBytes = Buffer.byteLength(chunk, "utf8");
+    this.totalBytesCount += chunkBytes;
+    if (this.isTruncatedFlag) {
+      return;
+    }
+    const remaining = this.maxBytes - this.emittedBytesCount;
+    if (chunkBytes <= remaining) {
+      this.kept[this.kept.length] = chunk;
+      this.emittedBytesCount += chunkBytes;
+      return;
+    }
+    const prefix = sliceUtf8Prefix(chunk, remaining);
+    if (prefix.length > 0) {
+      this.kept[this.kept.length] = prefix;
+      this.emittedBytesCount += Buffer.byteLength(prefix, "utf8");
+    }
+    this.isTruncatedFlag = true;
+  }
+
+  addOmittedBytes(byteCount: number): void {
+    if (byteCount <= 0) {
+      return;
+    }
+    if (!this.isTruncatedFlag) {
+      throw new Error("Internal error: addOmittedBytes called before truncation.");
+    }
+    this.totalBytesCount += byteCount;
+  }
+
+  toText(): string {
+    return this.kept.join("");
+  }
+}
+
+function emitDiffLineToCollector(
+  collector: BoundedDiffCollector,
+  prefix: " " | "-" | "+",
+  body: string,
+  hasNl: boolean,
+): void {
+  if (collector.isTruncated) {
+    let bytes = 2 + escapedDiffLineUtf8Bytes(body);
+    if (!hasNl) {
+      bytes += 1 + NO_NEWLINE_MARKER_BYTES;
+    }
+    collector.addOmittedBytes(bytes);
+    return;
+  }
+  collector.append("\n");
+  collector.append(prefix);
+  collector.append(escapeDisplayedDiffLine(body));
+  if (!hasNl) {
+    collector.append("\n");
+    collector.append(NO_NEWLINE_MARKER);
+  }
+}
+
+function emitLineWithTermToCollector(
+  collector: BoundedDiffCollector,
   prefix: " " | "-" | "+",
   lineWithTerm: string,
 ): void {
   const hasNl = lineWithTerm.endsWith("\n");
-  const body = hasNl ? lineWithTerm.slice(0, -1) : lineWithTerm;
-  out[out.length] = `${prefix}${escapeDisplayedDiffLine(body)}`;
-  if (!hasNl) {
-    out[out.length] = "\\ No newline at end of file";
+  if (collector.isTruncated) {
+    let bytes = 2 + escapedDiffLineUtf8Bytes(lineWithTerm) - (hasNl ? 1 : 0);
+    if (!hasNl) {
+      bytes += 1 + NO_NEWLINE_MARKER_BYTES;
+    }
+    collector.addOmittedBytes(bytes);
+    return;
   }
+  const body = hasNl ? lineWithTerm.slice(0, -1) : lineWithTerm;
+  emitDiffLineToCollector(collector, prefix, body, hasNl);
 }
 
 function formatHunkRange(start: number, count: number): string {
@@ -467,23 +610,59 @@ function formatHunkRange(start: number, count: number): string {
   return count === 1 ? String(start) : `${start},${count}`;
 }
 
-function formatSingleSideHunk(
+function emitSingleSideHunk(
+  collector: BoundedDiffCollector,
   side: "add" | "delete",
-  linesWithTerms: readonly string[],
-): string {
-  if (linesWithTerms.length === 0) {
-    return "(empty file)";
+  text: string,
+): void {
+  if (text.length === 0) {
+    collector.append("(empty file)");
+    return;
   }
-  const out: string[] = [];
-  out[0] =
+
+  const hasTrailingLf = text.endsWith("\n");
+  const limit = hasTrailingLf ? text.length - 1 : text.length;
+  let lineCount = 1;
+  let scanPos = 0;
+  while (scanPos < limit) {
+    const nlIdx = text.indexOf("\n", scanPos);
+    if (nlIdx === -1 || nlIdx >= limit) {
+      break;
+    }
+    lineCount += 1;
+    scanPos = nlIdx + 1;
+  }
+
+  collector.append(
     side === "add"
-      ? `@@ -0,0 +${formatHunkRange(1, linesWithTerms.length)} @@`
-      : `@@ -${formatHunkRange(1, linesWithTerms.length)} +0,0 @@`;
+      ? `@@ -0,0 +${formatHunkRange(1, lineCount)} @@`
+      : `@@ -${formatHunkRange(1, lineCount)} +0,0 @@`,
+  );
   const prefix = side === "add" ? "+" : "-";
-  for (let i = 0; i < linesWithTerms.length; i++) {
-    emitFormattedDiffLine(out, prefix, linesWithTerms[i]!);
+  let pos = 0;
+  let emittedLines = 0;
+  while (pos < text.length) {
+    if (collector.isTruncated) {
+      const remainingLines = lineCount - emittedLines;
+      const remainingNewlines = hasTrailingLf ? remainingLines : remainingLines - 1;
+      const remainingSlice = pos === 0 ? text : text.slice(pos);
+      let bytes = remainingLines * 2 + escapedDiffLineUtf8Bytes(remainingSlice) - remainingNewlines;
+      if (!hasTrailingLf) {
+        bytes += 1 + NO_NEWLINE_MARKER_BYTES;
+      }
+      collector.addOmittedBytes(bytes);
+      return;
+    }
+    const nlIdx = text.indexOf("\n", pos);
+    if (nlIdx === -1) {
+      emitDiffLineToCollector(collector, prefix, text.slice(pos), false);
+      emittedLines += 1;
+      break;
+    }
+    emitDiffLineToCollector(collector, prefix, text.slice(pos, nlIdx), true);
+    emittedLines += 1;
+    pos = nlIdx + 1;
   }
-  return out.join("\n");
 }
 
 function mergeRunInto(runs: DiffRun[], next: DiffRun, coalesceReverse: boolean): void {
@@ -629,11 +808,12 @@ function computeBoundedMyersRuns(
   return out;
 }
 
-function formatUnifiedLineDiff(
+function emitUnifiedLineDiff(
+  collector: BoundedDiffCollector,
   oldText: string,
   newText: string,
   contextLines = DEFAULT_CONTEXT_LINES,
-): string {
+): void {
   const a = splitLinesWithTerminators(oldText);
   const b = splitLinesWithTerminators(newText);
 
@@ -674,29 +854,45 @@ function formatUnifiedLineDiff(
     );
   }
 
-  const hunks: string[] = [];
+  let emittedAnyHunk = false;
   let inHunk = false;
   let hunkOldStart0 = 0;
   let hunkNewStart0 = 0;
   let hunkOldCount = 0;
   let hunkNewCount = 0;
-  let hunkLines: string[] = [];
+  let hunkRuns: DiffRun[] = [];
 
   const flushHunk = (): void => {
     if (!inHunk) {
       return;
     }
+    if (emittedAnyHunk) {
+      collector.append("\n");
+    }
+    emittedAnyHunk = true;
     const oldStart = hunkOldCount > 0 ? hunkOldStart0 + 1 : hunkOldStart0;
     const newStart = hunkNewCount > 0 ? hunkNewStart0 + 1 : hunkNewStart0;
-    const header = `@@ -${formatHunkRange(oldStart, hunkOldCount)} +${formatHunkRange(newStart, hunkNewCount)} @@`;
-    const combined = new Array<string>(hunkLines.length + 1);
-    combined[0] = header;
-    for (let i = 0; i < hunkLines.length; i++) {
-      combined[i + 1] = hunkLines[i]!;
+    collector.append(
+      `@@ -${formatHunkRange(oldStart, hunkOldCount)} +${formatHunkRange(newStart, hunkNewCount)} @@`,
+    );
+    for (let hrIdx = 0; hrIdx < hunkRuns.length; hrIdx++) {
+      const hr = hunkRuns[hrIdx]!;
+      if (hr.type === "equal") {
+        for (let i = 0; i < hr.count; i++) {
+          emitLineWithTermToCollector(collector, " ", a[hr.oldStart + i]!);
+        }
+      } else if (hr.type === "delete") {
+        for (let i = 0; i < hr.count; i++) {
+          emitLineWithTermToCollector(collector, "-", a[hr.oldStart + i]!);
+        }
+      } else {
+        for (let i = 0; i < hr.count; i++) {
+          emitLineWithTermToCollector(collector, "+", b[hr.newStart + i]!);
+        }
+      }
     }
-    hunks[hunks.length] = combined.join("\n");
     inHunk = false;
-    hunkLines = [];
+    hunkRuns = [];
     hunkOldCount = 0;
     hunkNewCount = 0;
   };
@@ -715,29 +911,42 @@ function formatUnifiedLineDiff(
           inHunk = true;
           hunkOldStart0 = run.oldStart + off;
           hunkNewStart0 = run.newStart + off;
-          for (let i = 0; i < ctx; i++) {
-            emitFormattedDiffLine(hunkLines, " ", a[run.oldStart + off + i]!);
+          if (ctx > 0) {
+            hunkRuns[hunkRuns.length] = {
+              type: "equal",
+              oldStart: run.oldStart + off,
+              newStart: run.newStart + off,
+              count: ctx,
+            };
           }
           hunkOldCount = ctx;
           hunkNewCount = ctx;
         }
       } else if (isLastRun) {
         const ctx = Math.min(run.count, contextLines);
-        for (let i = 0; i < ctx; i++) {
-          emitFormattedDiffLine(hunkLines, " ", a[run.oldStart + i]!);
+        if (ctx > 0) {
+          hunkRuns[hunkRuns.length] = {
+            type: "equal",
+            oldStart: run.oldStart,
+            newStart: run.newStart,
+            count: ctx,
+          };
         }
         hunkOldCount += ctx;
         hunkNewCount += ctx;
         flushHunk();
       } else if (run.count <= 2 * contextLines) {
-        for (let i = 0; i < run.count; i++) {
-          emitFormattedDiffLine(hunkLines, " ", a[run.oldStart + i]!);
-        }
+        hunkRuns[hunkRuns.length] = run;
         hunkOldCount += run.count;
         hunkNewCount += run.count;
       } else {
-        for (let i = 0; i < contextLines; i++) {
-          emitFormattedDiffLine(hunkLines, " ", a[run.oldStart + i]!);
+        if (contextLines > 0) {
+          hunkRuns[hunkRuns.length] = {
+            type: "equal",
+            oldStart: run.oldStart,
+            newStart: run.newStart,
+            count: contextLines,
+          };
         }
         hunkOldCount += contextLines;
         hunkNewCount += contextLines;
@@ -747,8 +956,13 @@ function formatUnifiedLineDiff(
         inHunk = true;
         hunkOldStart0 = run.oldStart + tailOff;
         hunkNewStart0 = run.newStart + tailOff;
-        for (let i = 0; i < contextLines; i++) {
-          emitFormattedDiffLine(hunkLines, " ", a[run.oldStart + tailOff + i]!);
+        if (contextLines > 0) {
+          hunkRuns[hunkRuns.length] = {
+            type: "equal",
+            oldStart: run.oldStart + tailOff,
+            newStart: run.newStart + tailOff,
+            count: contextLines,
+          };
         }
         hunkOldCount = contextLines;
         hunkNewCount = contextLines;
@@ -761,9 +975,7 @@ function formatUnifiedLineDiff(
         hunkOldStart0 = oldCursor;
         hunkNewStart0 = newCursor;
       }
-      for (let i = 0; i < run.count; i++) {
-        emitFormattedDiffLine(hunkLines, "-", a[run.oldStart + i]!);
-      }
+      hunkRuns[hunkRuns.length] = run;
       hunkOldCount += run.count;
       oldCursor += run.count;
     } else {
@@ -772,71 +984,13 @@ function formatUnifiedLineDiff(
         hunkOldStart0 = oldCursor;
         hunkNewStart0 = newCursor;
       }
-      for (let i = 0; i < run.count; i++) {
-        emitFormattedDiffLine(hunkLines, "+", b[run.newStart + i]!);
-      }
+      hunkRuns[hunkRuns.length] = run;
       hunkNewCount += run.count;
       newCursor += run.count;
     }
   }
 
   flushHunk();
-  return hunks.join("\n");
-}
-
-function truncateUtf8Raw(
-  text: string,
-  maxBytes: number,
-): {
-  text: string;
-  truncated: boolean;
-  originalBytes: number;
-  emittedBytes: number;
-  omittedBytes: number;
-} {
-  const originalBytes = Buffer.byteLength(text, "utf8");
-  if (originalBytes <= maxBytes) {
-    return {
-      text,
-      truncated: false,
-      originalBytes,
-      emittedBytes: originalBytes,
-      omittedBytes: 0,
-    };
-  }
-
-  const isValidSplitBoundary = (idx: number): number => {
-    if (idx > 0 && idx < text.length) {
-      const prev = text.charCodeAt(idx - 1);
-      const curr = text.charCodeAt(idx);
-      if (prev >= 0xd800 && prev <= 0xdbff && curr >= 0xdc00 && curr <= 0xdfff) {
-        return idx - 1;
-      }
-    }
-    return idx;
-  };
-
-  let lo = 0;
-  let hi = text.length;
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >> 1;
-    const candidateLen = isValidSplitBoundary(mid);
-    if (Buffer.byteLength(text.slice(0, candidateLen), "utf8") <= maxBytes) {
-      lo = mid;
-    } else {
-      hi = mid - 1;
-    }
-  }
-
-  const cut = text.slice(0, isValidSplitBoundary(lo));
-  const emittedBytes = Buffer.byteLength(cut, "utf8");
-  return {
-    text: cut,
-    truncated: true,
-    originalBytes,
-    emittedBytes,
-    omittedBytes: originalBytes - emittedBytes,
-  };
 }
 
 function makeSafeBacktickFence(content: string): string {
@@ -995,14 +1149,15 @@ function reconcileFileWithSummary(
   previousPath: string | null,
   summaryPrevByExactPath: ReadonlyMap<string, ReadonlySet<string | null>>,
   summaryPrevByNormPath: ReadonlyMap<string, ReadonlySet<string | null>>,
-  secretRenamedNormPaths: ReadonlySet<string>,
 ): {
   readonly outcome: "ok" | "withheld_secret_file" | "withheld_conflict";
   readonly effectivePreviousPath: string | null;
 } {
-  const normPath = normalizePathForCheck(path, true);
+  const exactSummarySet = summaryPrevByExactPath.get(path);
   const summaryPrevSet =
-    summaryPrevByExactPath.get(path) ?? summaryPrevByNormPath.get(normPath);
+    exactSummarySet !== undefined
+      ? exactSummarySet
+      : summaryPrevByNormPath.get(normalizePathForCheck(path, true));
 
   let effectivePreviousPath = previousPath;
   if (
@@ -1018,8 +1173,7 @@ function reconcileFileWithSummary(
 
   let hasSecretPath =
     isSecretFilename(path) ||
-    (previousPath !== null && isSecretFilename(previousPath)) ||
-    secretRenamedNormPaths.has(normPath);
+    (previousPath !== null && isSecretFilename(previousPath));
   if (!hasSecretPath && summaryPrevSet) {
     for (const candidatePrev of summaryPrevSet) {
       if (candidatePrev !== null && isSecretFilename(candidatePrev)) {
@@ -1135,7 +1289,6 @@ export function buildClassifierPrompt(input: BuildClassifierPromptInput): string
   const fileLines = new Array<string>(displayedCount + (extraFilesCount > 0 ? 1 : 0));
   const summaryPrevByExactPath = new Map<string, Set<string | null>>();
   const summaryPrevByNormPath = new Map<string, Set<string | null>>();
-  const secretRenamedNormPaths = new Set<string>();
 
   for (let i = 0; i < changedFilesSnap.length; i++) {
     const fileSnap = snapshotPlainObject(
@@ -1165,9 +1318,6 @@ export function buildClassifierPrompt(input: BuildClassifierPromptInput): string
     const normPath = normalizePathForCheck(path, true);
     addSummaryPrevMapping(summaryPrevByExactPath, path, prevPath);
     addSummaryPrevMapping(summaryPrevByNormPath, normPath, prevPath);
-    if (prevPath !== null && isSecretFilename(prevPath)) {
-      secretRenamedNormPaths.add(normPath);
-    }
 
     if (i < MAX_CLASSIFIER_FILES) {
       const safePath = redactUntrustedMetadataJson(path, true);
@@ -1189,7 +1339,7 @@ export function buildClassifierPrompt(input: BuildClassifierPromptInput): string
   }
 
   const promptFilesSnap = snapshotDenseArray(inputSnap.files, MAX_PROMPT_FILES_INPUT, "prompt files");
-  const sections = new Array<string>(promptFilesSnap.length);
+  const diffCollector = new BoundedDiffCollector(maxDiffBytes);
   let totalScannedBytes = 0;
   let redactedFiles = 0;
   let withheldFiles = 0;
@@ -1241,19 +1391,23 @@ export function buildClassifierPrompt(input: BuildClassifierPromptInput): string
       previousPath,
       summaryPrevByExactPath,
       summaryPrevByNormPath,
-      secretRenamedNormPaths,
     );
 
     const header = formatFileHeaderLine(path, reconciled.effectivePreviousPath);
+    if (i > 0) {
+      diffCollector.append("\n\n");
+    }
+    diffCollector.append(header);
+    diffCollector.append("\n");
 
     if (reconciled.outcome === "withheld_secret_file") {
       withheldFiles += 1;
-      sections[i] = `${header}\n${WITHHELD_SECRET_FILE_NOTICE}`;
+      diffCollector.append(WITHHELD_SECRET_FILE_NOTICE);
       continue;
     }
     if (reconciled.outcome === "withheld_conflict") {
       withheldFiles += 1;
-      sections[i] = `${header}\n${WITHHELD_CONFLICTING_PATH_NOTICE}`;
+      diffCollector.append(WITHHELD_CONFLICTING_PATH_NOTICE);
       continue;
     }
 
@@ -1285,35 +1439,34 @@ export function buildClassifierPrompt(input: BuildClassifierPromptInput): string
       isBinary,
     });
 
-    let body: string;
     if (oldRes.status === "withheld_secret_file" || newRes.status === "withheld_secret_file") {
       withheldFiles += 1;
-      body = WITHHELD_SECRET_FILE_NOTICE;
+      diffCollector.append(WITHHELD_SECRET_FILE_NOTICE);
     } else if (oldRes.status === "withheld_incomplete_pem" || newRes.status === "withheld_incomplete_pem") {
       withheldFiles += 1;
-      body = WITHHELD_PEM_NOTICE;
+      diffCollector.append(WITHHELD_PEM_NOTICE);
     } else if (oldRes.status === "binary" || newRes.status === "binary") {
-      body = BINARY_FILE_NOTICE;
+      diffCollector.append(BINARY_FILE_NOTICE);
     } else if (changeType === "added") {
       if (newRes.status === "omitted") {
-        body = OMITTED_CONTENT_NOTICE;
+        diffCollector.append(OMITTED_CONTENT_NOTICE);
       } else {
         if (newRes.redactedLines > 0) redactedFiles += 1;
-        body = formatSingleSideHunk("add", splitLinesWithTerminators(newRes.text));
+        emitSingleSideHunk(diffCollector, "add", newRes.text);
       }
     } else if (changeType === "deleted") {
       if (oldRes.status === "omitted") {
-        body = OMITTED_CONTENT_NOTICE;
+        diffCollector.append(OMITTED_CONTENT_NOTICE);
       } else {
         if (oldRes.redactedLines > 0) redactedFiles += 1;
-        body = formatSingleSideHunk("delete", splitLinesWithTerminators(oldRes.text));
+        emitSingleSideHunk(diffCollector, "delete", oldRes.text);
       }
     } else if (oldRes.status === "omitted" && newRes.status === "omitted") {
-      body = OMITTED_CONTENT_NOTICE;
+      diffCollector.append(OMITTED_CONTENT_NOTICE);
     } else if (oldRes.status === "omitted") {
-      body = INCOMPLETE_DIFF_OLD_UNAVAILABLE_NOTICE;
+      diffCollector.append(INCOMPLETE_DIFF_OLD_UNAVAILABLE_NOTICE);
     } else if (newRes.status === "omitted") {
-      body = INCOMPLETE_DIFF_NEW_UNAVAILABLE_NOTICE;
+      diffCollector.append(INCOMPLETE_DIFF_NEW_UNAVAILABLE_NOTICE);
     } else {
       const hasFileRedactions = oldRes.redactedLines > 0 || newRes.redactedLines > 0;
       if (hasFileRedactions) {
@@ -1321,25 +1474,20 @@ export function buildClassifierPrompt(input: BuildClassifierPromptInput): string
       }
       if (oldRes.text === newRes.text) {
         if (oldContent === newContent) {
-          body = "(no content changes)";
+          diffCollector.append("(no content changes)");
         } else if (
           (oldContent as string).replace(/\r\n/gu, "\n") ===
           (newContent as string).replace(/\r\n/gu, "\n")
         ) {
-          body = "(line-ending-only changes)";
+          diffCollector.append("(line-ending-only changes)");
         } else {
-          body = "(only redacted content changed)";
+          diffCollector.append("(only redacted content changed)");
         }
       } else {
-        body = formatUnifiedLineDiff(oldRes.text, newRes.text);
+        emitUnifiedLineDiff(diffCollector, oldRes.text, newRes.text);
       }
     }
-
-    sections[i] = `${header}\n${body}`;
   }
-
-  const combinedDiff = sections.join("\n\n");
-  const boundedDiff = truncateUtf8Raw(combinedDiff, maxDiffBytes);
 
   const redactionParts: string[] = [];
   if (redactedFiles > 0) {
@@ -1355,12 +1503,12 @@ export function buildClassifierPrompt(input: BuildClassifierPromptInput): string
   if (promptFilesSnap.length === 0) {
     diffHeader = "Diff (secret-redacted; untrusted data; empty):";
     fencedDiffBody = "";
-  } else if (boundedDiff.truncated) {
-    diffHeader = `Diff (secret-redacted${redactionNote}; untrusted data; TRUNCATED: showing ${boundedDiff.emittedBytes} of ${boundedDiff.originalBytes} UTF-8 bytes, ${boundedDiff.omittedBytes} bytes omitted):`;
-    fencedDiffBody = boundedDiff.text;
+  } else if (diffCollector.isTruncated) {
+    diffHeader = `Diff (secret-redacted${redactionNote}; untrusted data; TRUNCATED: showing ${diffCollector.emittedBytes} of ${diffCollector.originalBytes} UTF-8 bytes, ${diffCollector.omittedBytes} bytes omitted):`;
+    fencedDiffBody = diffCollector.toText();
   } else {
-    diffHeader = `Diff (secret-redacted${redactionNote}; untrusted data; ${boundedDiff.emittedBytes} UTF-8 bytes):`;
-    fencedDiffBody = boundedDiff.text;
+    diffHeader = `Diff (secret-redacted${redactionNote}; untrusted data; ${diffCollector.emittedBytes} UTF-8 bytes):`;
+    fencedDiffBody = diffCollector.toText();
   }
 
   const fence = makeSafeBacktickFence(fencedDiffBody);
