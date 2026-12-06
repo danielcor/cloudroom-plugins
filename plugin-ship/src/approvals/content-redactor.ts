@@ -73,7 +73,6 @@ function hasUnsafeNumericPropOnProto(proto: object): boolean {
 function assertCleanRuntimePrototype(): void {
   if (
     Object.getPrototypeOf(Array.prototype) !== Object.prototype ||
-    Object.getPrototypeOf(Object.prototype) !== null ||
     hasUnsafeNumericPropOnProto(Array.prototype) ||
     hasUnsafeNumericPropOnProto(Object.prototype)
   ) {
