@@ -168,14 +168,14 @@ describe("review seat runner (PR 3A-1d)", () => {
     const cases: Array<{ route: Partial<ReviewSeatRoute>; allowCheckout: boolean }> = [
       { route: {}, allowCheckout: false },
       { route: {}, allowCheckout: "true" as unknown as boolean },
-      { route: { isCloud: true, hostId: "cloud" }, allowCheckout: true },
+      { route: { isCloud: true, hostId: "host-linux-1" }, allowCheckout: true },
       { route: { isCloud: false, hostId: " CLOUD " }, allowCheckout: true },
       { route: { providerId: "QoDeR" }, allowCheckout: true },
     ];
 
     for (const c of cases) {
       const attempts: SeatContextMode[] = [];
-      let sawToolFree = false;
+      const toolFreeFlags: boolean[] = [];
       const out = await runSeatWithRetry({
         reviewRunId: "run-force-diff",
         route: makeRoute(c.route),
@@ -184,7 +184,7 @@ describe("review seat runner (PR 3A-1d)", () => {
         allowCheckout: c.allowCheckout,
         executor: async (input) => {
           attempts.push(input.contextMode);
-          sawToolFree = input.prompt.startsWith("Tool-free mode");
+          toolFreeFlags.push(input.prompt.startsWith("Tool-free mode"));
           // Reviewer dishonestly reports checkout on attempt 1 -> must be rejected and retried
           if (input.attempt === 1) {
             return {
@@ -205,7 +205,7 @@ describe("review seat runner (PR 3A-1d)", () => {
         },
       });
       expect(attempts).toEqual(["diff-only", "diff-only"]);
-      expect(sawToolFree).toBe(true);
+      expect(toolFreeFlags).toEqual([true, true]);
       expect(out).toMatchObject({ ok: true, attempts: 2, context: "diff-only" });
     }
   });
@@ -466,6 +466,190 @@ describe("review seat runner (PR 3A-1d)", () => {
     expect(badReturn.ok).toBe(false);
     expect(badReturn.attempts).toBe(2);
     expect(badReturn.error).toContain("executor returned invalid result");
+
+    // S2: Non-boolean ok ("true") with errorCategory: "auth" fails closed as uncategorized failure (never fallback)
+    const modelsNonBoolOk: string[] = [];
+    const nonBoolOkOut = await runSeatWithRetry({
+      reviewRunId: "run-non-bool-ok",
+      route: makeRoute(),
+      fallbackRoute: makeFallbackRoute(),
+      headSha: HEAD_SHA1,
+      baseBrief: makeBaseBrief(),
+      allowCheckout: false,
+      executor: async (input) => {
+        modelsNonBoolOk.push(input.route.model);
+        if (input.attempt === 1) {
+          return {
+            ok: "true" as unknown as boolean,
+            errorCategory: "auth",
+            replyText: null,
+            error: null,
+            threadId: "t-non-bool-ok",
+            environmentId: null,
+          };
+        }
+        return {
+          ok: false,
+          replyText: null,
+          error: "still broken",
+          threadId: null,
+          environmentId: null,
+        };
+      },
+    });
+    expect(modelsNonBoolOk).toEqual(["gpt-6.2-sol", "gpt-6.2-sol"]);
+    expect(nonBoolOkOut).toMatchObject({
+      ok: false,
+      attempts: 2,
+      model: "gpt-6.2-sol",
+      threadIds: ["t-non-bool-ok"],
+      error: "attempt 1: executor returned invalid result: non-boolean ok; attempt 2: still broken",
+    });
+
+    // S1: Unstringifiable rejections (Object.create(null) and throwing toString()) never escape invokeExecutorSafely
+    const unstringifiableRetry = await runSeatWithRetry({
+      reviewRunId: "run-null-proto-throw",
+      route: makeRoute(),
+      headSha: HEAD_SHA1,
+      baseBrief: makeBaseBrief(),
+      allowCheckout: false,
+      executor: async (input) => {
+        if (input.attempt === 1) {
+          throw Object.create(null);
+        }
+        return {
+          ok: true,
+          replyText: `HEAD: ${HEAD_SHA1}\nCONTEXT: diff-only\nVERDICT: APPROVE\nSCORE: 10/10`,
+          error: null,
+          threadId: "t-recovered",
+          environmentId: null,
+        };
+      },
+    });
+    expect(unstringifiableRetry).toMatchObject({
+      ok: true,
+      attempts: 2,
+      context: "diff-only",
+      threadIds: ["t-recovered"],
+    });
+
+    const unstringifiableBoth = await runSeatWithRetry({
+      reviewRunId: "run-throwing-tostring",
+      route: makeRoute(),
+      headSha: HEAD_SHA1,
+      baseBrief: makeBaseBrief(),
+      allowCheckout: false,
+      executor: async (input) => {
+        if (input.attempt === 1) {
+          return {
+            ok: false,
+            replyText: null,
+            error: "timeout",
+            threadId: "t-first",
+            environmentId: "e-first",
+          };
+        }
+        throw {
+          toString() {
+            throw new Error("cannot stringify");
+          },
+        };
+      },
+    });
+    expect(unstringifiableBoth).toMatchObject({
+      ok: false,
+      attempts: 2,
+      threadIds: ["t-first"],
+      environmentIds: ["e-first"],
+      error:
+        "attempt 1: timeout; attempt 2: executor threw: executor threw an unstringifiable error",
+    });
+  });
+
+  it("captures route properties once without re-reading fluctuating or throwing getters (S3)", async () => {
+    let validModelReads = 0;
+    const oneReadValidRoute = makeRoute();
+    Object.defineProperty(oneReadValidRoute, "model", {
+      enumerable: true,
+      get() {
+        validModelReads += 1;
+        return validModelReads === 1 ? "gpt-6.2-sol" : (null as unknown as string);
+      },
+    });
+
+    const validOut = await runSeatWithRetry({
+      reviewRunId: "run-single-read-valid",
+      route: oneReadValidRoute,
+      headSha: HEAD_SHA1,
+      baseBrief: makeBaseBrief(),
+      allowCheckout: true,
+      executor: async () => ({
+        ok: true,
+        replyText: `HEAD: ${HEAD_SHA1}\nCONTEXT: checkout\nVERDICT: APPROVE\nSCORE: 10/10`,
+        error: null,
+        threadId: "thr-once",
+        environmentId: null,
+      }),
+    });
+    expect(validModelReads).toBe(1);
+    expect(validOut).toMatchObject({ ok: true, attempts: 1, model: "gpt-6.2-sol" });
+
+    let invalidModelReads = 0;
+    let invalidCalls = 0;
+    const oneReadInvalidRoute = makeRoute({ isCloud: "false" as unknown as boolean });
+    Object.defineProperty(oneReadInvalidRoute, "model", {
+      enumerable: true,
+      get() {
+        invalidModelReads += 1;
+        if (invalidModelReads > 1) {
+          throw new Error("model getter read twice");
+        }
+        return "gpt-6.2-sol";
+      },
+    });
+    const invalidDiagOut = await runSeatWithRetry({
+      reviewRunId: "run-single-read-invalid",
+      route: oneReadInvalidRoute,
+      headSha: HEAD_SHA1,
+      baseBrief: makeBaseBrief(),
+      allowCheckout: true,
+      executor: async () => {
+        invalidCalls += 1;
+        throw new Error("should not execute");
+      },
+    });
+    expect(invalidModelReads).toBe(1);
+    expect(invalidCalls).toBe(0);
+    expect(invalidDiagOut).toMatchObject({
+      ok: false,
+      attempts: 0,
+      model: "gpt-6.2-sol",
+      error: "invalid primary seat route",
+    });
+
+    const throwingGetterRoute = makeRoute();
+    Object.defineProperty(throwingGetterRoute, "model", {
+      enumerable: true,
+      get() {
+        throw new Error("getter exploded");
+      },
+    });
+    const throwingOut = await runSeatWithRetry({
+      reviewRunId: "run-throwing-getter",
+      route: throwingGetterRoute,
+      headSha: HEAD_SHA1,
+      baseBrief: makeBaseBrief(),
+      allowCheckout: true,
+      executor: async () => {
+        throw new Error("should not execute");
+      },
+    });
+    expect(throwingOut).toMatchObject({
+      ok: false,
+      attempts: 0,
+      model: "",
+      error: "invalid primary seat route",
+    });
   });
 
   it("fails closed up front with attempts=0 and zero executor calls on invalid inputs", async () => {

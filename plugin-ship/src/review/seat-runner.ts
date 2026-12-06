@@ -111,12 +111,19 @@ function formatFailureReason(value: unknown, fallback: string): string {
 }
 
 function formatThrownError(err: unknown): string {
-  if (err instanceof Error) {
-    return isNonEmptyString(err.message) ? err.message.trim() : err.name || "Error";
+  try {
+    if (err instanceof Error) {
+      const message = err.message;
+      if (isNonEmptyString(message)) return message.trim();
+      const name = err.name;
+      return isNonEmptyString(name) ? name.trim() : "Error";
+    }
+    if (isNonEmptyString(err)) return err.trim();
+    const str = String(err);
+    return str.trim().length > 0 ? str.trim() : "executor threw an unknown error";
+  } catch {
+    return "executor threw an unstringifiable error";
   }
-  if (isNonEmptyString(err)) return err.trim();
-  const str = String(err);
-  return str.trim().length > 0 ? str.trim() : "executor threw an unknown error";
 }
 
 function pushUniqueNonEmpty(list: string[], value: unknown): void {
@@ -127,77 +134,120 @@ function pushUniqueNonEmpty(list: string[], value: unknown): void {
   }
 }
 
-function snapshotRoute(
-  route: ReviewSeatRoute | null | undefined,
-  seatNameOverride?: string,
-): ReviewSeatRoute | null {
-  if (!route || typeof route !== "object") return null;
-  const rawSeatName = seatNameOverride !== undefined ? seatNameOverride : route.seatName;
-  if (
-    !isNonEmptyString(rawSeatName) ||
-    !isNonEmptyString(route.family) ||
-    !isNonEmptyString(route.providerId) ||
-    !isNonEmptyString(route.model) ||
-    !isNonEmptyString(route.reasoningLevel) ||
-    typeof route.isCloud !== "boolean"
-  ) {
-    return null;
-  }
-  if (route.hostId !== null && typeof route.hostId !== "string") {
-    return null;
-  }
-  if (route.source !== "dispatch" && route.source !== "fallback" && route.source !== "override") {
-    return null;
-  }
-  if (route.routeId !== undefined && typeof route.routeId !== "string") {
-    return null;
-  }
-
-  const normalizedHostId = isNonEmptyString(route.hostId) ? route.hostId.trim() : null;
-  const cloned: ReviewSeatRoute = {
-    seatName: rawSeatName.trim(),
-    family: route.family.trim(),
-    providerId: route.providerId.trim(),
-    model: route.model.trim(),
-    reasoningLevel: route.reasoningLevel.trim(),
-    hostId: normalizedHostId,
-    isCloud: route.isCloud,
-    source: route.source,
-  };
-  if (isNonEmptyString(route.routeId)) {
-    cloned.routeId = route.routeId.trim();
-  }
-  return cloned;
-}
-
-function safeFallbackRouteFields(route: ReviewSeatRoute | null | undefined): {
+interface RouteFields {
   seatName: string;
   family: string;
   providerId: string;
   model: string;
   reasoningLevel: string;
   hostId: string | null;
-} {
-  const obj = route && typeof route === "object" ? route : null;
-  return {
-    seatName: isNonEmptyString(obj?.seatName) ? obj.seatName.trim() : "",
-    family: isNonEmptyString(obj?.family) ? obj.family.trim() : "",
-    providerId: isNonEmptyString(obj?.providerId) ? obj.providerId.trim() : "",
-    model: isNonEmptyString(obj?.model) ? obj.model.trim() : "",
-    reasoningLevel: isNonEmptyString(obj?.reasoningLevel) ? obj.reasoningLevel.trim() : "",
-    hostId: isNonEmptyString(obj?.hostId) ? obj.hostId.trim() : null,
+}
+
+const EMPTY_ROUTE_FIELDS: RouteFields = {
+  seatName: "",
+  family: "",
+  providerId: "",
+  model: "",
+  reasoningLevel: "",
+  hostId: null,
+};
+
+type SafeRead = { ok: true; value: unknown } | { ok: false };
+
+function readPropSafe(obj: object, key: string): SafeRead {
+  try {
+    return { ok: true, value: (obj as Record<string, unknown>)[key] };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function readDiagnosticString(read: SafeRead): string {
+  return read.ok && isNonEmptyString(read.value) ? read.value.trim() : "";
+}
+
+function captureRouteSnapshot(
+  route: unknown,
+  seatNameOverride?: string,
+): { ok: true; route: ReviewSeatRoute } | { ok: false; diagnostics: RouteFields } {
+  if (!route || typeof route !== "object") {
+    return {
+      ok: false,
+      diagnostics:
+        seatNameOverride !== undefined && isNonEmptyString(seatNameOverride)
+          ? { ...EMPTY_ROUTE_FIELDS, seatName: seatNameOverride.trim() }
+          : { ...EMPTY_ROUTE_FIELDS },
+    };
+  }
+
+  const seatNameRead: SafeRead =
+    seatNameOverride !== undefined
+      ? { ok: true, value: seatNameOverride }
+      : readPropSafe(route, "seatName");
+  const familyRead = readPropSafe(route, "family");
+  const providerIdRead = readPropSafe(route, "providerId");
+  const modelRead = readPropSafe(route, "model");
+  const reasoningLevelRead = readPropSafe(route, "reasoningLevel");
+  const hostIdRead = readPropSafe(route, "hostId");
+  const isCloudRead = readPropSafe(route, "isCloud");
+  const sourceRead = readPropSafe(route, "source");
+  const routeIdRead = readPropSafe(route, "routeId");
+
+  const normalizedHostId =
+    hostIdRead.ok && isNonEmptyString(hostIdRead.value) ? hostIdRead.value.trim() : null;
+
+  const diagnostics: RouteFields = {
+    seatName: readDiagnosticString(seatNameRead),
+    family: readDiagnosticString(familyRead),
+    providerId: readDiagnosticString(providerIdRead),
+    model: readDiagnosticString(modelRead),
+    reasoningLevel: readDiagnosticString(reasoningLevelRead),
+    hostId: normalizedHostId,
   };
+
+  if (
+    !seatNameRead.ok ||
+    !familyRead.ok ||
+    !providerIdRead.ok ||
+    !modelRead.ok ||
+    !reasoningLevelRead.ok ||
+    !hostIdRead.ok ||
+    !isCloudRead.ok ||
+    !sourceRead.ok ||
+    !routeIdRead.ok ||
+    !isNonEmptyString(seatNameRead.value) ||
+    !isNonEmptyString(familyRead.value) ||
+    !isNonEmptyString(providerIdRead.value) ||
+    !isNonEmptyString(modelRead.value) ||
+    !isNonEmptyString(reasoningLevelRead.value) ||
+    typeof isCloudRead.value !== "boolean" ||
+    (hostIdRead.value !== null && typeof hostIdRead.value !== "string") ||
+    (sourceRead.value !== "dispatch" &&
+      sourceRead.value !== "fallback" &&
+      sourceRead.value !== "override") ||
+    (routeIdRead.value !== undefined && typeof routeIdRead.value !== "string")
+  ) {
+    return { ok: false, diagnostics };
+  }
+
+  const cloned: ReviewSeatRoute = {
+    seatName: seatNameRead.value.trim(),
+    family: familyRead.value.trim(),
+    providerId: providerIdRead.value.trim(),
+    model: modelRead.value.trim(),
+    reasoningLevel: reasoningLevelRead.value.trim(),
+    hostId: normalizedHostId,
+    isCloud: isCloudRead.value,
+    source: sourceRead.value,
+  };
+  if (isNonEmptyString(routeIdRead.value)) {
+    cloned.routeId = routeIdRead.value.trim();
+  }
+  return { ok: true, route: cloned };
 }
 
 function buildFailedOutcome(
-  routeFields: {
-    seatName: string;
-    family: string;
-    providerId: string;
-    model: string;
-    reasoningLevel: string;
-    hostId: string | null;
-  },
+  routeFields: RouteFields,
   attempts: number,
   error: string,
   threadIds: string[] = [],
@@ -268,17 +318,43 @@ async function invokeExecutorSafely(
         environmentId: null,
       };
     }
+
+    const record = res as unknown as Record<string, unknown>;
+    const rawOk = record.ok;
+    const rawReplyText = record.replyText;
+    const rawError = record.error;
+    const rawErrorCategory = record.errorCategory;
+    const rawThreadId = record.threadId;
+    const rawEnvironmentId = record.environmentId;
+
+    const threadId = typeof rawThreadId === "string" ? rawThreadId : null;
+    const environmentId = typeof rawEnvironmentId === "string" ? rawEnvironmentId : null;
+
+    if (typeof rawOk !== "boolean") {
+      return {
+        ok: false,
+        replyText: null,
+        error: "executor returned invalid result: non-boolean ok",
+        errorCategory: "other",
+        threadId,
+        environmentId,
+      };
+    }
+
     const category =
-      typeof res.errorCategory === "string" && VALID_ERROR_CATEGORIES.has(res.errorCategory)
-        ? (res.errorCategory as SeatErrorCategory)
+      rawOk === false &&
+      typeof rawErrorCategory === "string" &&
+      VALID_ERROR_CATEGORIES.has(rawErrorCategory)
+        ? (rawErrorCategory as SeatErrorCategory)
         : undefined;
+
     return {
-      ok: res.ok === true,
-      replyText: typeof res.replyText === "string" ? res.replyText : null,
-      error: typeof res.error === "string" ? res.error : null,
+      ok: rawOk,
+      replyText: typeof rawReplyText === "string" ? rawReplyText : null,
+      error: typeof rawError === "string" ? rawError : null,
       ...(category ? { errorCategory: category } : {}),
-      threadId: typeof res.threadId === "string" ? res.threadId : null,
-      environmentId: typeof res.environmentId === "string" ? res.environmentId : null,
+      threadId,
+      environmentId,
     };
   } catch (err) {
     return {
@@ -303,35 +379,52 @@ export function isQoderProvider(providerId: string): boolean {
  * quota/auth/entitlement/unknown_model executor failures).
  */
 export async function runSeatWithRetry(opts: RunSeatWithRetryInput): Promise<SeatOutcome> {
-  const primaryRoute = snapshotRoute(opts?.route);
-  if (!primaryRoute) {
-    return buildFailedOutcome(
-      safeFallbackRouteFields(opts?.route),
-      0,
-      "invalid primary seat route",
-    );
+  if (!opts || typeof opts !== "object") {
+    return buildFailedOutcome(EMPTY_ROUTE_FIELDS, 0, "invalid input");
   }
-  if (!isNonEmptyString(opts.reviewRunId)) {
+  const routeRead = readPropSafe(opts, "route");
+  const primarySnap = captureRouteSnapshot(routeRead.ok ? routeRead.value : undefined);
+  if (!primarySnap.ok) {
+    return buildFailedOutcome(primarySnap.diagnostics, 0, "invalid primary seat route");
+  }
+  const primaryRoute = primarySnap.route;
+
+  const reviewRunIdRead = readPropSafe(opts, "reviewRunId");
+  if (!reviewRunIdRead.ok || !isNonEmptyString(reviewRunIdRead.value)) {
     return buildFailedOutcome(primaryRoute, 0, "invalid reviewRunId");
   }
-  if (typeof opts.headSha !== "string" || !GIT_OID_RE.test(opts.headSha)) {
+  const headShaRead = readPropSafe(opts, "headSha");
+  if (
+    !headShaRead.ok ||
+    typeof headShaRead.value !== "string" ||
+    !GIT_OID_RE.test(headShaRead.value)
+  ) {
     return buildFailedOutcome(primaryRoute, 0, "invalid headSha");
   }
-  if (!isNonEmptyString(opts.baseBrief)) {
+  const baseBriefRead = readPropSafe(opts, "baseBrief");
+  if (!baseBriefRead.ok || !isNonEmptyString(baseBriefRead.value)) {
     return buildFailedOutcome(primaryRoute, 0, "invalid baseBrief");
   }
-  if (typeof opts.executor !== "function") {
+  const executorRead = readPropSafe(opts, "executor");
+  if (!executorRead.ok || typeof executorRead.value !== "function") {
     return buildFailedOutcome(primaryRoute, 0, "invalid executor");
   }
 
-  const reviewRunId = opts.reviewRunId.trim();
-  const headSha = opts.headSha;
-  const baseBrief = opts.baseBrief;
-  const allowCheckout = opts.allowCheckout === true;
-  const allowSolFormat = opts.allowSolFormat === true;
-  const fallbackRoute = opts.fallbackRoute
-    ? snapshotRoute(opts.fallbackRoute, primaryRoute.seatName)
-    : null;
+  const allowCheckoutRead = readPropSafe(opts, "allowCheckout");
+  const allowSolFormatRead = readPropSafe(opts, "allowSolFormat");
+  const fallbackRouteRead = readPropSafe(opts, "fallbackRoute");
+
+  const reviewRunId = reviewRunIdRead.value.trim();
+  const headSha = headShaRead.value;
+  const baseBrief = baseBriefRead.value;
+  const executor = executorRead.value as SeatExecutor;
+  const allowCheckout = allowCheckoutRead.ok && allowCheckoutRead.value === true;
+  const allowSolFormat = allowSolFormatRead.ok && allowSolFormatRead.value === true;
+  const fallbackSnap =
+    fallbackRouteRead.ok && fallbackRouteRead.value
+      ? captureRouteSnapshot(fallbackRouteRead.value, primaryRoute.seatName)
+      : null;
+  const fallbackRoute = fallbackSnap?.ok ? fallbackSnap.route : null;
 
   const canUseCheckoutAttempt1 =
     allowCheckout &&
@@ -347,7 +440,7 @@ export async function runSeatWithRetry(opts: RunSeatWithRetryInput): Promise<Sea
   const threadIds: string[] = [];
   const environmentIds: string[] = [];
 
-  const res1 = await invokeExecutorSafely(opts.executor, {
+  const res1 = await invokeExecutorSafely(executor, {
     reviewRunId,
     seatName: primaryRoute.seatName,
     route: primaryRoute,
@@ -395,7 +488,7 @@ export async function runSeatWithRetry(opts: RunSeatWithRetryInput): Promise<Sea
     fallbackRoute !== null;
   const retryRoute = canSwapFallback && fallbackRoute ? fallbackRoute : primaryRoute;
 
-  const res2 = await invokeExecutorSafely(opts.executor, {
+  const res2 = await invokeExecutorSafely(executor, {
     reviewRunId,
     seatName: primaryRoute.seatName,
     route: retryRoute,
