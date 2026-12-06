@@ -380,28 +380,35 @@ export function buildStewardWakePrompt(input: {
     `PR base ref (untrusted, JSON): ${formatUntrustedJsonString(watch.baseBranch)}`,
     `Watch ID: ${watchId} | Primary cause (untrusted, JSON): ${formatUntrustedJsonString(transition.causeKey)}`,
     `Budgets: pushes for cause=${rawUsedPushes}/${maxPushesPerCause}, base merges=${watch.behindMergesCount}/${MAX_BEHIND_MERGES}, reruns per job<=${MAX_RERUNS_PER_JOB}.`,
-    `Merge status: dirty=${Boolean(transition.isDirty)}, behind=${Boolean(transition.isBehind)}.`,
+    `Merge status: dirty=${transition.isDirty === true}, behind=${transition.isBehind === true}.`,
   ];
 
-  if (
-    containerGates &&
-    (containerGates.hasBootstrapCloudroom ||
-      containerGates.hasMergeEligibilityScript ||
-      containerGates.hasKiriRunner)
-  ) {
+  const hasBootstrapCloudroom = containerGates?.hasBootstrapCloudroom === true;
+  const hasMergeEligibilityScript = containerGates?.hasMergeEligibilityScript === true;
+  const hasKiriRunner = containerGates?.hasKiriRunner === true;
+  if (containerGates && (hasBootstrapCloudroom || hasMergeEligibilityScript || hasKiriRunner)) {
     if (typeof containerGates.repoKind !== "string" || !REPO_KIND_RE.test(containerGates.repoKind)) {
       throw new Error(`Invalid containerGates repoKind "${String(containerGates.repoKind)}".`);
     }
+    const inCloudSandbox = containerGates.inCloudSandbox === true;
+    const supportedForBase = containerGates.supportedForBase === true;
     lines.push(
-      `Container merge-guard gates: repoKind=${containerGates.repoKind}, inCloudSandbox=${Boolean(containerGates.inCloudSandbox)}, supportedForBase=${Boolean(containerGates.supportedForBase)}, bootstrap=${Boolean(containerGates.hasBootstrapCloudroom)}, mergeEligibility=${Boolean(containerGates.hasMergeEligibilityScript)}, kiriRunner=${Boolean(containerGates.hasKiriRunner)}.`,
+      `Container merge-guard gates: repoKind=${containerGates.repoKind}, inCloudSandbox=${inCloudSandbox}, supportedForBase=${supportedForBase}, bootstrap=${hasBootstrapCloudroom}, mergeEligibility=${hasMergeEligibilityScript}, kiriRunner=${hasKiriRunner}.`,
     );
-    if (!containerGates.supportedForBase) {
-      if (containerGates.unsupportedReason) {
+    if (!supportedForBase) {
+      if (
+        typeof containerGates.unsupportedReason === "string" &&
+        containerGates.unsupportedReason.length > 0
+      ) {
         lines.push(
           `Container gate restriction (untrusted details, JSON): ${formatUntrustedJsonString(containerGates.unsupportedReason)}`,
         );
       }
-    } else if (containerGates.inCloudSandbox && containerGates.recommendedGateCommand) {
+    } else if (
+      inCloudSandbox &&
+      typeof containerGates.recommendedGateCommand === "string" &&
+      containerGates.recommendedGateCommand.length > 0
+    ) {
       const safeCommand = assertSafeSingleLineCommand(containerGates.recommendedGateCommand);
       lines.push(`Cloud sandbox gate command: ${safeCommand}`);
     }
@@ -469,7 +476,7 @@ export function buildStewardWakePrompt(input: {
             : "";
         loc = `${formatUntrustedJsonString(c.path)}${lineSuffix}`;
       }
-      const hideTag = c.mayHide ? " mayHide" : "";
+      const hideTag = c.mayHide === true ? " mayHide" : "";
       lines.push(
         `- [id=${formatUntrustedJsonString(c.id)} author=${formatUntrustedJsonString(c.authorLogin)} loc=${loc}${hideTag}]: ${formatUntrustedJsonString(c.body)}`,
       );
@@ -481,7 +488,11 @@ export function buildStewardWakePrompt(input: {
     }
   }
 
-  if (repoSkill?.found && typeof repoSkill.content === "string" && repoSkill.content.trim().length > 0) {
+  if (
+    repoSkill?.found === true &&
+    typeof repoSkill.content === "string" &&
+    repoSkill.content.trim().length > 0
+  ) {
     const normalizedContent = stripLoneSurrogates(repoSkill.content).replace(/\r\n?/gu, "\n");
     const bounded = boundFencedMarkdown(normalizedContent, maxRepoSkillBytes);
     const sourceLabel = formatUntrustedJsonString(repoSkill.sourcePath ?? "(unknown)");

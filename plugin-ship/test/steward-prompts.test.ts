@@ -314,9 +314,75 @@ describe("PR Steward prompt builders (PR 4B-2)", () => {
       expect(noCmdPrompt).not.toContain("Cloud sandbox gate command:");
     }
 
+    // S6: Non-boolean truthy gate flags ("false") never pass as true
+    const stringFalseSupportedPrompt = buildStewardWakePrompt({
+      watch: makeWatch(),
+      transition: makeWakeTransition({
+        isDirty: "false" as unknown as boolean,
+        isBehind: "false" as unknown as boolean,
+        failingChecks: [],
+        pendingChecks: [],
+        unseenComments: [
+          makeComment({
+            id: "c-str-false",
+            body: "plain text",
+            mayHide: "false" as unknown as boolean,
+          }),
+        ],
+      }),
+      repoSkill: {
+        found: "false" as unknown as boolean,
+        sourcePath: ".claude/skills/repo/SKILL.md",
+        content: "should not appear",
+      },
+      containerGates: {
+        repoKind: "pmzbot",
+        hasBootstrapCloudroom: true,
+        hasMergeEligibilityScript: "false" as unknown as boolean,
+        hasKiriRunner: "false" as unknown as boolean,
+        inCloudSandbox: true,
+        supportedForBase: "false" as unknown as boolean,
+        unsupportedReason: null,
+        recommendedGateCommand: "bash scripts/ci/bootstrap-cloudroom.sh",
+      },
+      maxPushesPerCause: 3,
+    });
+    expect(stringFalseSupportedPrompt).toContain("Merge status: dirty=false, behind=false.");
+    expect(stringFalseSupportedPrompt).not.toContain("mayHide");
+    expect(stringFalseSupportedPrompt).toContain(
+      "inCloudSandbox=true, supportedForBase=false, bootstrap=true, mergeEligibility=false, kiriRunner=false.",
+    );
+    expect(stringFalseSupportedPrompt).not.toContain("Cloud sandbox gate command:");
+    expect(stringFalseSupportedPrompt).not.toContain("should not appear");
+
+    const stringFalseSandboxPrompt = buildStewardWakePrompt({
+      watch: makeWatch(),
+      transition: makeWakeTransition({ failingChecks: [], pendingChecks: [], unseenComments: [] }),
+      repoSkill: null,
+      containerGates: {
+        repoKind: "pmzbot",
+        hasBootstrapCloudroom: true,
+        hasMergeEligibilityScript: false,
+        hasKiriRunner: false,
+        inCloudSandbox: "false" as unknown as boolean,
+        supportedForBase: true,
+        unsupportedReason: null,
+        recommendedGateCommand: "bash scripts/ci/bootstrap-cloudroom.sh",
+      },
+      maxPushesPerCause: 3,
+    });
+    expect(stringFalseSandboxPrompt).toContain(
+      "inCloudSandbox=false, supportedForBase=true, bootstrap=true, mergeEligibility=false, kiriRunner=false.",
+    );
+    expect(stringFalseSandboxPrompt).not.toContain("Cloud sandbox gate command:");
+
     // S2: Real state-machine transition selecting 21st comment when first 20 exhausted budgets retains 21st comment & body inside 20-item cap
     const comments22 = Array.from({ length: 22 }, (_, i) =>
-      makeComment({ id: `c-${i}`, body: `Unique body ${i}` }),
+      makeComment({
+        id: `c-${i}`,
+        body: `Unique body ${i}`,
+        createdAt: `2026-12-05T10:${String(i).padStart(2, "0")}:00Z`,
+      }),
     );
     const exhaustedCounts: Record<string, number> = {};
     for (let i = 0; i < 20; i++) {
@@ -366,6 +432,7 @@ describe("PR Steward prompt builders (PR 4B-2)", () => {
     });
     expect(realTransition.type).toBe("wake_worker");
     if (realTransition.type === "wake_worker") {
+      expect(realTransition.unseenComments.findIndex((c) => c.id === "c-20")).toBe(20);
       expect(realTransition.causeKey).toBe("comment:c-20");
       const wakeFromStateMachine = buildStewardWakePrompt({
         watch: makeWatch({ causePushCounts: exhaustedCounts }),
