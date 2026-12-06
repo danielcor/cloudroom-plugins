@@ -143,7 +143,6 @@ const DEFAULT_THROWN_ERROR = "Triad review seat runner threw an unexpected error
 const MAX_SHORT_STRING_LEN = 256;
 const MAX_ROUTES = 128;
 const MAX_FINDINGS = 1_000;
-const MAX_IDS = 128;
 
 function hasLoneSurrogate(value: string): boolean {
   for (let i = 0; i < value.length; i++) {
@@ -188,13 +187,18 @@ function readDataPropNoGetter(
   }
 }
 
-function getSafeArrayLength(value: unknown, maxLen: number): number | null {
+function getSafeArrayLength(value: unknown, maxLen?: number): number | null {
   try {
     if (value === null || typeof value !== "object" || types.isProxy(value) || !Array.isArray(value)) {
       return null;
     }
     const len = value.length;
-    if (typeof len !== "number" || !Number.isSafeInteger(len) || len < 0 || len > maxLen) {
+    if (
+      typeof len !== "number" ||
+      !Number.isSafeInteger(len) ||
+      len < 0 ||
+      (maxLen !== undefined && len > maxLen)
+    ) {
       return null;
     }
     return len;
@@ -343,6 +347,10 @@ function validateAndCloneRoute(raw: unknown): TriadReviewSeatRoute | null {
       sourceRead.value !== "fallback" &&
       sourceRead.value !== "override")
   ) {
+    return null;
+  }
+
+  if (isCloudRead.value && hostId.value !== null && !isCloudHostId(hostId.value)) {
     return null;
   }
 
@@ -526,13 +534,15 @@ function validateFinding(raw: unknown): ParsedReviewFinding | null {
   };
 }
 
-function snapshotIdList(raw: unknown): string[] | null {
-  const snap = snapshotSafeArray(raw, MAX_IDS);
+function snapshotIdList(raw: unknown, maxEntries: number): string[] | null {
+  const snap = snapshotSafeArray(raw, maxEntries);
   if (!snap.ok) return null;
   const out: string[] = [];
+  const seen = new Set<string>();
   for (const item of snap.items) {
     const clean = sanitizeSingleLineString(item, null);
-    if (!clean) return null;
+    if (!clean || seen.has(clean)) return null;
+    seen.add(clean);
     out.push(clean);
   }
   return out;
@@ -697,8 +707,15 @@ function validateAndNormalizeSeatOutcome(
     fallbackRoute !== null &&
     matchesRouteIdentity(executedRoute, fallbackRoute);
 
-  const snappedThreadIds = snapshotIdList(threadIdsRead.value);
-  const snappedEnvironmentIds = snapshotIdList(environmentIdsRead.value);
+  const validAttemptCount =
+    attemptsRead.value === 0 || attemptsRead.value === 1 || attemptsRead.value === 2
+      ? attemptsRead.value
+      : null;
+
+  const snappedThreadIds =
+    validAttemptCount !== null ? snapshotIdList(threadIdsRead.value, validAttemptCount) : null;
+  const snappedEnvironmentIds =
+    validAttemptCount !== null ? snapshotIdList(environmentIdsRead.value, validAttemptCount) : null;
 
   const hasValidAttribution =
     typeof seatNameRead.value === "string" &&
@@ -706,9 +723,9 @@ function validateAndNormalizeSeatOutcome(
     executedRoute !== null &&
     snappedThreadIds !== null &&
     snappedEnvironmentIds !== null &&
-    ((attemptsRead.value === 0 || attemptsRead.value === 1)
+    ((validAttemptCount === 0 || validAttemptCount === 1)
       ? matchesPrimary
-      : attemptsRead.value === 2 && (matchesPrimary || matchesFallback));
+      : validAttemptCount === 2 && (matchesPrimary || matchesFallback));
 
   const failNormalized = (reason: string): TriadReviewSeatOutcome =>
     hasValidAttribution && executedRoute !== null && typeof attemptsRead.value === "number"
@@ -908,7 +925,7 @@ export async function runTriadReview(
     return incompleteTriadOutput();
   }
 
-  const seatsLen = getSafeArrayLength(seatsRead.value, MAX_ROUTES);
+  const seatsLen = getSafeArrayLength(seatsRead.value);
   if (seatsLen === null || seatsLen === 0) {
     return incompleteTriadOutput();
   }
@@ -916,8 +933,9 @@ export async function runTriadReview(
   const seatsArr = seatsRead.value as unknown[];
   const pool: TriadReviewSeatRoute[] = [];
   let distinctSeats: TriadReviewSeatRoute[] = [];
+  const primaryLimit = Math.min(seatsLen, MAX_ROUTES);
 
-  for (let i = 0; i < seatsLen; i++) {
+  for (let i = 0; i < primaryLimit; i++) {
     const elem = readOwnArrayElement(seatsArr, i);
     if (!elem.ok) {
       return incompleteTriadOutput();
@@ -960,20 +978,21 @@ export async function runTriadReview(
     distinctSeats = pair ?? (pool.length > 0 ? [pool[0]!] : []);
   }
 
-  if (distinctSeats.length === 0) {
+  if (distinctSeats.length === 0 || (distinctSeats.length < TARGET_TRIAD_SEATS && seatsLen > MAX_ROUTES)) {
     return incompleteTriadOutput();
   }
 
   const selectedFamilies = new Set(distinctSeats.map((s) => toAsciiLower(s.family)));
   const distinctFallbacks: TriadReviewSeatRoute[] = [];
   if (fallbackPoolRead.value !== undefined) {
-    const fallbackLen = getSafeArrayLength(fallbackPoolRead.value, MAX_ROUTES);
+    const fallbackLen = getSafeArrayLength(fallbackPoolRead.value);
     if (fallbackLen === null) {
       return incompleteTriadOutput();
     }
     const fallbackArr = fallbackPoolRead.value as unknown[];
     const seenFallbackFamilies = new Set<string>();
-    for (let i = 0; i < fallbackLen && distinctFallbacks.length < distinctSeats.length; i++) {
+    const fallbackLimit = Math.min(fallbackLen, MAX_ROUTES);
+    for (let i = 0; i < fallbackLimit && distinctFallbacks.length < distinctSeats.length; i++) {
       const elem = readOwnArrayElement(fallbackArr, i);
       if (!elem.ok) {
         return incompleteTriadOutput();
@@ -994,6 +1013,9 @@ export async function runTriadReview(
       }
       seenFallbackFamilies.add(candFam);
       distinctFallbacks.push(candidate);
+    }
+    if (distinctFallbacks.length < distinctSeats.length && fallbackLen > MAX_ROUTES) {
+      return incompleteTriadOutput();
     }
   }
 

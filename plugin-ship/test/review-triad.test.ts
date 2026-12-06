@@ -360,7 +360,7 @@ describe("3-family triad review orchestrator (PR 3A-1g)", () => {
     ]);
   });
 
-  it("stops reading primary and fallback arrays once slots are filled without invoking later getters (S5)", async () => {
+  it("stops reading primary and fallback arrays once slots are filled including >128-element pools without invoking later getters (S5)", async () => {
     let fourthPrimaryGetterCalled = false;
     const seatsWithTrailingGetter: TriadReviewSeatRoute[] = [
       makeRoute("s1", "anthropic"),
@@ -402,9 +402,67 @@ describe("3-family triad review orchestrator (PR 3A-1g)", () => {
     expect(out.verdict).toBe("APPROVE");
     expect(fourthPrimaryGetterCalled).toBe(false);
     expect(fourthFallbackGetterCalled).toBe(false);
+
+    // 129-length pools filling slots in indices 0..2 must succeed without inspecting index 128
+    const longPrimaries: TriadReviewSeatRoute[] = [
+      makeRoute("lp1", "anthropic"),
+      makeRoute("lp2", "openai"),
+      makeRoute("lp3", "xai"),
+      ...Array.from({ length: 125 }, (_, i) => makeRoute(`pad-p-${i}`, "anthropic")),
+    ];
+    longPrimaries.length = 129;
+    let tailPrimaryGetterCalled = false;
+    Object.defineProperty(longPrimaries, "128", {
+      enumerable: true,
+      configurable: true,
+      get() {
+        tailPrimaryGetterCalled = true;
+        return makeRoute("tail-p", "google");
+      },
+    });
+
+    const longFallbacks: TriadReviewSeatRoute[] = [
+      makeRoute("lfb1", "google", { source: "fallback" }),
+      makeRoute("lfb2", "qwen", { source: "fallback" }),
+      makeRoute("lfb3", "deepseek", { source: "fallback" }),
+      ...Array.from({ length: 125 }, (_, i) =>
+        makeRoute(`pad-f-${i}`, "google", { source: "fallback" }),
+      ),
+    ];
+    longFallbacks.length = 129;
+    let tailFallbackGetterCalled = false;
+    Object.defineProperty(longFallbacks, "128", {
+      enumerable: true,
+      configurable: true,
+      get() {
+        tailFallbackGetterCalled = true;
+        return makeRoute("tail-f", "mistral", { source: "fallback" });
+      },
+    });
+
+    const out129 = await runTriadReview(
+      makeInput({ seats: longPrimaries, fallbackPool: longFallbacks }),
+      dummyExecutor,
+      async (params) => outcomeForRoute(params.route),
+    );
+    expect(out129.verdict).toBe("APPROVE");
+    expect(tailPrimaryGetterCalled).toBe(false);
+    expect(tailFallbackGetterCalled).toBe(false);
+
+    // 129-length pool that fails to fill 3 compatible primaries within 128 inspected items returns INCOMPLETE
+    const unfillable129 = Array.from({ length: 129 }, (_, i) =>
+      makeRoute(`same-${i}`, "anthropic"),
+    );
+    const unfillableOut = await runTriadReview(
+      makeInput({ seats: unfillable129 }),
+      dummyExecutor,
+      async (params) => outcomeForRoute(params.route),
+    );
+    expect(unfillableOut.verdict).toBe("INCOMPLETE");
+    expect(unfillableOut.seatOutcomes).toEqual([]);
   });
 
-  it("assigns distinct-family fallbacks and enforces failed-outcome provenance restrictions (S4)", async () => {
+  it("excludes primary and duplicate fallback families, deduplicates fallback assignments, and bounds/dedups failed attribution (S4, S8)", async () => {
     const primaryAnth = makeRoute("seat-anth", "anthropic", {
       providerId: "Claude",
       model: "Claude-Opus-4-6",
@@ -415,12 +473,28 @@ describe("3-family triad review orchestrator (PR 3A-1g)", () => {
     const primaryOpenai = makeRoute("seat-openai", "openai");
     const primaryXai = makeRoute("seat-xai", "xai");
 
+    const fbPrimaryFam = makeRoute("fb-anth", "Anthropic", {
+      providerId: "claude",
+      model: "claude-sonnet",
+      hostId: null,
+      isCloud: true,
+      routeId: "r-fb-anth",
+      source: "fallback",
+    });
     const fbGoogle = makeRoute("fb-google", "google", {
       providerId: "gemini",
       model: "gemini-3-pro",
       hostId: null,
       isCloud: true,
       routeId: "r-google",
+      source: "fallback",
+    });
+    const fbGoogleDup = makeRoute("fb-google-dup", "Google", {
+      providerId: "gemini",
+      model: "gemini-3-flash",
+      hostId: "host-local",
+      isCloud: false,
+      routeId: "r-google-dup",
       source: "fallback",
     });
     const fbQwen = makeRoute("fb-qwen", "qwen", {
@@ -432,13 +506,18 @@ describe("3-family triad review orchestrator (PR 3A-1g)", () => {
       source: "fallback",
     });
 
+    const assignedFallbacks: Array<{ primary: string; fallback: TriadReviewSeatRoute | null }> = [];
     const outFallbackSuccess = await runTriadReview(
       makeInput({
         seats: [primaryAnth, primaryOpenai, primaryXai],
-        fallbackPool: [fbGoogle, fbQwen],
+        fallbackPool: [fbPrimaryFam, fbGoogle, fbGoogleDup, fbQwen],
       }),
       dummyExecutor,
       async (params) => {
+        assignedFallbacks.push({
+          primary: params.route.seatName,
+          fallback: params.fallbackRoute ?? null,
+        });
         if (params.route.seatName === "seat-anth") {
           return {
             seatName: "seat-anth",
@@ -461,10 +540,15 @@ describe("3-family triad review orchestrator (PR 3A-1g)", () => {
         return outcomeForRoute(params.route);
       },
     );
+    expect(assignedFallbacks).toEqual([
+      { primary: "seat-anth", fallback: expect.objectContaining({ routeId: "r-google", family: "google" }) },
+      { primary: "seat-openai", fallback: expect.objectContaining({ routeId: "r-qwen", family: "qwen" }) },
+      { primary: "seat-xai", fallback: null },
+    ]);
     expect(outFallbackSuccess.verdict).toBe("APPROVE");
     expect(outFallbackSuccess.validSeats).toBe(3);
 
-    // S4: spoofed ok=false attribution replaced with generic primary failure; valid primary/fallback failure attribution preserved
+    // S4: spoofed route OR invalid/duplicate ID count for attempts resets attribution on ok=false
     const failAttributionOut = await runTriadReview(
       makeInput({
         seats: [primaryAnth, primaryOpenai, primaryXai],
@@ -510,12 +594,23 @@ describe("3-family triad review orchestrator (PR 3A-1g)", () => {
             environmentIds: [],
           };
         }
-        return outcomeForRoute(params.route);
+        // attempts=0 paired with non-empty threadIds is impossible and must reset
+        return {
+          ...outcomeForRoute(params.route),
+          context: null,
+          ok: false,
+          attempts: 0,
+          verdict: null,
+          score: null,
+          error: "bad zero-attempt ids",
+          threadIds: ["thr-impossible"],
+          environmentIds: [],
+        };
       },
     );
 
     expect(failAttributionOut.verdict).toBe("INCOMPLETE");
-    expect(failAttributionOut.validSeats).toBe(1);
+    expect(failAttributionOut.validSeats).toBe(0);
     expect(failAttributionOut.seatOutcomes[0]).toEqual({
       seatName: "seat-anth",
       family: "anthropic",
@@ -542,6 +637,57 @@ describe("3-family triad review orchestrator (PR 3A-1g)", () => {
         threadIds: ["thr-1", "thr-2"],
       }),
     );
+    expect(failAttributionOut.seatOutcomes[2]).toEqual(
+      expect.objectContaining({
+        seatName: "seat-xai",
+        attempts: 0,
+        threadIds: [],
+        environmentIds: [],
+        error: "Seat runner returned an invalid failure outcome.",
+      }),
+    );
+
+    // S4: attempts=1 with 2 threadIds or attempts=2 with duplicate environmentIds on ok=false also resets
+    const badIdCountsOut = await runTriadReview(
+      makeInput({
+        seats: [primaryAnth, primaryOpenai, primaryXai],
+        fallbackPool: [fbGoogle, fbQwen],
+      }),
+      dummyExecutor,
+      async (params) => {
+        if (params.route.seatName === "seat-anth") {
+          return {
+            ...outcomeForRoute(params.route),
+            context: null,
+            ok: false,
+            attempts: 1,
+            verdict: null,
+            score: null,
+            error: "err",
+            threadIds: ["thr-1", "thr-2"],
+            environmentIds: [],
+          };
+        }
+        if (params.route.seatName === "seat-openai") {
+          return {
+            ...outcomeForRoute(params.route),
+            context: null,
+            ok: false,
+            attempts: 2,
+            verdict: null,
+            score: null,
+            error: "err",
+            threadIds: ["thr-1"],
+            environmentIds: ["env-dup", "env-dup"],
+          };
+        }
+        return outcomeForRoute(params.route);
+      },
+    );
+    expect(badIdCountsOut.seatOutcomes[0]?.attempts).toBe(0);
+    expect(badIdCountsOut.seatOutcomes[0]?.threadIds).toEqual([]);
+    expect(badIdCountsOut.seatOutcomes[1]?.attempts).toBe(0);
+    expect(badIdCountsOut.seatOutcomes[1]?.environmentIds).toEqual([]);
   });
 
   it("isolates thrown unstringifiable/proxy/getter errors and preserves blocking CHANGES findings", async () => {
@@ -595,7 +741,7 @@ describe("3-family triad review orchestrator (PR 3A-1g)", () => {
     expect(twoApproveOneThrows.meanScore).toBe(10);
   });
 
-  it("fails closed per seat on impossible route/attempt/context/identity/score/path combinations", async () => {
+  it("fails closed per seat on impossible route/attempt/context/identity/score/path/id combinations (S4, S8)", async () => {
     const seats = [
       makeRoute("seat-local", "anthropic", { isCloud: false, hostId: "host-local" }),
       makeRoute("seat-cloud", "openai", { isCloud: true, hostId: null }),
@@ -637,9 +783,46 @@ describe("3-family triad review orchestrator (PR 3A-1g)", () => {
     expect(out.meanScore).toBeNull();
     expect(out.findings).toEqual([]);
     expect(out.seatOutcomes.every((s) => s.ok === false)).toBe(true);
+
+    // S8 & S4: fallback on attempt 1, case-changed model, and excess/duplicate IDs on ok=true fail closed
+    const badAttempt1AndIds = await runTriadReview(
+      makeInput({
+        seats: [
+          makeRoute("s1", "anthropic"),
+          makeRoute("s2", "openai"),
+          makeRoute("s3", "xai"),
+        ],
+        fallbackPool: [makeRoute("fb-g", "google", { source: "fallback" })],
+      }),
+      dummyExecutor,
+      async (params) => {
+        if (params.route.seatName === "s1") {
+          return {
+            ...outcomeForRoute(params.fallbackRoute!),
+            seatName: "s1",
+            attempts: 1,
+            context: "diff-only",
+            threadIds: ["thr-1"],
+          };
+        }
+        if (params.route.seatName === "s2") {
+          return outcomeForRoute(params.route, {
+            model: "OPENAI-MODEL",
+          });
+        }
+        return outcomeForRoute(params.route, {
+          attempts: 2,
+          context: "diff-only",
+          threadIds: ["thr-dup", "thr-dup"],
+        });
+      },
+    );
+    expect(badAttempt1AndIds.verdict).toBe("INCOMPLETE");
+    expect(badAttempt1AndIds.validSeats).toBe(0);
+    expect(badAttempt1AndIds.seatOutcomes.every((s) => s.ok === false)).toBe(true);
   });
 
-  it("rejects invalid inputs, sparse arrays, proxies, and getters without calling runSeat or invoking getters", async () => {
+  it("rejects invalid inputs, contradictory cloud+host routes, sparse arrays, proxies, and getters without calling runSeat or invoking getters (S7)", async () => {
     const runSeat = vi.fn(async (params: TriadReviewSeatRunnerParams) => outcomeForRoute(params.route));
 
     for (const bad of [
@@ -651,6 +834,22 @@ describe("3-family triad review orchestrator (PR 3A-1g)", () => {
       makeInput({ intent: "line1\nline2" }),
       makeInput({ outOfScope: "bad\u0007text" }),
       makeInput({ allowCheckout: "no" as unknown as boolean }),
+      makeInput({
+        seats: [
+          makeRoute("bad-cloud", "anthropic", { isCloud: true, hostId: "host-local" }),
+          makeRoute("s2", "openai"),
+          makeRoute("s3", "xai"),
+        ],
+      }),
+      makeInput({
+        fallbackPool: [
+          makeRoute("fb-bad-cloud", "google", {
+            isCloud: true,
+            hostId: "host-local",
+            source: "fallback",
+          }),
+        ],
+      }),
       makeInput({
         fallbackPool: [makeRoute("fb1", "google", { source: "bad" as "fallback" })],
       }),
