@@ -111,6 +111,12 @@ function insertRawRow(
   );
 }
 
+function encodeDbText(value: string, encoding: "UTF-8" | "UTF-16le" | "UTF-16be"): Buffer {
+  if (encoding === "UTF-8") return Buffer.from(value, "utf8");
+  const le = Buffer.from(value, "utf16le");
+  return encoding === "UTF-16be" ? le.swap16() : le;
+}
+
 describe("ApprovalRunStore", () => {
   it("inserts, fetches, and normalizes 40/64-hex SHAs, repo slugs, and minimal or optional inputs", () => {
     const db = createDb();
@@ -145,6 +151,7 @@ describe("ApprovalRunStore", () => {
     expect(store.getApprovalRun("missing_id")).toBeNull();
 
     const cacheJson = JSON.stringify({ [CLS_SHA_B.toUpperCase()]: cacheEntry });
+    const canonicalCacheJson = JSON.stringify({ [CLS_SHA_B]: cacheEntry });
     const fullInserted = store.insertApprovalRun(
       makeRunInput({
         id: "apr_full",
@@ -168,7 +175,7 @@ describe("ApprovalRunStore", () => {
       policySha: SHA1_B,
       mode: "off",
       verdictJson: makeRunInput().verdictJson,
-      classifierCacheJson: cacheJson,
+      classifierCacheJson: canonicalCacheJson,
       statusPosted: true,
       reviewPosted: false,
       createdAt: 200,
@@ -495,7 +502,7 @@ describe("ApprovalRunStore", () => {
       createdAt: 2000,
     });
 
-    // BLOB repo and BLOB head_sha never match LOWER() filters, but fail closed when scanned unfiltered
+    // BLOB repo and BLOB head_sha still surface and fail closed instead of hiding behind older rows
     insertRawRow(db, {
       id: "apr_blob_repo",
       repo: Buffer.from("acme/demo", "utf8"),
@@ -509,9 +516,7 @@ describe("ApprovalRunStore", () => {
       reviewPosted: 1,
       createdAt: 3000,
     });
-    expect(store.listApprovalRuns({ repo: "acme/demo", prNumber: 8 })).toEqual([]);
-    expect(store.listApprovalRuns({ prNumber: 8, headSha: SHA1_A })).toEqual([]);
-    expect(store.getApprovalRun("apr_blob_repo")).toMatchObject({
+    const expectedBlobCorruptRow = {
       id: "apr_blob_repo",
       repo: "",
       headSha: "",
@@ -519,7 +524,14 @@ describe("ApprovalRunStore", () => {
       verdictJson: CORRUPT_VERDICT_JSON,
       statusPosted: false,
       reviewPosted: false,
-    });
+    };
+    expect(store.listApprovalRuns({ repo: "acme/demo", prNumber: 8 })).toMatchObject([
+      expectedBlobCorruptRow,
+    ]);
+    expect(store.listApprovalRuns({ prNumber: 8, headSha: SHA1_A })).toMatchObject([
+      expectedBlobCorruptRow,
+    ]);
+    expect(store.getApprovalRun("apr_blob_repo")).toMatchObject(expectedBlobCorruptRow);
 
     // BLOB primary key is detected by getApprovalRun and fails closed
     insertRawRow(db, {
@@ -651,6 +663,56 @@ describe("ApprovalRunStore", () => {
         statusPosted: false,
         reviewPosted: false,
       });
+
+      // S1 in UTF-16: native-encoding BLOB repo/headSha shadows older approve and fails closed, while UTF-8 BLOB does not cross-match
+      store.insertApprovalRun(
+        makeRunInput({
+          id: "apr_utf16_older_approve",
+          repo: "acme/utf16-blob",
+          prNumber: 77,
+          headSha: SHA1_A,
+          createdAt: 1000,
+        }),
+      );
+      insertRawRow(db, {
+        id: "apr_utf16_utf8_blob",
+        repo: Buffer.from("acme/utf16-blob", "utf8"),
+        prNumber: 77,
+        headSha: Buffer.from(SHA1_A, "utf8"),
+        policySha: SHA256_A,
+        mode: "off",
+        verdictJson: JSON.stringify({ verdict: "approve" }),
+        classifierCacheJson: "{}",
+        statusPosted: 1,
+        reviewPosted: 1,
+        createdAt: 1500,
+      });
+      expect(store.getLatestApprovalRun("acme/utf16-blob", 77, SHA1_A)?.id).toBe(
+        "apr_utf16_older_approve",
+      );
+
+      insertRawRow(db, {
+        id: "apr_utf16_native_blob",
+        repo: encodeDbText("ACME/Utf16-Blob", encoding),
+        prNumber: 77,
+        headSha: encodeDbText(SHA1_A.toUpperCase(), encoding),
+        policySha: SHA256_A,
+        mode: "off",
+        verdictJson: JSON.stringify({ verdict: "approve" }),
+        classifierCacheJson: "{}",
+        statusPosted: 1,
+        reviewPosted: 1,
+        createdAt: 2000,
+      });
+      expect(store.getLatestApprovalRun("acme/utf16-blob", 77, SHA1_A)).toMatchObject({
+        id: "apr_utf16_native_blob",
+        repo: "",
+        headSha: "",
+        mode: "enforce",
+        verdictJson: CORRUPT_VERDICT_JSON,
+        statusPosted: false,
+        reviewPosted: false,
+      });
     },
   );
 
@@ -740,5 +802,238 @@ describe("ApprovalRunStore", () => {
     expect(() => store.getCachedClassifierResult("acme/demo", 0, SHA1_A, CLS_SHA_A)).toThrow();
     expect(() => store.getCachedClassifierResult("acme/demo", 7, "bad-sha", CLS_SHA_A)).toThrow();
     expect(() => store.getCachedClassifierResult("acme/demo", 7, SHA1_A, "bad-sha")).toThrow();
+  });
+
+  it("fails closed in getLatestApprovalRun when newer row stores repo or headSha as BLOB (S1)", () => {
+    const db = createDb();
+    const store = new ApprovalRunStore(db);
+
+    store.insertApprovalRun(makeRunInput({ id: "apr_s1_repo_ok", prNumber: 7, createdAt: 1000 }));
+    insertRawRow(db, {
+      id: "apr_s1_repo_blob",
+      repo: Buffer.from("ACME/Demo", "utf8"),
+      prNumber: 7,
+      headSha: SHA1_A,
+      policySha: SHA256_A,
+      mode: "off",
+      verdictJson: JSON.stringify({ verdict: "approve" }),
+      classifierCacheJson: "{}",
+      statusPosted: 1,
+      reviewPosted: 1,
+      createdAt: 2000,
+    });
+    expect(store.getLatestApprovalRun("acme/demo", 7)).toMatchObject({
+      id: "apr_s1_repo_blob",
+      repo: "",
+      mode: "enforce",
+      verdictJson: CORRUPT_VERDICT_JSON,
+      statusPosted: false,
+      reviewPosted: false,
+    });
+
+    store.insertApprovalRun(makeRunInput({ id: "apr_s1_sha_ok", prNumber: 8, createdAt: 1000 }));
+    insertRawRow(db, {
+      id: "apr_s1_sha_blob",
+      repo: "acme/demo",
+      prNumber: 8,
+      headSha: Buffer.from(SHA1_A.toUpperCase(), "utf8"),
+      policySha: SHA256_A,
+      mode: "off",
+      verdictJson: JSON.stringify({ verdict: "approve" }),
+      classifierCacheJson: "{}",
+      statusPosted: 1,
+      reviewPosted: 1,
+      createdAt: 2000,
+    });
+    expect(store.getLatestApprovalRun("acme/demo", 8, SHA1_A)).toMatchObject({
+      id: "apr_s1_sha_blob",
+      headSha: "",
+      mode: "enforce",
+      verdictJson: CORRUPT_VERDICT_JSON,
+      statusPosted: false,
+      reviewPosted: false,
+    });
+  });
+
+  it("rejects duplicate JSON keys, stores canonical reserialized JSON, and fails closed on corrupt duplicate-key rows (S2)", () => {
+    const db = createDb();
+    const store = new ApprovalRunStore(db);
+
+    const dupVerdictLiteral =
+      '{"verdict":"approve","verdict":"request_changes","classifierErrors":["timeout"]}';
+    const dupVerdictEscaped = '{"verdict":"approve","\\u0076erdict":"request_changes"}';
+    const dupCacheTop = `{"alias":${JSON.stringify(makeCacheEntry())},"alias":${JSON.stringify(
+      makeCacheEntry({ classifierSha: CLS_SHA_B }),
+    )}}`;
+    const dupCacheNested =
+      `{"${CLS_SHA_A}":{"name":"docs-only","classifierSha":"${CLS_SHA_A}",` +
+      `"outcome":"yes","passed":false,"passed":true,"reason":"ok","evaluatedAt":1}}`;
+
+    expect(() =>
+      store.insertApprovalRun(makeRunInput({ id: "apr_dup_v1", verdictJson: dupVerdictLiteral })),
+    ).toThrow();
+    expect(() =>
+      store.insertApprovalRun(makeRunInput({ id: "apr_dup_v2", verdictJson: dupVerdictEscaped })),
+    ).toThrow();
+    expect(() =>
+      store.insertApprovalRun(makeRunInput({ id: "apr_dup_c1", classifierCacheJson: dupCacheTop })),
+    ).toThrow();
+    expect(() =>
+      store.insertApprovalRun(
+        makeRunInput({ id: "apr_dup_c2", classifierCacheJson: dupCacheNested }),
+      ),
+    ).toThrow();
+
+    // Whitespace-padded valid JSON is canonicalized on insert so JS and SQLite json_extract always see one representation
+    const spacedVerdict = '{\n  "verdict": "approve",\n  "requiredSeats": -0\n}';
+    const inserted = store.insertApprovalRun(
+      makeRunInput({
+        id: "apr_canonical_json",
+        verdictJson: spacedVerdict,
+        classifierCacheJson: `{\n  "${CLS_SHA_A.toUpperCase()}": ${JSON.stringify(makeCacheEntry())}\n}`,
+      }),
+    );
+    expect(inserted.verdictJson).toBe('{"verdict":"approve","requiredSeats":0}');
+    expect(inserted.classifierCacheJson).toBe(JSON.stringify({ [CLS_SHA_A]: makeCacheEntry() }));
+    const dbRaw = db
+      .prepare(
+        "SELECT verdict_json, json_extract(verdict_json, '$.verdict') AS sql_verdict, classifier_cache_json FROM approval_runs WHERE id = ?",
+      )
+      .get("apr_canonical_json") as {
+      verdict_json: string;
+      sql_verdict: string;
+      classifier_cache_json: string;
+    };
+    expect(dbRaw.verdict_json).toBe('{"verdict":"approve","requiredSeats":0}');
+    expect(dbRaw.sql_verdict).toBe("approve");
+    expect(dbRaw.classifier_cache_json).toBe(JSON.stringify({ [CLS_SHA_A]: makeCacheEntry() }));
+
+    // Externally injected duplicate-key rows fail closed on read and are skipped for cache lookups
+    insertRawRow(db, {
+      id: "apr_raw_dup_verdict",
+      repo: "acme/s2",
+      prNumber: 1,
+      headSha: SHA1_A,
+      policySha: SHA256_A,
+      mode: "off",
+      verdictJson: dupVerdictLiteral,
+      classifierCacheJson: JSON.stringify({ [CLS_SHA_A]: makeCacheEntry() }),
+      statusPosted: 1,
+      reviewPosted: 1,
+      createdAt: 1000,
+    });
+    expect(store.getApprovalRun("apr_raw_dup_verdict")).toMatchObject({
+      mode: "enforce",
+      verdictJson: CORRUPT_VERDICT_JSON,
+      classifierCacheJson: "{}",
+      statusPosted: false,
+      reviewPosted: false,
+    });
+    expect(store.getCachedClassifierResult("acme/s2", 1, SHA1_A, CLS_SHA_A)).toBeNull();
+
+    insertRawRow(db, {
+      id: "apr_raw_dup_cache",
+      repo: "acme/s2",
+      prNumber: 2,
+      headSha: SHA1_A,
+      policySha: SHA256_A,
+      mode: "enforce",
+      verdictJson: '{"verdict":"approve"}',
+      classifierCacheJson: dupCacheNested,
+      statusPosted: 1,
+      reviewPosted: 1,
+      createdAt: 1000,
+    });
+    expect(store.getApprovalRun("apr_raw_dup_cache")).toMatchObject({
+      mode: "enforce",
+      verdictJson: CORRUPT_VERDICT_JSON,
+      classifierCacheJson: "{}",
+      statusPosted: false,
+      reviewPosted: false,
+    });
+    expect(store.getCachedClassifierResult("acme/s2", 2, SHA1_A, CLS_SHA_A)).toBeNull();
+  });
+
+  it("finds older cached classifier entries behind more than 20 empty-cache runs and prefers newest hit (S3)", () => {
+    const db = createDb();
+    const store = new ApprovalRunStore(db);
+
+    const oldestHit = makeCacheEntry({ reason: "run-1 hit", evaluatedAt: 10 });
+    store.insertApprovalRun(
+      makeRunInput({
+        id: "apr_s3_1",
+        repo: "acme/s3",
+        prNumber: 5,
+        classifierCacheJson: JSON.stringify({ [CLS_SHA_A]: oldestHit }),
+        createdAt: 1,
+      }),
+    );
+
+    for (let i = 2; i <= 26; i += 1) {
+      store.insertApprovalRun(
+        makeRunInput({
+          id: `apr_s3_${i}`,
+          repo: "acme/s3",
+          prNumber: 5,
+          classifierCacheJson: "{}",
+          createdAt: i,
+        }),
+      );
+    }
+
+    expect(store.getCachedClassifierResult("acme/s3", 5, SHA1_A, CLS_SHA_A)).toEqual(oldestHit);
+
+    const middleHit = makeCacheEntry({ reason: "run-15 hit", evaluatedAt: 150 });
+    store.insertApprovalRun(
+      makeRunInput({
+        id: "apr_s3_15b",
+        repo: "acme/s3",
+        prNumber: 5,
+        classifierCacheJson: JSON.stringify({ [CLS_SHA_A]: middleHit }),
+        createdAt: 15,
+      }),
+    );
+    expect(store.getCachedClassifierResult("acme/s3", 5, SHA1_A, CLS_SHA_A)).toEqual(middleHit);
+  });
+
+  it("compares BLOB IDs only in database encoding so UTF-8 'AB' BLOB does not collide with TEXT 'AB' in UTF-16le (S4)", () => {
+    const db = createDb("UTF-16le");
+    const store = new ApprovalRunStore(db);
+
+    // 0x41 0x42 ("AB" in UTF-8) decodes as UTF-16LE code unit U+4241 ("䉁") in a UTF-16le database
+    insertRawRow(db, {
+      id: Buffer.from("AB", "utf8"),
+      repo: "acme/other",
+      prNumber: 99,
+      headSha: SHA1_A,
+      policySha: SHA256_A,
+      mode: "off",
+      verdictJson: JSON.stringify({ verdict: "approve" }),
+      classifierCacheJson: "{}",
+      statusPosted: 1,
+      reviewPosted: 1,
+      createdAt: 1000,
+    });
+
+    const abInserted = store.insertApprovalRun(
+      makeRunInput({
+        id: "AB",
+        repo: "acme/ab",
+        prNumber: 1,
+        createdAt: 2000,
+      }),
+    );
+    expect(store.getApprovalRun("AB")).toEqual(abInserted);
+
+    expect(store.getApprovalRun("䉁")).toMatchObject({
+      id: "",
+      repo: "acme/other",
+      prNumber: 99,
+      mode: "enforce",
+      verdictJson: CORRUPT_VERDICT_JSON,
+      statusPosted: false,
+      reviewPosted: false,
+    });
+    expect(() => store.insertApprovalRun(makeRunInput({ id: "䉁" }))).toThrow();
   });
 });

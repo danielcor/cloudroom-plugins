@@ -13,7 +13,7 @@ const MAX_SHORT_LABEL_LENGTH = 64;
 const MAX_RULE_OR_KEY_LENGTH = 128;
 const DEFAULT_LIST_LIMIT = 50;
 const MAX_LIST_LIMIT = 200;
-const MAX_CACHE_SCAN_ROWS = 20;
+const MAX_JSON_DEPTH = 8;
 
 const RESERVED_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const ALLOWED_VERDICT_KEYS = new Set([
@@ -177,6 +177,122 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+// Reject duplicate object keys (including unicode-escaped keys) after native JSON.parse validates RFC 8259 syntax.
+function hasDuplicateOrDeepJsonKeys(raw: string): boolean {
+  let pos = 0;
+
+  const skipWs = (): void => {
+    while (pos < raw.length) {
+      const ch = raw[pos];
+      if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
+        pos += 1;
+      } else {
+        break;
+      }
+    }
+  };
+
+  const scanStringLiteral = (): string | null => {
+    if (raw[pos] !== '"') return null;
+    const start = pos;
+    pos += 1;
+    while (pos < raw.length) {
+      const ch = raw[pos];
+      pos += 1;
+      if (ch === "\\") {
+        if (pos >= raw.length) return null;
+        pos += 1;
+      } else if (ch === '"') {
+        return raw.slice(start, pos);
+      }
+    }
+    return null;
+  };
+
+  const scanValue = (depth: number): boolean => {
+    if (depth > MAX_JSON_DEPTH) return true;
+    skipWs();
+    if (pos >= raw.length) return true;
+    const ch = raw[pos];
+
+    if (ch === "{") {
+      pos += 1;
+      skipWs();
+      if (raw[pos] === "}") {
+        pos += 1;
+        return false;
+      }
+      const keys = new Set<string>();
+      while (pos < raw.length) {
+        skipWs();
+        const keyLiteral = scanStringLiteral();
+        if (keyLiteral === null) return true;
+        const decodedKey = JSON.parse(keyLiteral) as string;
+        if (keys.has(decodedKey)) return true;
+        keys.add(decodedKey);
+
+        skipWs();
+        if (raw[pos] !== ":") return true;
+        pos += 1;
+
+        if (scanValue(depth + 1)) return true;
+        skipWs();
+        if (raw[pos] === ",") {
+          pos += 1;
+          continue;
+        }
+        if (raw[pos] === "}") {
+          pos += 1;
+          return false;
+        }
+        return true;
+      }
+      return true;
+    }
+
+    if (ch === "[") {
+      pos += 1;
+      skipWs();
+      if (raw[pos] === "]") {
+        pos += 1;
+        return false;
+      }
+      while (pos < raw.length) {
+        if (scanValue(depth + 1)) return true;
+        skipWs();
+        if (raw[pos] === ",") {
+          pos += 1;
+          continue;
+        }
+        if (raw[pos] === "]") {
+          pos += 1;
+          return false;
+        }
+        return true;
+      }
+      return true;
+    }
+
+    if (ch === '"') {
+      return scanStringLiteral() === null;
+    }
+
+    const start = pos;
+    while (pos < raw.length) {
+      const c = raw[pos];
+      if (c === " " || c === "\t" || c === "\n" || c === "\r" || c === "," || c === "]" || c === "}") {
+        break;
+      }
+      pos += 1;
+    }
+    return pos === start;
+  };
+
+  if (scanValue(0)) return true;
+  skipWs();
+  return pos !== raw.length;
+}
+
 function parseJsonPlainObject(raw: unknown): Record<string, unknown> | null {
   if (!isValidWellFormedText(raw)) return null;
   let parsed: unknown;
@@ -186,6 +302,7 @@ function parseJsonPlainObject(raw: unknown): Record<string, unknown> | null {
     return null;
   }
   if (!isPlainObject(parsed)) return null;
+  if (hasDuplicateOrDeepJsonKeys(raw)) return null;
   return parsed;
 }
 
@@ -248,10 +365,14 @@ function parseStrictVerdictJson(raw: unknown): string | null {
   const verdictResult = approvalActionSchema.safeParse(parsed.verdict);
   if (!verdictResult.success) return null;
 
-  if (parsed.requiredSeats !== undefined && parseNonNegativeSafeInt(parsed.requiredSeats) === null) {
-    return null;
+  let parsedSeats: number | undefined;
+  if (parsed.requiredSeats !== undefined) {
+    const validSeats = parseNonNegativeSafeInt(parsed.requiredSeats);
+    if (validSeats === null) return null;
+    parsedSeats = validSeats;
   }
 
+  let matchedRuleIds: string[] | undefined;
   if (parsed.matchedRuleIds !== undefined) {
     if (!Array.isArray(parsed.matchedRuleIds)) return null;
     for (const ruleId of parsed.matchedRuleIds) {
@@ -259,9 +380,10 @@ function parseStrictVerdictJson(raw: unknown): string | null {
         return null;
       }
     }
+    matchedRuleIds = [...parsed.matchedRuleIds];
   }
 
-  let classifierErrorCount = 0;
+  let classifierErrors: string[] | undefined;
   if (parsed.classifierErrors !== undefined) {
     if (!Array.isArray(parsed.classifierErrors)) return null;
     for (const err of parsed.classifierErrors) {
@@ -273,15 +395,26 @@ function parseStrictVerdictJson(raw: unknown): string | null {
         return null;
       }
     }
-    classifierErrorCount = parsed.classifierErrors.length;
+    classifierErrors = [...parsed.classifierErrors];
   }
 
   // Fail-closed invariant: persisted verdict JSON must never approve alongside classifier errors.
-  if (classifierErrorCount > 0 && verdictResult.data === "approve") {
+  if (classifierErrors !== undefined && classifierErrors.length > 0 && verdictResult.data === "approve") {
     return null;
   }
 
-  return raw as string;
+  const canonical: Record<string, unknown> = Object.create(null);
+  canonical.verdict = verdictResult.data;
+  if (parsedSeats !== undefined) {
+    canonical.requiredSeats = parsedSeats;
+  }
+  if (matchedRuleIds !== undefined) {
+    canonical.matchedRuleIds = matchedRuleIds;
+  }
+  if (classifierErrors !== undefined) {
+    canonical.classifierErrors = classifierErrors;
+  }
+  return JSON.stringify(canonical);
 }
 
 function parseCacheEntry(
@@ -350,6 +483,7 @@ function parseStrictClassifierCacheJson(
 
   const seenShas = new Set<string>();
   const entries: CachedClassifierEntry[] = [];
+  const canonical: Record<string, CachedClassifierEntry> = Object.create(null);
 
   for (const key of Object.getOwnPropertyNames(parsed)) {
     if (RESERVED_JSON_KEYS.has(key) || !isValidTrimmedText(key, MAX_RULE_OR_KEY_LENGTH)) {
@@ -360,9 +494,11 @@ function parseStrictClassifierCacheJson(
       return null;
     }
     entries.push(entry);
+    const canonicalKey = GIT_OID_RE.test(key) ? entry.classifierSha : key;
+    canonical[canonicalKey] = entry;
   }
 
-  return { json: raw as string, entries };
+  return { json: JSON.stringify(canonical), entries };
 }
 
 function getSqliteTextDecoder(db: Database.Database): TextDecoder | null {
@@ -584,16 +720,16 @@ export class ApprovalRunStore {
       throw new Error("Unsupported SQLite database text encoding.");
     }
 
-    const idUtf8Bytes = Buffer.from(id, "utf8");
     const insertTx = this.db.transaction(() => {
-      // Guard against non-STRICT SQLite primary-key collisions with corrupt BLOB IDs sharing the same bytes.
+      // Guard against non-STRICT SQLite primary-key collisions with corrupt BLOB IDs in DB encoding.
       const existing = this.db
         .prepare(
           `SELECT 1 FROM approval_runs
-           WHERE id = ? OR (typeof(id) = 'blob' AND (id = CAST(? AS BLOB) OR id = ?))
+           WHERE (typeof(id) = 'text' AND id = ?)
+              OR (typeof(id) = 'blob' AND id = CAST(? AS BLOB))
            LIMIT 1`,
         )
-        .get(id, id, idUtf8Bytes);
+        .get(id, id);
       if (existing !== undefined) {
         throw new Error(`Approval run "${id}" already exists.`);
       }
@@ -646,16 +782,15 @@ export class ApprovalRunStore {
     }
 
     const decoder = getSqliteTextDecoder(this.db);
-    const idUtf8Bytes = Buffer.from(validId, "utf8");
     const rows = this.db
       .prepare(
         `SELECT ${SELECT_APPROVAL_RUN_COLUMNS}
          FROM approval_runs
          WHERE (typeof(id) = 'text' AND id = ?)
-            OR (typeof(id) = 'blob' AND (id = CAST(? AS BLOB) OR id = ?))
+            OR (typeof(id) = 'blob' AND id = CAST(? AS BLOB))
          ORDER BY rowid DESC`,
       )
-      .all(validId, validId, idUtf8Bytes) as RawApprovalRunRow[];
+      .all(validId, validId) as RawApprovalRunRow[];
 
     if (rows.length === 0) return null;
     if (rows.length > 1) {
@@ -689,8 +824,10 @@ export class ApprovalRunStore {
       if (normalizedRepo === null) {
         throw new Error("Invalid listApprovalRuns repo filter.");
       }
-      conditions.push("typeof(repo) = 'text' AND LOWER(repo) = ?");
-      params.push(normalizedRepo);
+      conditions.push(
+        "((typeof(repo) = 'text' AND LOWER(repo) = ?) OR (typeof(repo) = 'blob' AND length(repo) = length(CAST(? AS BLOB)) AND LOWER(CAST(repo AS TEXT)) = ?))",
+      );
+      params.push(normalizedRepo, normalizedRepo, normalizedRepo);
     }
 
     if (opts.prNumber !== undefined) {
@@ -707,8 +844,10 @@ export class ApprovalRunStore {
       if (normalizedHeadSha === null) {
         throw new Error("Invalid listApprovalRuns headSha filter.");
       }
-      conditions.push("typeof(head_sha) = 'text' AND LOWER(head_sha) = ?");
-      params.push(normalizedHeadSha);
+      conditions.push(
+        "((typeof(head_sha) = 'text' AND LOWER(head_sha) = ?) OR (typeof(head_sha) = 'blob' AND length(head_sha) = length(CAST(? AS BLOB)) AND LOWER(CAST(head_sha AS TEXT)) = ?))",
+      );
+      params.push(normalizedHeadSha, normalizedHeadSha, normalizedHeadSha);
     }
 
     const limit = normalizeListLimit(opts.limit);
@@ -783,25 +922,21 @@ export class ApprovalRunStore {
       throw new Error("Invalid classifier cache classifierSha.");
     }
 
-    const rows = this.db
-      .prepare(
-        `SELECT ${SELECT_APPROVAL_RUN_COLUMNS}
-         FROM approval_runs
-         WHERE typeof(repo) = 'text' AND LOWER(repo) = ?
-           AND typeof(pr_number) = 'integer' AND pr_number = ?
-           AND typeof(head_sha) = 'text' AND LOWER(head_sha) = ?
-         ORDER BY created_at DESC, rowid DESC
-         LIMIT ?`,
-      )
-      .all(
-        normalizedRepo,
-        validPrNumber,
-        normalizedHeadSha,
-        MAX_CACHE_SCAN_ROWS,
-      ) as RawApprovalRunRow[];
+    const stmt = this.db.prepare(
+      `SELECT ${SELECT_APPROVAL_RUN_COLUMNS}
+       FROM approval_runs
+       WHERE typeof(repo) = 'text' AND LOWER(repo) = ?
+         AND typeof(pr_number) = 'integer' AND pr_number = ?
+         AND typeof(head_sha) = 'text' AND LOWER(head_sha) = ?
+       ORDER BY created_at DESC, rowid DESC`,
+    );
 
     const decoder = getSqliteTextDecoder(this.db);
-    for (const row of rows) {
+    for (const row of stmt.iterate(
+      normalizedRepo,
+      validPrNumber,
+      normalizedHeadSha,
+    ) as IterableIterator<RawApprovalRunRow>) {
       const decoded = decodeApprovalRunRow(row, decoder);
       if (!decoded.valid) {
         continue;
