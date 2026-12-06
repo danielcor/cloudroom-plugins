@@ -6,7 +6,7 @@ const MAX_SUMMARY_ITEMS = 3;
 const MAX_SUMMARY_KEY_CHARS = 32;
 const MAX_SUMMARY_VALUE_CHARS = 80;
 
-function normalizeWellFormedUtf16(value: string): string {
+export function normalizeWellFormedUtf16(value: string): string {
   let out = "";
   let lastClean = 0;
   for (let i = 0; i < value.length; i++) {
