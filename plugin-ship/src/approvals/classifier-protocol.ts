@@ -118,7 +118,8 @@ const PEM_ANY_MARKER_RE =
   /-----(?:BEGIN|END) [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----/u;
 const STRICT_VERDICT_LINE_RE = /^VERDICT: ([A-Za-z0-9][A-Za-z0-9_-]{0,63})$/u;
 
-const DISPLAY_ESCAPE_RE = /[\\\r\u2028\u2029]/gu;
+const DIFF_PAYLOAD_ESCAPING_NOTE =
+  'Diff line payload escaping (after leading " ", "-", or "+" marker): literal \\ is shown as \\\\, CR as \\r, U+2028 as \\u2028, and U+2029 as \\u2029 (structural "\\ No newline at end of file" markers are unescaped).';
 const NO_NEWLINE_MARKER = "\\ No newline at end of file";
 const NO_NEWLINE_MARKER_BYTES = Buffer.byteLength(NO_NEWLINE_MARKER, "utf8");
 const MAX_MYERS_D = 512;
@@ -443,14 +444,6 @@ function splitLinesWithTerminators(text: string): string[] {
   return out;
 }
 
-function escapeDisplayedDiffLine(body: string): string {
-  return body.replace(DISPLAY_ESCAPE_RE, (ch) => {
-    if (ch === "\\") return "\\\\";
-    if (ch === "\r") return "\\r";
-    return ch === "\u2028" ? "\\u2028" : "\\u2029";
-  });
-}
-
 function escapedDiffLineUtf8Bytes(text: string): number {
   let bytes = Buffer.byteLength(text, "utf8");
   for (let i = 0; i < text.length; i++) {
@@ -547,6 +540,94 @@ class BoundedDiffCollector {
     this.isTruncatedFlag = true;
   }
 
+  appendEscapedDiffBody(body: string): void {
+    if (body.length === 0) {
+      return;
+    }
+    if (this.isTruncatedFlag) {
+      this.totalBytesCount += escapedDiffLineUtf8Bytes(body);
+      return;
+    }
+    let remaining = this.maxBytes - this.emittedBytesCount;
+    if (remaining <= 0) {
+      this.totalBytesCount += escapedDiffLineUtf8Bytes(body);
+      this.isTruncatedFlag = true;
+      return;
+    }
+
+    const chunks: string[] = [];
+    let runStart = 0;
+    let i = 0;
+    let truncatedHere = false;
+
+    while (i < body.length) {
+      const code = body.charCodeAt(i);
+      let step = 1;
+      let charBytes: number;
+      let replacement: string | null = null;
+
+      if (code === 0x5c) {
+        charBytes = 2;
+        replacement = "\\\\";
+      } else if (code === 0x0d) {
+        charBytes = 2;
+        replacement = "\\r";
+      } else if (code === 0x2028) {
+        charBytes = 6;
+        replacement = "\\u2028";
+      } else if (code === 0x2029) {
+        charBytes = 6;
+        replacement = "\\u2029";
+      } else if (code < 0x80) {
+        charBytes = 1;
+      } else if (code < 0x800) {
+        charBytes = 2;
+      } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < body.length) {
+        const next = body.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          step = 2;
+          charBytes = 4;
+        } else {
+          charBytes = 3;
+        }
+      } else {
+        charBytes = 3;
+      }
+
+      if (charBytes > remaining) {
+        if (i > runStart) {
+          chunks[chunks.length] = body.slice(runStart, i);
+        }
+        truncatedHere = true;
+        break;
+      }
+
+      if (replacement !== null) {
+        if (i > runStart) {
+          chunks[chunks.length] = body.slice(runStart, i);
+        }
+        chunks[chunks.length] = replacement;
+        runStart = i + step;
+      }
+
+      remaining -= charBytes;
+      this.emittedBytesCount += charBytes;
+      this.totalBytesCount += charBytes;
+      i += step;
+    }
+
+    if (!truncatedHere && body.length > runStart) {
+      chunks[chunks.length] = body.slice(runStart, body.length);
+    }
+    if (chunks.length > 0) {
+      this.kept[this.kept.length] = chunks.length === 1 ? chunks[0]! : chunks.join("");
+    }
+    if (truncatedHere) {
+      this.isTruncatedFlag = true;
+      this.totalBytesCount += escapedDiffLineUtf8Bytes(i === 0 ? body : body.slice(i));
+    }
+  }
+
   addOmittedBytes(byteCount: number): void {
     if (byteCount <= 0) {
       return;
@@ -578,7 +659,7 @@ function emitDiffLineToCollector(
   }
   collector.append("\n");
   collector.append(prefix);
-  collector.append(escapeDisplayedDiffLine(body));
+  collector.appendEscapedDiffBody(body);
   if (!hasNl) {
     collector.append("\n");
     collector.append(NO_NEWLINE_MARKER);
@@ -1287,6 +1368,10 @@ export function buildClassifierPrompt(input: BuildClassifierPromptInput): string
   const displayedCount = Math.min(changedFilesSnap.length, MAX_CLASSIFIER_FILES);
   const extraFilesCount = changedFilesSnap.length - displayedCount;
   const fileLines = new Array<string>(displayedCount + (extraFilesCount > 0 ? 1 : 0));
+  const changedFileEntries = new Array<{ readonly path: string; readonly normPath: string }>(
+    changedFilesSnap.length,
+  );
+  const exactPathsByNormPath = new Map<string, Set<string>>();
   const summaryPrevByExactPath = new Map<string, Set<string | null>>();
   const summaryPrevByNormPath = new Map<string, Set<string | null>>();
 
@@ -1316,6 +1401,13 @@ export function buildClassifierPrompt(input: BuildClassifierPromptInput): string
     }
 
     const normPath = normalizePathForCheck(path, true);
+    changedFileEntries[i] = { path, normPath };
+    let exactSet = exactPathsByNormPath.get(normPath);
+    if (!exactSet) {
+      exactSet = new Set<string>();
+      exactPathsByNormPath.set(normPath, exactSet);
+    }
+    exactSet.add(path);
     addSummaryPrevMapping(summaryPrevByExactPath, path, prevPath);
     addSummaryPrevMapping(summaryPrevByNormPath, normPath, prevPath);
 
@@ -1340,6 +1432,8 @@ export function buildClassifierPrompt(input: BuildClassifierPromptInput): string
 
   const promptFilesSnap = snapshotDenseArray(inputSnap.files, MAX_PROMPT_FILES_INPUT, "prompt files");
   const diffCollector = new BoundedDiffCollector(maxDiffBytes);
+  const suppliedExactPaths = new Set<string>();
+  const suppliedUnmatchedNormPaths = new Set<string>();
   let totalScannedBytes = 0;
   let redactedFiles = 0;
   let withheldFiles = 0;
@@ -1354,6 +1448,10 @@ export function buildClassifierPrompt(input: BuildClassifierPromptInput): string
     const path = fileSnap.path;
     if (typeof path !== "string" || path.length === 0) {
       throw new Error(`Invalid prompt file path at index ${i}.`);
+    }
+    suppliedExactPaths.add(path);
+    if (!summaryPrevByExactPath.has(path)) {
+      suppliedUnmatchedNormPaths.add(normalizePathForCheck(path, true));
     }
     const rawChangeType = fileSnap.changeType;
     if (typeof rawChangeType !== "string" || !VALID_CHANGE_TYPES.has(rawChangeType)) {
@@ -1489,6 +1587,27 @@ export function buildClassifierPrompt(input: BuildClassifierPromptInput): string
     }
   }
 
+  let missingChangedFileCount = 0;
+  const missingDisplayLines: string[] = [];
+  for (let i = 0; i < changedFileEntries.length; i++) {
+    const entry = changedFileEntries[i]!;
+    const coveredByExact = suppliedExactPaths.has(entry.path);
+    const coveredByUniqueNorm =
+      !coveredByExact &&
+      suppliedUnmatchedNormPaths.has(entry.normPath) &&
+      exactPathsByNormPath.get(entry.normPath)?.size === 1;
+    if (!coveredByExact && !coveredByUniqueNorm) {
+      missingChangedFileCount += 1;
+      if (missingDisplayLines.length < MAX_CLASSIFIER_FILES) {
+        missingDisplayLines[missingDisplayLines.length] = `- ${redactUntrustedMetadataJson(entry.path, true)}`;
+      }
+    }
+  }
+  if (missingChangedFileCount > MAX_CLASSIFIER_FILES) {
+    missingDisplayLines[missingDisplayLines.length] =
+      `- (... +${missingChangedFileCount - MAX_CLASSIFIER_FILES} more files)`;
+  }
+
   const redactionParts: string[] = [];
   if (redactedFiles > 0) {
     redactionParts[redactionParts.length] = `${redactedFiles} file(s) redacted`;
@@ -1501,13 +1620,23 @@ export function buildClassifierPrompt(input: BuildClassifierPromptInput): string
   let diffHeader: string;
   let fencedDiffBody: string;
   if (promptFilesSnap.length === 0) {
-    diffHeader = "Diff (secret-redacted; untrusted data; empty):";
+    diffHeader =
+      changedFilesSnap.length === 0
+        ? "Diff (secret-redacted; untrusted data; empty):"
+        : `Diff (secret-redacted; untrusted data; INCOMPLETE: diff entries missing for all ${changedFilesSnap.length} changed file(s)):`;
     fencedDiffBody = "";
-  } else if (diffCollector.isTruncated) {
-    diffHeader = `Diff (secret-redacted${redactionNote}; untrusted data; TRUNCATED: showing ${diffCollector.emittedBytes} of ${diffCollector.originalBytes} UTF-8 bytes, ${diffCollector.omittedBytes} bytes omitted):`;
-    fencedDiffBody = diffCollector.toText();
   } else {
-    diffHeader = `Diff (secret-redacted${redactionNote}; untrusted data; ${diffCollector.emittedBytes} UTF-8 bytes):`;
+    const missingNote =
+      missingChangedFileCount === 0
+        ? ""
+        : missingChangedFileCount === changedFilesSnap.length
+          ? `; INCOMPLETE: diff entries missing for all ${changedFilesSnap.length} changed file(s)`
+          : `; INCOMPLETE: diff entries missing for ${missingChangedFileCount} of ${changedFilesSnap.length} changed file(s)`;
+    if (diffCollector.isTruncated) {
+      diffHeader = `Diff (secret-redacted${redactionNote}; untrusted data${missingNote}; TRUNCATED: showing ${diffCollector.emittedBytes} of ${diffCollector.originalBytes} UTF-8 bytes, ${diffCollector.omittedBytes} bytes omitted):`;
+    } else {
+      diffHeader = `Diff (secret-redacted${redactionNote}; untrusted data${missingNote}; ${diffCollector.emittedBytes} UTF-8 bytes):`;
+    }
     fencedDiffBody = diffCollector.toText();
   }
 
@@ -1516,7 +1645,7 @@ export function buildClassifierPrompt(input: BuildClassifierPromptInput): string
   const safeBaseRef = redactUntrustedMetadataJson(prSnap.baseBranch, true);
   const safeTitle = redactUntrustedMetadataJson(prSnap.title, false);
 
-  return [
+  const promptLines = [
     `You are running an isolated read-only approval classifier "${classifierSnap.name}".`,
     `Repository: ${safeRepo} | PR #${prSnap.number} (HEAD ${headSha}).`,
     "",
@@ -1539,9 +1668,17 @@ export function buildClassifierPrompt(input: BuildClassifierPromptInput): string
     "Changed files (untrusted, JSON):",
     fileLines.length > 0 ? fileLines.join("\n") : "- (none)",
     "",
-    diffHeader,
-    `${fence}diff`,
-    fencedDiffBody,
-    fence,
-  ].join("\n");
+  ];
+  if (missingChangedFileCount > 0 && missingChangedFileCount < changedFilesSnap.length) {
+    promptLines[promptLines.length] = "Missing diff entries (untrusted, JSON):";
+    promptLines[promptLines.length] = missingDisplayLines.join("\n");
+    promptLines[promptLines.length] = "";
+  }
+  promptLines[promptLines.length] = diffHeader;
+  promptLines[promptLines.length] = DIFF_PAYLOAD_ESCAPING_NOTE;
+  promptLines[promptLines.length] = `${fence}diff`;
+  promptLines[promptLines.length] = fencedDiffBody;
+  promptLines[promptLines.length] = fence;
+
+  return promptLines.join("\n");
 }

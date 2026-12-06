@@ -582,10 +582,13 @@ describe("approvals classifier protocol (PR 5B-3b)", () => {
     ];
 
     for (const scenario of streamingScenarios) {
+      const scenarioPr = makePr({
+        changedFiles: [{ path: scenario.files[0]!.path, additions: 1, deletions: 0 }],
+      });
       const fullPrompt = buildClassifierPrompt({
         classifier: makeClassifier(),
         repo: "acme/demo",
-        pr: makePr(),
+        pr: scenarioPr,
         files: scenario.files,
         maxDiffBytes: 10 * 1024 * 1024,
       });
@@ -597,7 +600,7 @@ describe("approvals classifier protocol (PR 5B-3b)", () => {
         const truncPrompt = buildClassifierPrompt({
           classifier: makeClassifier(),
           repo: "acme/demo",
-          pr: makePr(),
+          pr: scenarioPr,
           files: scenario.files,
           maxDiffBytes,
         });
@@ -617,6 +620,146 @@ describe("approvals classifier protocol (PR 5B-3b)", () => {
         expect(fullDiffBody.startsWith(truncDiffBody)).toBe(true);
       }
     }
+  });
+
+  it("bounds escaping within the remaining byte budget (S10), labels missing diff entries (S15), and documents payload escaping before the fence (S16)", () => {
+    // S10: 36,013-character single line where maxDiffBytes leaves 0..7 bytes into the line body
+    const longSingleLine = `a\\\u2028🚀\r\u2029${"x".repeat(36_006)}`;
+    expect(longSingleLine).toHaveLength(36_013);
+    const singleLinePr = makePr({ changedFiles: [{ path: "long-line.txt", additions: 1, deletions: 0 }] });
+    const singleLineFiles = [
+      {
+        path: "long-line.txt",
+        changeType: "added" as const,
+        oldContent: null,
+        newContent: `${longSingleLine}\n`,
+      },
+    ];
+    const fullLongPrompt = buildClassifierPrompt({
+      classifier: makeClassifier(),
+      repo: "acme/demo",
+      pr: singleLinePr,
+      files: singleLineFiles,
+      maxDiffBytes: 1024 * 1024,
+    });
+    const fullLongBody = extractDiffFenceBody(fullLongPrompt);
+    const fullLongBytes = Buffer.byteLength(fullLongBody, "utf8");
+    const longLinePrefix = 'File: "long-line.txt"\n@@ -0,0 +1 @@\n+';
+    const prefixBytes = Buffer.byteLength(longLinePrefix, "utf8");
+
+    // Offset 0: exact 0 bytes left for the line body after `\n+`
+    // Offset 1: `a` (1B)
+    // Offset 2: 1B left before `\` (2B escape) -> omits `\\` cleanly
+    // Offset 3: `a\\` (3B)
+    // Offset 5: 2B left before `\u2028` (6B escape) -> still `a\\` (3B)
+    // Offset 7: 4B left before `\u2028` (6B escape) -> still `a\\` (3B)
+    const boundaryExpectations = [
+      { offset: 0, expectedTail: "" },
+      { offset: 1, expectedTail: "a" },
+      { offset: 2, expectedTail: "a" },
+      { offset: 3, expectedTail: "a\\\\" },
+      { offset: 5, expectedTail: "a\\\\" },
+      { offset: 7, expectedTail: "a\\\\" },
+    ];
+    for (const { offset, expectedTail } of boundaryExpectations) {
+      const budget = prefixBytes + offset;
+      const prompt = buildClassifierPrompt({
+        classifier: makeClassifier(),
+        repo: "acme/demo",
+        pr: singleLinePr,
+        files: singleLineFiles,
+        maxDiffBytes: budget,
+      });
+      const truncBody = extractDiffFenceBody(prompt);
+      const match = /TRUNCATED: showing (\d+) of (\d+) UTF-8 bytes, (\d+) bytes omitted/u.exec(prompt);
+      expect(match, `offset ${offset}`).not.toBeNull();
+      const emitted = Number(match![1]);
+      const original = Number(match![2]);
+      const omitted = Number(match![3]);
+
+      expect(truncBody).toBe(`${longLinePrefix}${expectedTail}`);
+      expect(emitted).toBe(Buffer.byteLength(truncBody, "utf8"));
+      expect(emitted).toBeLessThanOrEqual(budget);
+      expect(original).toBe(fullLongBytes);
+      expect(omitted).toBe(fullLongBytes - emitted);
+      expect(fullLongBody.startsWith(truncBody)).toBe(true);
+    }
+
+    // S15 + S16: Missing diff entries labeling & payload escaping explanation immediately before ```diff
+    const ghpSecret = ["ghp_", "0123456789abcdef0123456789abcdef0123"].join("");
+    const allMissingPrompt = buildClassifierPrompt({
+      classifier: makeClassifier(),
+      repo: "acme/demo",
+      pr: makePr({
+        changedFiles: [
+          { path: "README.md", additions: 2, deletions: 0 },
+          { path: "src/app.ts", additions: 5, deletions: 1 },
+        ],
+      }),
+      files: [],
+      maxDiffBytes: 1,
+    });
+    expect(allMissingPrompt).not.toContain("empty):");
+    expect(allMissingPrompt).toContain(
+      "Diff (secret-redacted; untrusted data; INCOMPLETE: diff entries missing for all 2 changed file(s)):",
+    );
+    expect(extractDiffFenceBody(allMissingPrompt)).toBe("");
+
+    const partialPrompt = buildClassifierPrompt({
+      classifier: makeClassifier(),
+      repo: "acme/demo",
+      pr: makePr({
+        changedFiles: [
+          { path: "README.md", additions: 1, deletions: 0 },
+          { path: "src/app.ts", additions: 4, deletions: 2 },
+          { path: `dir/${ghpSecret}`, additions: 3, deletions: 0 },
+        ],
+      }),
+      files: [{ path: "README.md", changeType: "added", oldContent: null, newContent: "hello\n" }],
+    });
+    expect(partialPrompt).not.toContain("ghp_");
+    expect(partialPrompt).toContain(
+      "Missing diff entries (untrusted, JSON):\n- \"src/app.ts\"\n- \"[REDACTED: GitHub token]\"",
+    );
+    expect(partialPrompt).toContain(
+      "INCOMPLETE: diff entries missing for 2 of 3 changed file(s)",
+    );
+
+    const caseCollisionPartialPrompt = buildClassifierPrompt({
+      classifier: makeClassifier(),
+      repo: "acme/demo",
+      pr: makePr({
+        changedFiles: [
+          { path: "Doc.md", additions: 1, deletions: 0 },
+          { path: "doc.md", additions: 1, deletions: 1 },
+        ],
+      }),
+      files: [{ path: "doc.md", changeType: "modified", oldContent: "a\n", newContent: "b\n" }],
+    });
+    expect(caseCollisionPartialPrompt).toContain(
+      'Missing diff entries (untrusted, JSON):\n- "Doc.md"',
+    );
+    expect(caseCollisionPartialPrompt).toContain(
+      "INCOMPLETE: diff entries missing for 1 of 2 changed file(s)",
+    );
+
+    const fullCoveragePrompt = buildClassifierPrompt({
+      classifier: makeClassifier(),
+      repo: "acme/demo",
+      pr: makePr({
+        changedFiles: [{ path: "README.md", additions: 1, deletions: 0 }],
+      }),
+      files: [{ path: "README.md", changeType: "added", oldContent: null, newContent: "hello\n" }],
+    });
+    expect(fullCoveragePrompt).not.toContain("INCOMPLETE:");
+    expect(fullCoveragePrompt).not.toContain("Missing diff entries");
+
+    // S16: escaping note appears immediately before the ```diff fence
+    const expectedEscapingNote =
+      'Diff line payload escaping (after leading " ", "-", or "+" marker): literal \\ is shown as \\\\, CR as \\r, U+2028 as \\u2028, and U+2029 as \\u2029 (structural "\\ No newline at end of file" markers are unescaped).';
+    expect(fullCoveragePrompt).toContain(
+      `Diff (secret-redacted; untrusted data; 38 UTF-8 bytes):\n${expectedEscapingNote}\n\`\`\`diff`,
+    );
   });
 
   it("enforces structural bounds, changeType invariants, Proxies/accessors, and numeric prototype hardening", () => {
