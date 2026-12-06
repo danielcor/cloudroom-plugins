@@ -292,6 +292,46 @@ describe("combineApprovalRuleResults - fail-closed classifier errors", () => {
     expect(errApproveSeats2.failClosedTriggered).toBe(true);
   });
 
+  it("takes strictest action and max seats from different errored rules in either order", () => {
+    const fastApprove = makeRule({ ruleId: "fast-approve", action: "approve", seats: 0 });
+    const errReq = makeRule({
+      ruleId: "err-req",
+      action: "request_changes",
+      seats: 1,
+      classifier: { kind: "error", errorCode: "timeout" },
+    });
+    const errComment = makeRule({
+      ruleId: "err-comment",
+      action: "comment",
+      seats: 8,
+      classifier: { kind: "error", errorCode: "execution_failed" },
+    });
+
+    const forward = combineApprovalRuleResults({
+      defaultAction: "approve",
+      rules: [fastApprove, errReq, errComment],
+    });
+    expect(forward.verdict).toBe("request_changes");
+    expect(forward.requiredSeats).toBe(8);
+    expect(forward.usedFallbackDefault).toBe(false);
+    expect(forward.failClosedTriggered).toBe(true);
+    expect(forward.matchedRuleIds).toEqual(["fast-approve"]);
+    expect(forward.erroredRuleIds).toEqual(["err-req", "err-comment"]);
+    expect(forward.classifierErrors).toEqual(["timeout", "execution_failed"]);
+
+    const reversed = combineApprovalRuleResults({
+      defaultAction: "approve",
+      rules: [fastApprove, errComment, errReq],
+    });
+    expect(reversed.verdict).toBe("request_changes");
+    expect(reversed.requiredSeats).toBe(8);
+    expect(reversed.usedFallbackDefault).toBe(false);
+    expect(reversed.failClosedTriggered).toBe(true);
+    expect(reversed.matchedRuleIds).toEqual(["fast-approve"]);
+    expect(reversed.erroredRuleIds).toEqual(["err-comment", "err-req"]);
+    expect(reversed.classifierErrors).toEqual(["execution_failed", "timeout"]);
+  });
+
   it("does not downgrade stricter defaultAction when an approve classifier errors", () => {
     const res = combineApprovalRuleResults({
       defaultAction: "request_changes",
@@ -673,5 +713,189 @@ describe("combineApprovalRuleResults - strict validation and adversarial hardeni
     for (const outcome of result.ruleOutcomes) {
       expect(Object.isFrozen(outcome)).toBe(true);
     }
+  });
+
+  it("rejects accessor descriptors even when Object.prototype.value is polluted without invoking getters", () => {
+    const proto = Object.prototype as Record<string, unknown>;
+    const hadValue = Object.hasOwn(proto, "value");
+    const prevValueDesc = Object.getOwnPropertyDescriptor(proto, "value");
+    let getterCalls = 0;
+
+    // Construct accessor-bearing inputs cleanly before polluting Object.prototype.value.
+    const ruleWithGetter = {
+      ruleId: "strict-rule",
+      action: "request_changes" as const,
+      seats: 3,
+      deterministicMatched: true,
+      classifier: { kind: "none" as const },
+    };
+    Object.defineProperty(ruleWithGetter, "deterministicMatched", {
+      enumerable: true,
+      get() {
+        getterCalls += 1;
+        return true;
+      },
+    });
+
+    const rulesWithElementGetter: unknown[] = [makeRule({ ruleId: "errored", action: "approve", seats: 0 })];
+    Object.defineProperty(rulesWithElementGetter, 0, {
+      enumerable: true,
+      get() {
+        getterCalls += 1;
+        return makeRule({
+          ruleId: "errored",
+          classifier: { kind: "error", errorCode: "timeout" },
+        });
+      },
+    });
+
+    const clsWithKindGetter = {};
+    Object.defineProperty(clsWithKindGetter, "kind", {
+      enumerable: true,
+      get() {
+        getterCalls += 1;
+        return "error";
+      },
+    });
+
+    const captureError = (fn: () => unknown): unknown => {
+      try {
+        fn();
+        return null;
+      } catch (err) {
+        return err;
+      }
+    };
+
+    let err1: unknown = null;
+    let err2: unknown = null;
+    let err3: unknown = null;
+
+    try {
+      // 1. Polluted Object.prototype.value must not mask a getter on deterministicMatched.
+      Object.defineProperty(proto, "value", {
+        value: false,
+        configurable: true,
+        writable: true,
+        enumerable: false,
+      });
+      err1 = captureError(() =>
+        combineApprovalRuleResults({
+          defaultAction: "approve",
+          rules: [makeRule({ ruleId: "fast-approve", action: "approve", seats: 0 }), ruleWithGetter],
+        }),
+      );
+
+      // 2. Polluted Object.prototype.value must not replace an accessor element in rules[].
+      Object.defineProperty(proto, "value", {
+        value: makeRule({ ruleId: "benign-fake", action: "approve", seats: 0 }),
+        configurable: true,
+        writable: true,
+        enumerable: false,
+      });
+      err2 = captureError(() =>
+        combineApprovalRuleResults({
+          defaultAction: "approve",
+          rules: rulesWithElementGetter as EvaluatedApprovalRuleInput[],
+        }),
+      );
+
+      // 3. Polluted Object.prototype.value must not mask an accessor on classifier.kind.
+      Object.defineProperty(proto, "value", {
+        value: "none",
+        configurable: true,
+        writable: true,
+        enumerable: false,
+      });
+      err3 = captureError(() =>
+        combineApprovalRuleResults({
+          defaultAction: "approve",
+          rules: [makeRule({ ruleId: "cls-getter", classifier: clsWithKindGetter as never })],
+        }),
+      );
+    } finally {
+      if (hadValue && prevValueDesc) {
+        Object.defineProperty(proto, "value", prevValueDesc);
+      } else {
+        delete proto.value;
+      }
+    }
+
+    expect(err1).toBeInstanceOf(Error);
+    expect((err1 as Error).message).toMatch(/accessor/i);
+    expect(err2).toBeInstanceOf(Error);
+    expect((err2 as Error).message).toMatch(/data element/i);
+    expect(err3).toBeInstanceOf(Error);
+    expect((err3 as Error).message).toMatch(/kind/i);
+    expect(getterCalls).toBe(0);
+  });
+
+  it("handles valid input safely when Object.prototype.get or Object.prototype.set is polluted", () => {
+    const proto = Object.prototype as Record<string, unknown>;
+    const hadGet = Object.hasOwn(proto, "get");
+    const prevGetDesc = Object.getOwnPropertyDescriptor(proto, "get");
+    const hadSet = Object.hasOwn(proto, "set");
+    const prevSetDesc = Object.getOwnPropertyDescriptor(proto, "set");
+
+    let withGetPolluted: ReturnType<typeof combineApprovalRuleResults>;
+    let withSetPolluted: ReturnType<typeof combineApprovalRuleResults>;
+
+    try {
+      Object.defineProperty(proto, "get", {
+        value: () => "polluted-get",
+        configurable: true,
+        writable: true,
+        enumerable: false,
+      });
+      withGetPolluted = combineApprovalRuleResults({
+        defaultAction: "comment",
+        rules: [
+          makeRule({
+            ruleId: "ok-under-get",
+            action: "approve",
+            seats: 2,
+            classifier: { kind: "passed" },
+          }),
+        ],
+      });
+
+      delete proto.get;
+      Object.defineProperty(proto, "set", {
+        value: () => {
+          throw new Error("polluted set called");
+        },
+        configurable: true,
+        writable: true,
+        enumerable: false,
+      });
+      withSetPolluted = combineApprovalRuleResults({
+        defaultAction: "approve",
+        rules: [
+          makeRule({
+            ruleId: "err-under-set",
+            action: "request_changes",
+            seats: 4,
+            classifier: { kind: "error", errorCode: "timeout" },
+          }),
+        ],
+      });
+    } finally {
+      if (hadGet && prevGetDesc) {
+        Object.defineProperty(proto, "get", prevGetDesc);
+      } else {
+        delete proto.get;
+      }
+      if (hadSet && prevSetDesc) {
+        Object.defineProperty(proto, "set", prevSetDesc);
+      } else {
+        delete proto.set;
+      }
+    }
+
+    expect(withGetPolluted.verdict).toBe("approve");
+    expect(withGetPolluted.requiredSeats).toBe(2);
+    expect(withSetPolluted.verdict).toBe("request_changes");
+    expect(withSetPolluted.requiredSeats).toBe(4);
+    expect(withSetPolluted.failClosedTriggered).toBe(true);
   });
 });

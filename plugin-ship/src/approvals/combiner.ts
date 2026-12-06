@@ -117,15 +117,10 @@ function snapshotPlainObject(
       throw new Error(`${label} contains unexpected property.`);
     }
     const desc = Object.getOwnPropertyDescriptor(target, key);
-    if (!desc || !desc.enumerable || !("value" in desc)) {
+    if (!desc || !desc.enumerable || !Object.hasOwn(desc, "value")) {
       throw new Error(`${label} contains non-enumerable or accessor property.`);
     }
-    Object.defineProperty(out, key, {
-      value: desc.value,
-      enumerable: true,
-      writable: true,
-      configurable: true,
-    });
+    out[key] = desc.value;
   }
 
   for (const requiredKey of allowedKeys) {
@@ -168,7 +163,7 @@ function snapshotDenseArray(value: unknown, label: string, maxLength: number): u
   const out: unknown[] = [];
   for (let i = 0; i < len; i++) {
     const desc = Object.getOwnPropertyDescriptor(value, i);
-    if (!desc || !desc.enumerable || !("value" in desc)) {
+    if (!desc || !desc.enumerable || !Object.hasOwn(desc, "value")) {
       throw new Error(`${label}[${i}] must be an enumerable own data element.`);
     }
     out.push(desc.value);
@@ -190,7 +185,7 @@ function snapshotClassifierInput(
 ): { readonly kind: EvaluatedClassifierInput["kind"]; readonly errorCode: ApprovalClassifierErrorCode | null } {
   assertPlainObjectBase(value, label);
   const kindDesc = Object.getOwnPropertyDescriptor(value, "kind");
-  if (!kindDesc || !kindDesc.enumerable || !("value" in kindDesc) || typeof kindDesc.value !== "string") {
+  if (!kindDesc || !kindDesc.enumerable || !Object.hasOwn(kindDesc, "value") || typeof kindDesc.value !== "string") {
     throw new Error(`${label}.kind must be an enumerable string data property.`);
   }
   const rawKind = kindDesc.value;
