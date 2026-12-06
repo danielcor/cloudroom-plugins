@@ -158,6 +158,16 @@ describe("approvals full-file content redactor (PR 5B-3a)", () => {
     expect(nonEofEmpty.status).toBe("redacted");
     expect(nonEofEmpty.redactedLines).toBe(1);
     expect(nonEofEmpty.text).toBe("[REDACTED: literal value for a secret-named key]\nNEXT=1\n");
+
+    // S1: lone surrogates do not erase word boundaries before tokens in findSecrets
+    const surrogateBoundary = redactFileContent({
+      path: "src/surrogate-token.ts",
+      content: `x\uD800${ghpSecret}\n`,
+    });
+    expect(surrogateBoundary.status).toBe("redacted");
+    expect(surrogateBoundary.redactedLines).toBe(1);
+    expect(surrogateBoundary.text).toBe("[REDACTED: GitHub token]\n");
+    expect(surrogateBoundary.text).not.toContain("ghp_");
   });
 
   it("redacts full-file PEM blocks (including short unpadded rows) and withholds incomplete or mismatched blocks", () => {
@@ -278,6 +288,45 @@ describe("approvals full-file content redactor (PR 5B-3a)", () => {
     expect(proxyTraps).toBe(0);
     expect(getterCalls).toBe(0);
 
+    // S2: oversized secret/binary/NUL files return their withholding notices without throwing,
+    // while oversized plain text that reaches the scanner throws.
+    const oversizedSecret = redactFileContent({
+      path: ".env",
+      content: "a".repeat(MAX_FILE_CONTENT_BYTES + 1),
+    });
+    expect(oversizedSecret).toEqual({
+      path: ".env",
+      previousPath: null,
+      status: "withheld_secret_file",
+      text: WITHHELD_SECRET_FILE_NOTICE,
+      redactedLines: 0,
+    });
+
+    const oversizedFlaggedBinary = redactFileContent({
+      path: "assets/large.bin",
+      content: "a".repeat(MAX_FILE_CONTENT_BYTES + 1),
+      isBinary: true,
+    });
+    expect(oversizedFlaggedBinary).toEqual({
+      path: "assets/large.bin",
+      previousPath: null,
+      status: "binary",
+      text: BINARY_FILE_NOTICE,
+      redactedLines: 0,
+    });
+
+    const oversizedNulBinary = redactFileContent({
+      path: "notes/large.dat",
+      content: `${"a".repeat(MAX_FILE_CONTENT_BYTES)}\0`,
+    });
+    expect(oversizedNulBinary).toEqual({
+      path: "notes/large.dat",
+      previousPath: null,
+      status: "binary",
+      text: BINARY_FILE_NOTICE,
+      redactedLines: 0,
+    });
+
     expect(() =>
       redactFileContent({
         path: "big.txt",
@@ -318,5 +367,29 @@ describe("approvals full-file content redactor (PR 5B-3a)", () => {
         }
       }
     }
+
+    // S3: inherited numeric property injected via altered Array.prototype prototype chain fails closed with 0 setter calls
+    const origArrayProto = Object.getPrototypeOf(Array.prototype);
+    let inheritedSetterCalls = 0;
+    const injectedProto = Object.create(origArrayProto) as Record<PropertyKey, unknown>;
+    Object.defineProperty(injectedProto, "0", {
+      configurable: true,
+      enumerable: false,
+      get() {
+        return "poison";
+      },
+      set() {
+        inheritedSetterCalls += 1;
+      },
+    });
+    try {
+      Object.setPrototypeOf(Array.prototype, injectedProto);
+      expect(() =>
+        redactFileContent({ path: "a.ts", content: "API_KEY=secret\n" }),
+      ).toThrow(/prototype/u);
+    } finally {
+      Object.setPrototypeOf(Array.prototype, origArrayProto);
+    }
+    expect(inheritedSetterCalls).toBe(0);
   });
 });

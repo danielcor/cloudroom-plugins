@@ -58,15 +58,6 @@ const REQUIRED_ENTRY_KEYS: ReadonlySet<string> = new Set<string>([
   "content",
 ]);
 
-function appendElement<T>(arr: T[], value: T): void {
-  const desc: PropertyDescriptor = Object.create(null);
-  desc.value = value;
-  desc.writable = true;
-  desc.enumerable = true;
-  desc.configurable = true;
-  Object.defineProperty(arr, arr.length, desc);
-}
-
 function hasUnsafeNumericPropOnProto(proto: object): boolean {
   for (const key of Object.getOwnPropertyNames(proto)) {
     if (!CANONICAL_ARRAY_INDEX_RE.test(key)) {
@@ -81,6 +72,8 @@ function hasUnsafeNumericPropOnProto(proto: object): boolean {
 
 function assertCleanRuntimePrototype(): void {
   if (
+    Object.getPrototypeOf(Array.prototype) !== Object.prototype ||
+    Object.getPrototypeOf(Object.prototype) !== null ||
     hasUnsafeNumericPropOnProto(Array.prototype) ||
     hasUnsafeNumericPropOnProto(Object.prototype)
   ) {
@@ -245,11 +238,6 @@ export function redactFileContent(entry: FileContentInput): RedactedFileContent 
   if (content !== null && typeof content !== "string") {
     throw new Error("Invalid file content entry: content must be a string or null.");
   }
-  if (typeof content === "string" && Buffer.byteLength(content, "utf8") > MAX_FILE_CONTENT_BYTES) {
-    throw new Error(
-      `Invalid file content entry: content exceeds maximum byte limit (${MAX_FILE_CONTENT_BYTES}).`,
-    );
-  }
 
   if (isSecretFilename(path) || (previousPath !== null && isSecretFilename(previousPath))) {
     return frozenContentResult(path, previousPath, "withheld_secret_file", WITHHELD_SECRET_FILE_NOTICE, 0);
@@ -263,26 +251,30 @@ export function redactFileContent(entry: FileContentInput): RedactedFileContent 
   if (content.length === 0) {
     return frozenContentResult(path, previousPath, "redacted", "", 0);
   }
+  if (Buffer.byteLength(content, "utf8") > MAX_FILE_CONTENT_BYTES) {
+    throw new Error(
+      `Invalid file content entry: content exceeds maximum byte limit (${MAX_FILE_CONTENT_BYTES}).`,
+    );
+  }
 
-  const safeContent = stripLoneSurrogates(content);
-  const hasTrailingNewline = safeContent.endsWith("\n");
-  const rawLines = (hasTrailingNewline ? safeContent.slice(0, -1) : safeContent).split("\n");
+  const hasTrailingNewline = content.endsWith("\n");
+  const rawLines = (hasTrailingNewline ? content.slice(0, -1) : content).split("\n");
 
-  const lfLines: string[] = [];
+  const lfLines = new Array<string>(rawLines.length);
   const subLineToLfLine: number[] = [];
   for (let i = 0; i < rawLines.length; i++) {
     const seg = rawLines[i]!;
     const hadFollowingLf = i < rawLines.length - 1 || hasTrailingNewline;
     const lfLine = hadFollowingLf && seg.endsWith("\r") ? seg.slice(0, -1) : seg;
-    appendElement(lfLines, lfLine);
+    lfLines[i] = lfLine;
     const subCount = lfLine.split(SECRETS_LINE_SPLIT_RE).length;
     for (let s = 0; s < subCount; s++) {
-      appendElement(subLineToLfLine, i);
+      subLineToLfLine[subLineToLfLine.length] = i;
     }
   }
 
   const secretKindByLfLine = new Map<number, string>();
-  const findings = findSecrets(safeContent);
+  const findings = findSecrets(content);
   for (let f = 0; f < findings.length; f++) {
     const finding = findings[f]!;
     const lfIdx = subLineToLfLine[finding.line - 1];
@@ -291,25 +283,25 @@ export function redactFileContent(entry: FileContentInput): RedactedFileContent 
     }
   }
 
-  const out: string[] = [];
+  const out = new Array<string>(lfLines.length);
   let pemLabel: string | null = null;
   let redactedLines = 0;
 
   for (let i = 0; i < lfLines.length; i++) {
     const lfLine = lfLines[i]!;
-    const pemRes = advancePemState(pemLabel, stripInvisible(lfLine));
+    const pemRes = advancePemState(pemLabel, stripInvisible(stripLoneSurrogates(lfLine)));
     if (!pemRes.ok) {
       return frozenContentResult(path, previousPath, "withheld_incomplete_pem", WITHHELD_PEM_NOTICE, 0);
     }
     pemLabel = pemRes.nextLabel;
     if (pemRes.touchedPem) {
-      appendElement(out, "[REDACTED: private key block]");
+      out[i] = "[REDACTED: private key block]";
       redactedLines += 1;
     } else if (secretKindByLfLine.has(i)) {
-      appendElement(out, `[REDACTED: ${secretKindByLfLine.get(i)!}]`);
+      out[i] = `[REDACTED: ${secretKindByLfLine.get(i)!}]`;
       redactedLines += 1;
     } else {
-      appendElement(out, lfLine);
+      out[i] = lfLine;
     }
   }
 
