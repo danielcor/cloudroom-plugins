@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { WatchRecord } from "../src/contract.js";
 import {
-  MAX_PR_NUMBER,
   buildStartWatchInput,
   buildWatchSubPath,
   countWatchesByCategory,
@@ -78,6 +77,14 @@ describe("ship-page-model", () => {
       selectedWatchId: "watch_1",
     });
 
+    expect(parseShipPageSubPath("%77atches/repos")).toEqual({
+      tab: "watches",
+      selectedWatchId: "repos",
+    });
+    expect(parseShipPageSubPath("%77atches/%72epos")).toEqual({
+      tab: "watches",
+      selectedWatchId: "repos",
+    });
     for (const unsafe of [
       ".",
       "..",
@@ -89,6 +96,7 @@ describe("ship-page-model", () => {
       "watch 1",
       "w".repeat(129),
       "watches/..",
+      "watches//repos",
       "watches/a/b",
       "watches/%E0%A4%A",
     ]) {
@@ -187,7 +195,7 @@ describe("ship-page-model", () => {
     expect(
       buildStartWatchInput({
         repo: "owner/k",
-        prNumberText: String(MAX_PR_NUMBER),
+        prNumberText: "2147483647",
         baseBranch: longBranch,
         acceptTerms: true,
       }),
@@ -195,7 +203,7 @@ describe("ship-page-model", () => {
       ok: true,
       value: {
         repo: "owner/k",
-        prNumber: MAX_PR_NUMBER,
+        prNumber: 2147483647,
         baseBranch: longBranch,
         acceptTerms: true,
       },
@@ -216,6 +224,15 @@ describe("ship-page-model", () => {
       ).toBe(false);
     }
 
+    for (const outOfRangePr of ["2147483648", "10000000000", "9007199254740992"]) {
+      expect(
+        buildStartWatchInput({ repo: "acme/demo", prNumberText: outOfRangePr, acceptTerms: true }),
+        outOfRangePr,
+      ).toEqual({
+        ok: false,
+        error: "PR number must be an integer between 1 and 2147483647.",
+      });
+    }
     for (const badPr of [
       "",
       "0",
@@ -224,15 +241,16 @@ describe("ship-page-model", () => {
       "-5",
       "1.5",
       "+7",
-      String(MAX_PR_NUMBER + 1),
-      "9007199254740992",
       "42\n",
       "\uFEFF42",
     ]) {
       expect(
-        buildStartWatchInput({ repo: "acme/demo", prNumberText: badPr, acceptTerms: true }).ok,
+        buildStartWatchInput({ repo: "acme/demo", prNumberText: badPr, acceptTerms: true }),
         badPr,
-      ).toBe(false);
+      ).toEqual({
+        ok: false,
+        error: "PR number must be a positive integer.",
+      });
     }
 
     for (const badBranch of [

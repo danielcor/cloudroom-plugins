@@ -58,7 +58,7 @@ const ACTIVE_WATCH_STATES: ReadonlySet<string> = new Set([
 export const MAX_PR_NUMBER = 2_147_483_647;
 
 const WATCH_ID_RE = /^[A-Za-z0-9._-]{1,128}$/u;
-const PR_NUMBER_TEXT_RE = /^[1-9][0-9]{0,9}$/u;
+const PR_NUMBER_TEXT_RE = /^[1-9][0-9]*$/u;
 const CONTROL_OR_LINE_SEP_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u;
 
 function ok<T>(value: T): ModelResult<T> {
@@ -96,36 +96,35 @@ export function parseShipPageSubPath(subPath: string | null | undefined): ShipSu
   if (!clean) {
     return null;
   }
-  if (clean.startsWith("watches/")) {
-    let rawId: string;
-    try {
-      rawId = decodeURIComponent(clean.slice("watches/".length));
-    } catch {
-      return { tab: "watches", selectedWatchId: null };
-    }
-    return {
-      tab: "watches",
-      selectedWatchId: isSafeWatchId(rawId) ? rawId : null,
-    };
-  }
-  if (clean === "repos" || clean === "setup" || clean === "watches") {
-    return { tab: clean, selectedWatchId: null };
+
+  const rawSegments = clean.split("/");
+  if (rawSegments.length > 2 || rawSegments.some((segment) => segment.length === 0)) {
+    return { tab: "watches", selectedWatchId: null };
   }
 
-  let decoded: string;
+  let segments: string[];
   try {
-    decoded = decodeURIComponent(clean);
+    segments = rawSegments.map((segment) => decodeURIComponent(segment));
   } catch {
     return { tab: "watches", selectedWatchId: null };
   }
 
-  if (decoded === "repos" || decoded === "setup" || decoded === "watches") {
-    return { tab: decoded, selectedWatchId: null };
+  if (segments.length === 2) {
+    return {
+      tab: "watches",
+      selectedWatchId:
+        segments[0] === "watches" && isSafeWatchId(segments[1]) ? segments[1] : null,
+    };
   }
-  if (isSafeWatchId(decoded)) {
-    return { tab: "watches", selectedWatchId: decoded };
+
+  const single = segments[0];
+  if (single === "repos" || single === "setup" || single === "watches") {
+    return { tab: single, selectedWatchId: null };
   }
-  return { tab: "watches", selectedWatchId: null };
+  return {
+    tab: "watches",
+    selectedWatchId: isSafeWatchId(single) ? single : null,
+  };
 }
 
 /**
