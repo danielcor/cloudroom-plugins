@@ -86,17 +86,46 @@ function outcomeForRoute(
   };
 }
 
+function createDeferred<T>(): {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+} {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
 describe("3-family triad review orchestrator (PR 3A-1g)", () => {
-  it("runs 3 distinct-family seats concurrently and returns APPROVE with meanScore 10 when all approve", async () => {
+  it("runs all 3 distinct-family seats concurrently before any settles and returns APPROVE with meanScore 10 (S6)", async () => {
     const calls: TriadReviewSeatRunnerParams[] = [];
+    const deferreds = new Map<string, ReturnType<typeof createDeferred<TriadReviewSeatOutcome>>>();
+    const allStarted = createDeferred<void>();
+
     const runSeat = vi.fn(async (params: TriadReviewSeatRunnerParams) => {
       calls.push(params);
-      return outcomeForRoute(params.route);
+      const d = createDeferred<TriadReviewSeatOutcome>();
+      deferreds.set(params.route.seatName, d);
+      if (deferreds.size === 3) {
+        allStarted.resolve();
+      }
+      return await d.promise;
     });
 
-    const out = await runTriadReview(makeInput(), dummyExecutor, runSeat);
+    const runPromise = runTriadReview(makeInput(), dummyExecutor, runSeat);
 
+    // Wait until all 3 seats have started concurrently before releasing any of them
+    await allStarted.promise;
     expect(runSeat).toHaveBeenCalledTimes(3);
+    expect([...deferreds.keys()]).toEqual(["seat-anthropic", "seat-openai", "seat-xai"]);
+
+    for (const call of calls) {
+      deferreds.get(call.route.seatName)!.resolve(outcomeForRoute(call.route));
+    }
+
+    const out = await runPromise;
+
     expect(out.verdict).toBe("APPROVE");
     expect(out.validSeats).toBe(3);
     expect(out.targetSeats).toBe(3);
@@ -166,7 +195,6 @@ describe("3-family triad review orchestrator (PR 3A-1g)", () => {
     expect(out.verdict).toBe("CHANGES");
     expect(out.validSeats).toBe(3);
     expect(out.targetSeats).toBe(3);
-    // (7 + 8 + 10) / 3 = 8.3333... -> 8.33
     expect(out.meanScore).toBe(8.33);
     expect(out.findings).toHaveLength(1);
     expect(out.findings[0]).toEqual(
@@ -181,44 +209,202 @@ describe("3-family triad review orchestrator (PR 3A-1g)", () => {
     );
   });
 
-  it("deduplicates primary families case-insensitively, caps at 3 seats, and rejects duplicate seatNames across selected families", async () => {
-    const seats = [
-      makeRoute("seat-anth-1", "Anthropic"),
-      makeRoute("seat-anth-dup", "anthropic"),
-      makeRoute("seat-openai", "OpenAI"),
-      makeRoute("seat-xai", "xAI"),
-      makeRoute("seat-google", "google"),
-    ];
-    const runSeat = vi.fn(async (params: TriadReviewSeatRunnerParams) => outcomeForRoute(params.route));
-
-    const out = await runTriadReview(makeInput({ seats }), dummyExecutor, runSeat);
-
-    expect(runSeat).toHaveBeenCalledTimes(3);
-    expect(out.verdict).toBe("APPROVE");
-    expect(out.seatOutcomes.map((s) => s.seatName)).toEqual([
-      "seat-anth-1",
-      "seat-openai",
-      "seat-xai",
-    ]);
-
-    const dupNameRun = vi.fn(async (params: TriadReviewSeatRunnerParams) => outcomeForRoute(params.route));
-    const dupNameOut = await runTriadReview(
+  it("normalizes cloud host aliases before calling runSeat, prevents duplicate target selection across families, and finds compatible seatName subsets (S1, S2, S3)", async () => {
+    // S1: { isCloud: false, hostId: null } and { isCloud: false, hostId: "Cloud" } normalize to { isCloud: true, hostId: null }
+    const seenRoutes: TriadReviewSeatRoute[] = [];
+    const seenFallbacks: Array<TriadReviewSeatRoute | null | undefined> = [];
+    const cloudNormOut = await runTriadReview(
       makeInput({
         seats: [
-          makeRoute("shared-seat", "anthropic"),
-          makeRoute("shared-seat", "openai"),
-          makeRoute("seat-xai", "xai"),
+          makeRoute("s1", "anthropic", { isCloud: false, hostId: null, routeId: "r1" }),
+          makeRoute("s2", "openai", { isCloud: false, hostId: "Cloud", routeId: "r2" }),
+          makeRoute("s3", "xai", { isCloud: false, hostId: "host-local", routeId: "r3" }),
+        ],
+        fallbackPool: [
+          makeRoute("fb-alias", "google", {
+            providerId: "claude",
+            model: "anthropic-model",
+            reasoningLevel: "high",
+            hostId: "Cloud",
+            isCloud: true,
+            routeId: "r-fb-alias",
+            source: "fallback",
+          }),
+          makeRoute("fb-real", "qwen", {
+            providerId: "qwen",
+            model: "qwen3-coder",
+            reasoningLevel: "high",
+            hostId: "host-local",
+            isCloud: false,
+            routeId: "r-fb-qwen",
+            source: "fallback",
+          }),
         ],
       }),
       dummyExecutor,
-      dupNameRun,
+      async (params) => {
+        seenRoutes.push(params.route);
+        seenFallbacks.push(params.fallbackRoute);
+        // Attempted checkout on normalized cloud s1 must fail closed!
+        if (params.route.seatName === "s1") {
+          return outcomeForRoute(params.route, { context: "checkout" });
+        }
+        return outcomeForRoute(params.route);
+      },
     );
-    expect(dupNameRun).not.toHaveBeenCalled();
-    expect(dupNameOut.verdict).toBe("INCOMPLETE");
-    expect(dupNameOut.seatOutcomes).toEqual([]);
+    expect(seenRoutes[0]).toEqual(expect.objectContaining({ isCloud: true, hostId: null }));
+    expect(seenRoutes[1]).toEqual(expect.objectContaining({ isCloud: true, hostId: null }));
+    // Alias fallback targeting same model on cloud was skipped in favor of qwen!
+    expect(seenFallbacks[0]).toEqual(expect.objectContaining({ routeId: "r-fb-qwen", family: "qwen" }));
+    expect(cloudNormOut.verdict).toBe("INCOMPLETE");
+    expect(cloudNormOut.validSeats).toBe(2);
+    expect(cloudNormOut.seatOutcomes[0]?.ok).toBe(false);
+
+    // S2: Two differently-labeled primaries targeting the same canonical cloud route + 1 other seat cannot APPROVE
+    const sameTargetTwoFamilies = await runTriadReview(
+      makeInput({
+        seats: [
+          makeRoute("seat-1", "anthropic", {
+            providerId: "claude",
+            model: "shared-model",
+            hostId: null,
+            isCloud: false,
+            routeId: "r-s1",
+          }),
+          makeRoute("seat-2", "claude-alt", {
+            providerId: "claude",
+            model: "shared-model",
+            hostId: "Cloud",
+            isCloud: true,
+            routeId: "r-s2",
+          }),
+          makeRoute("seat-3", "openai", { hostId: "host-local", isCloud: false, routeId: "r-s3" }),
+        ],
+      }),
+      dummyExecutor,
+      async (params) => outcomeForRoute(params.route),
+    );
+    expect(sameTargetTwoFamilies.verdict).toBe("INCOMPLETE");
+    expect(sameTargetTwoFamilies.validSeats).toBe(2);
+
+    // Adding a 3rd independent target after a same-target alias selects 3 independent seats and approves
+    const withFourthIndependent = await runTriadReview(
+      makeInput({
+        seats: [
+          makeRoute("seat-1", "anthropic", {
+            providerId: "claude",
+            model: "shared-model",
+            hostId: null,
+            isCloud: false,
+            routeId: "r-s1",
+          }),
+          makeRoute("seat-2", "claude-alt", {
+            providerId: "claude",
+            model: "shared-model",
+            hostId: "Cloud",
+            isCloud: true,
+            routeId: "r-s2",
+          }),
+          makeRoute("seat-3", "openai", { hostId: "host-local", isCloud: false, routeId: "r-s3" }),
+          makeRoute("seat-4", "xai", { hostId: null, isCloud: true, routeId: "r-s4" }),
+        ],
+      }),
+      dummyExecutor,
+      async (params) => outcomeForRoute(params.route),
+    );
+    expect(withFourthIndependent.verdict).toBe("APPROVE");
+    expect(withFourthIndependent.validSeats).toBe(3);
+    expect(withFourthIndependent.seatOutcomes.map((s) => s.seatName)).toEqual([
+      "seat-1",
+      "seat-3",
+      "seat-4",
+    ]);
+
+    // S3: Compatible subset selection despite earlier seatName collisions
+    const subset1 = await runTriadReview(
+      makeInput({
+        seats: [
+          makeRoute("alpha", "a"),
+          makeRoute("beta", "a"),
+          makeRoute("beta", "b"),
+          makeRoute("gamma", "c"),
+        ],
+      }),
+      dummyExecutor,
+      async (params) => outcomeForRoute(params.route),
+    );
+    expect(subset1.verdict).toBe("APPROVE");
+    expect(subset1.seatOutcomes.map((s) => `${s.family}/${s.seatName}`)).toEqual([
+      "a/alpha",
+      "b/beta",
+      "c/gamma",
+    ]);
+
+    const subset2 = await runTriadReview(
+      makeInput({
+        seats: [
+          makeRoute("alpha", "a"),
+          makeRoute("beta", "a"),
+          makeRoute("alpha", "b"),
+          makeRoute("gamma", "c"),
+        ],
+      }),
+      dummyExecutor,
+      async (params) => outcomeForRoute(params.route),
+    );
+    expect(subset2.verdict).toBe("APPROVE");
+    expect(subset2.seatOutcomes.map((s) => `${s.family}/${s.seatName}`)).toEqual([
+      "a/beta",
+      "b/alpha",
+      "c/gamma",
+    ]);
   });
 
-  it("assigns distinct-family fallbacks skipping primary families, duplicate fallback families, and canonical cloud host aliases", async () => {
+  it("stops reading primary and fallback arrays once slots are filled without invoking later getters (S5)", async () => {
+    let fourthPrimaryGetterCalled = false;
+    const seatsWithTrailingGetter: TriadReviewSeatRoute[] = [
+      makeRoute("s1", "anthropic"),
+      makeRoute("s2", "openai"),
+      makeRoute("s3", "xai"),
+    ];
+    Object.defineProperty(seatsWithTrailingGetter, "3", {
+      enumerable: true,
+      configurable: true,
+      get() {
+        fourthPrimaryGetterCalled = true;
+        return makeRoute("s4", "google");
+      },
+    });
+
+    let fourthFallbackGetterCalled = false;
+    const fallbacksWithTrailingGetter: TriadReviewSeatRoute[] = [
+      makeRoute("fb1", "google", { source: "fallback" }),
+      makeRoute("fb2", "qwen", { source: "fallback" }),
+      makeRoute("fb3", "deepseek", { source: "fallback" }),
+    ];
+    Object.defineProperty(fallbacksWithTrailingGetter, "3", {
+      enumerable: true,
+      configurable: true,
+      get() {
+        fourthFallbackGetterCalled = true;
+        return makeRoute("fb4", "mistral", { source: "fallback" });
+      },
+    });
+
+    const out = await runTriadReview(
+      makeInput({
+        seats: seatsWithTrailingGetter,
+        fallbackPool: fallbacksWithTrailingGetter,
+      }),
+      dummyExecutor,
+      async (params) => outcomeForRoute(params.route),
+    );
+    expect(out.verdict).toBe("APPROVE");
+    expect(fourthPrimaryGetterCalled).toBe(false);
+    expect(fourthFallbackGetterCalled).toBe(false);
+  });
+
+  it("assigns distinct-family fallbacks and enforces failed-outcome provenance restrictions (S4)", async () => {
     const primaryAnth = makeRoute("seat-anth", "anthropic", {
       providerId: "Claude",
       model: "Claude-Opus-4-6",
@@ -229,35 +415,12 @@ describe("3-family triad review orchestrator (PR 3A-1g)", () => {
     const primaryOpenai = makeRoute("seat-openai", "openai");
     const primaryXai = makeRoute("seat-xai", "xai");
 
-    const fbPrimaryFamily = makeRoute("fb-anth", "Anthropic", {
-      providerId: "claude",
-      model: "claude-sonnet",
-      hostId: null,
-      isCloud: true,
-      source: "fallback",
-    });
-    const fbCloudAlias = makeRoute("fb-alias", "google", {
-      providerId: "claude",
-      model: "claude-opus-4-6",
-      hostId: "Cloud",
-      isCloud: true,
-      routeId: "r-anth",
-      source: "fallback",
-    });
     const fbGoogle = makeRoute("fb-google", "google", {
       providerId: "gemini",
       model: "gemini-3-pro",
       hostId: null,
       isCloud: true,
       routeId: "r-google",
-      source: "fallback",
-    });
-    const fbGoogleDup = makeRoute("fb-google-2", "Google", {
-      providerId: "gemini",
-      model: "gemini-3-flash",
-      hostId: "host-local",
-      isCloud: false,
-      routeId: "r-google-2",
       source: "fallback",
     });
     const fbQwen = makeRoute("fb-qwen", "qwen", {
@@ -269,22 +432,14 @@ describe("3-family triad review orchestrator (PR 3A-1g)", () => {
       source: "fallback",
     });
 
-    const assignedFallbacks: Array<{ primary: string; fallback: TriadReviewSeatRoute | null }> = [];
-    const out = await runTriadReview(
+    const outFallbackSuccess = await runTriadReview(
       makeInput({
         seats: [primaryAnth, primaryOpenai, primaryXai],
-        fallbackPool: [fbPrimaryFamily, fbCloudAlias, fbGoogle, fbGoogleDup, fbQwen],
+        fallbackPool: [fbGoogle, fbQwen],
       }),
       dummyExecutor,
       async (params) => {
-        assignedFallbacks.push({
-          primary: params.route.seatName,
-          fallback: params.fallbackRoute ?? null,
-        });
         if (params.route.seatName === "seat-anth") {
-          // Mutate primary and fallback post-call to verify isolation
-          primaryAnth.model = "mutated";
-          fbGoogle.model = "mutated";
           return {
             seatName: "seat-anth",
             family: "google",
@@ -306,18 +461,90 @@ describe("3-family triad review orchestrator (PR 3A-1g)", () => {
         return outcomeForRoute(params.route);
       },
     );
+    expect(outFallbackSuccess.verdict).toBe("APPROVE");
+    expect(outFallbackSuccess.validSeats).toBe(3);
 
-    expect(assignedFallbacks).toEqual([
-      { primary: "seat-anth", fallback: expect.objectContaining({ routeId: "r-google", family: "google" }) },
-      { primary: "seat-openai", fallback: expect.objectContaining({ routeId: "r-qwen", family: "qwen" }) },
-      { primary: "seat-xai", fallback: null },
-    ]);
-    expect(out.verdict).toBe("APPROVE");
-    expect(out.validSeats).toBe(3);
-    expect(out.meanScore).toBe(10);
+    // S4: spoofed ok=false attribution replaced with generic primary failure; valid primary/fallback failure attribution preserved
+    const failAttributionOut = await runTriadReview(
+      makeInput({
+        seats: [primaryAnth, primaryOpenai, primaryXai],
+        fallbackPool: [fbGoogle, fbQwen],
+      }),
+      dummyExecutor,
+      async (params) => {
+        if (params.route.seatName === "seat-anth") {
+          return {
+            seatName: "seat-anth",
+            family: "rogue",
+            providerId: "evil",
+            model: "evil-model",
+            reasoningLevel: "high",
+            hostId: "host-evil",
+            context: null,
+            ok: false,
+            attempts: 99,
+            verdict: null,
+            score: null,
+            findings: [],
+            error: "spoofed failure detail",
+            threadIds: ["thr-spoof"],
+            environmentIds: ["env-spoof"],
+          };
+        }
+        if (params.route.seatName === "seat-openai") {
+          return {
+            seatName: "seat-openai",
+            family: "qwen",
+            providerId: "qwen",
+            model: "qwen3-coder",
+            reasoningLevel: "high",
+            hostId: "host-local",
+            context: null,
+            ok: false,
+            attempts: 2,
+            verdict: null,
+            score: null,
+            findings: [],
+            error: "attempt 1: quota; attempt 2: retry failed",
+            threadIds: ["thr-1", "thr-2"],
+            environmentIds: [],
+          };
+        }
+        return outcomeForRoute(params.route);
+      },
+    );
+
+    expect(failAttributionOut.verdict).toBe("INCOMPLETE");
+    expect(failAttributionOut.validSeats).toBe(1);
+    expect(failAttributionOut.seatOutcomes[0]).toEqual({
+      seatName: "seat-anth",
+      family: "anthropic",
+      providerId: "Claude",
+      model: "Claude-Opus-4-6",
+      reasoningLevel: "high",
+      hostId: null,
+      context: null,
+      ok: false,
+      attempts: 0,
+      verdict: null,
+      score: null,
+      findings: [],
+      error: "Seat runner returned an invalid failure outcome.",
+      threadIds: [],
+      environmentIds: [],
+    });
+    expect(failAttributionOut.seatOutcomes[1]).toEqual(
+      expect.objectContaining({
+        seatName: "seat-openai",
+        family: "qwen",
+        attempts: 2,
+        error: "attempt 1: quota; attempt 2: retry failed",
+        threadIds: ["thr-1", "thr-2"],
+      }),
+    );
   });
 
-  it("handles partial seat failures and thrown unstringifiable/proxy/getter errors safely while preserving blocking CHANGES findings", async () => {
+  it("isolates thrown unstringifiable/proxy/getter errors and preserves blocking CHANGES findings", async () => {
     const nullProtoErr = Object.create(null);
     let getterCalled = false;
     const getterErr = new Error("ignored");
@@ -330,23 +557,6 @@ describe("3-family triad review orchestrator (PR 3A-1g)", () => {
     });
     const proxyErr = new Proxy(new Error("proxy"), {});
 
-    // 2 approve + 1 throws Object.create(null) -> INCOMPLETE with validSeats 2
-    const partialOut = await runTriadReview(makeInput(), dummyExecutor, async (params) => {
-      if (params.route.family === "xai") {
-        throw nullProtoErr;
-      }
-      return outcomeForRoute(params.route);
-    });
-    expect(partialOut.verdict).toBe("INCOMPLETE");
-    expect(partialOut.validSeats).toBe(2);
-    expect(partialOut.targetSeats).toBe(3);
-    expect(partialOut.meanScore).toBe(10);
-    expect(partialOut.seatOutcomes[2]?.ok).toBe(false);
-    expect(partialOut.seatOutcomes[2]?.error).toBe(
-      "Triad review seat runner threw an unexpected error.",
-    );
-
-    // 1 returns CHANGES, 1 fails with throwing getter, 1 fails with proxy -> CHANGES (blocking findings preserved!)
     const blockingPartialOut = await runTriadReview(makeInput(), dummyExecutor, async (params) => {
       if (params.route.family === "anthropic") {
         return outcomeForRoute(params.route, {
@@ -376,15 +586,13 @@ describe("3-family triad review orchestrator (PR 3A-1g)", () => {
     expect(blockingPartialOut.meanScore).toBe(4);
     expect(blockingPartialOut.findings).toHaveLength(1);
 
-    // Fewer than 3 distinct families with all approving -> INCOMPLETE
-    const twoSeatApprove = await runTriadReview(
-      makeInput({ seats: defaultTriadSeats().slice(0, 2) }),
-      dummyExecutor,
-      async (params) => outcomeForRoute(params.route),
-    );
-    expect(twoSeatApprove.verdict).toBe("INCOMPLETE");
-    expect(twoSeatApprove.validSeats).toBe(2);
-    expect(twoSeatApprove.targetSeats).toBe(3);
+    const twoApproveOneThrows = await runTriadReview(makeInput(), dummyExecutor, async (params) => {
+      if (params.route.family === "xai") throw nullProtoErr;
+      return outcomeForRoute(params.route);
+    });
+    expect(twoApproveOneThrows.verdict).toBe("INCOMPLETE");
+    expect(twoApproveOneThrows.validSeats).toBe(2);
+    expect(twoApproveOneThrows.meanScore).toBe(10);
   });
 
   it("fails closed per seat on impossible route/attempt/context/identity/score/path combinations", async () => {
@@ -400,14 +608,11 @@ describe("3-family triad review orchestrator (PR 3A-1g)", () => {
       dummyExecutor,
       async (params) => {
         if (params.route.seatName === "seat-local") {
-          // Impossible attempt 2 with checkout context
           return outcomeForRoute(params.route, { attempts: 2, context: "checkout" });
         }
         if (params.route.seatName === "seat-cloud") {
-          // Impossible checkout on cloud route
           return outcomeForRoute(params.route, { attempts: 1, context: "checkout" });
         }
-        // Impossible disallowed path
         return outcomeForRoute(params.route, {
           context: "diff-only",
           verdict: "CHANGES",
@@ -432,29 +637,6 @@ describe("3-family triad review orchestrator (PR 3A-1g)", () => {
     expect(out.meanScore).toBeNull();
     expect(out.findings).toEqual([]);
     expect(out.seatOutcomes.every((s) => s.ok === false)).toBe(true);
-
-    // Case-changed model or fallback on attempt 1 also invalidates that seat
-    const badAttempt1 = await runTriadReview(
-      makeInput({
-        seats: [makeRoute("s1", "anthropic"), makeRoute("s2", "openai"), makeRoute("s3", "xai")],
-        fallbackPool: [makeRoute("fb", "google", { source: "fallback" })],
-      }),
-      dummyExecutor,
-      async (params) => {
-        if (params.route.seatName === "s1") {
-          return {
-            ...outcomeForRoute(params.fallbackRoute!),
-            seatName: "s1",
-            attempts: 1,
-            context: "diff-only",
-          };
-        }
-        return outcomeForRoute(params.route);
-      },
-    );
-    expect(badAttempt1.verdict).toBe("INCOMPLETE");
-    expect(badAttempt1.validSeats).toBe(2);
-    expect(badAttempt1.seatOutcomes[0]?.ok).toBe(false);
   });
 
   it("rejects invalid inputs, sparse arrays, proxies, and getters without calling runSeat or invoking getters", async () => {

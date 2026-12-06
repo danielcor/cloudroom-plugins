@@ -188,35 +188,53 @@ function readDataPropNoGetter(
   }
 }
 
+function getSafeArrayLength(value: unknown, maxLen: number): number | null {
+  try {
+    if (value === null || typeof value !== "object" || types.isProxy(value) || !Array.isArray(value)) {
+      return null;
+    }
+    const len = value.length;
+    if (typeof len !== "number" || !Number.isSafeInteger(len) || len < 0 || len > maxLen) {
+      return null;
+    }
+    return len;
+  } catch {
+    return null;
+  }
+}
+
+function readOwnArrayElement(
+  arr: unknown[],
+  index: number,
+): { ok: true; value: unknown } | { ok: false } {
+  try {
+    const desc = Object.getOwnPropertyDescriptor(arr, String(index));
+    if (!desc || !("value" in desc)) {
+      return { ok: false };
+    }
+    return { ok: true, value: desc.value };
+  } catch {
+    return { ok: false };
+  }
+}
+
 function snapshotSafeArray(
   value: unknown,
   maxLen: number,
 ): { ok: true; items: unknown[] } | { ok: false } {
-  let len: number;
-  try {
-    if (value === null || typeof value !== "object" || types.isProxy(value) || !Array.isArray(value)) {
-      return { ok: false };
-    }
-    len = value.length;
-    if (typeof len !== "number" || !Number.isSafeInteger(len) || len < 0 || len > maxLen) {
-      return { ok: false };
-    }
-  } catch {
+  const len = getSafeArrayLength(value, maxLen);
+  if (len === null) {
     return { ok: false };
   }
 
   const arr = value as unknown[];
   const items: unknown[] = [];
   for (let i = 0; i < len; i++) {
-    try {
-      const desc = Object.getOwnPropertyDescriptor(arr, String(i));
-      if (!desc || !("value" in desc)) {
-        return { ok: false };
-      }
-      items.push(desc.value);
-    } catch {
+    const elem = readOwnArrayElement(arr, i);
+    if (!elem.ok) {
       return { ok: false };
     }
+    items.push(elem.value);
   }
   return { ok: true, items };
 }
@@ -328,14 +346,16 @@ function validateAndCloneRoute(raw: unknown): TriadReviewSeatRoute | null {
     return null;
   }
 
+  const effectiveIsCloud =
+    isCloudRead.value || hostId.value === null || isCloudHostId(hostId.value);
   const cloned: TriadReviewSeatRoute = {
     seatName,
     family,
     providerId,
     model,
     reasoningLevel,
-    hostId: hostId.value,
-    isCloud: isCloudRead.value,
+    hostId: effectiveIsCloud ? null : hostId.value,
+    isCloud: effectiveIsCloud,
     source: sourceRead.value,
   };
 
@@ -369,28 +389,24 @@ function isQoderProvider(providerId: string): boolean {
   return toAsciiLower(providerId.trim()) === "qoder";
 }
 
-function canonicalHostTarget(route: TriadReviewSeatRoute): {
-  isCloud: boolean;
-  hostId: string | null;
-} {
-  if (route.isCloud || isCloudHostId(route.hostId)) {
-    return { isCloud: true, hostId: null };
-  }
-  return { isCloud: false, hostId: route.hostId };
-}
-
 function isSameRouteTarget(a: TriadReviewSeatRoute, b: TriadReviewSeatRoute): boolean {
   if (a.routeId !== undefined && b.routeId !== undefined && a.routeId === b.routeId) {
     return true;
   }
-  const hostA = canonicalHostTarget(a);
-  const hostB = canonicalHostTarget(b);
   return (
     toAsciiLower(a.providerId) === toAsciiLower(b.providerId) &&
     toAsciiLower(a.model) === toAsciiLower(b.model) &&
     toAsciiLower(a.reasoningLevel) === toAsciiLower(b.reasoningLevel) &&
-    hostA.isCloud === hostB.isCloud &&
-    hostA.hostId === hostB.hostId
+    a.isCloud === b.isCloud &&
+    a.hostId === b.hostId
+  );
+}
+
+function areSeatsCompatible(a: TriadReviewSeatRoute, b: TriadReviewSeatRoute): boolean {
+  return (
+    toAsciiLower(a.family) !== toAsciiLower(b.family) &&
+    a.seatName !== b.seatName &&
+    !isSameRouteTarget(a, b)
   );
 }
 
@@ -659,36 +675,61 @@ function validateAndNormalizeSeatOutcome(
     return buildFailedSeatOutcome(primarySeat, "Seat runner outcome omitted required fields.");
   }
 
-  const family = sanitizeSingleLineString(familyRead.value, null) ?? undefined;
-  const providerId = sanitizeSingleLineString(providerIdRead.value, null) ?? undefined;
-  const model = sanitizeSingleLineString(modelRead.value, null) ?? undefined;
-  const reasoningLevel = sanitizeSingleLineString(reasoningLevelRead.value, null) ?? undefined;
-  const hostIdRes = sanitizeOptionalHostId(hostIdRead.value);
-  const attempts =
-    typeof attemptsRead.value === "number" &&
-    Number.isSafeInteger(attemptsRead.value) &&
-    attemptsRead.value >= 0
-      ? attemptsRead.value
-      : 0;
+  const executedRoute =
+    typeof familyRead.value === "string" &&
+    typeof providerIdRead.value === "string" &&
+    typeof modelRead.value === "string" &&
+    typeof reasoningLevelRead.value === "string" &&
+    (hostIdRead.value === null || typeof hostIdRead.value === "string")
+      ? {
+          family: familyRead.value,
+          providerId: providerIdRead.value,
+          model: modelRead.value,
+          reasoningLevel: reasoningLevelRead.value,
+          hostId: hostIdRead.value,
+        }
+      : null;
+
+  const matchesPrimary =
+    executedRoute !== null && matchesRouteIdentity(executedRoute, primarySeat);
+  const matchesFallback =
+    executedRoute !== null &&
+    fallbackRoute !== null &&
+    matchesRouteIdentity(executedRoute, fallbackRoute);
+
   const snappedThreadIds = snapshotIdList(threadIdsRead.value);
   const snappedEnvironmentIds = snapshotIdList(environmentIdsRead.value);
-  const threadIds = snappedThreadIds ?? [];
-  const environmentIds = snappedEnvironmentIds ?? [];
+
+  const hasValidAttribution =
+    typeof seatNameRead.value === "string" &&
+    seatNameRead.value === primarySeat.seatName &&
+    executedRoute !== null &&
+    snappedThreadIds !== null &&
+    snappedEnvironmentIds !== null &&
+    ((attemptsRead.value === 0 || attemptsRead.value === 1)
+      ? matchesPrimary
+      : attemptsRead.value === 2 && (matchesPrimary || matchesFallback));
 
   const failNormalized = (reason: string): TriadReviewSeatOutcome =>
-    buildFailedSeatOutcome(primarySeat, reason, {
-      family,
-      providerId,
-      model,
-      reasoningLevel,
-      hostId: hostIdRes.ok ? hostIdRes.value : primarySeat.hostId,
-      attempts,
-      threadIds,
-      environmentIds,
-    });
+    hasValidAttribution && executedRoute !== null && typeof attemptsRead.value === "number"
+      ? buildFailedSeatOutcome(primarySeat, reason, {
+          family: executedRoute.family,
+          providerId: executedRoute.providerId,
+          model: executedRoute.model,
+          reasoningLevel: executedRoute.reasoningLevel,
+          hostId: executedRoute.hostId,
+          attempts: attemptsRead.value,
+          threadIds: snappedThreadIds!,
+          environmentIds: snappedEnvironmentIds!,
+        })
+      : buildFailedSeatOutcome(primarySeat, reason);
 
   if (!okRead.value) {
-    return failNormalized(sanitizeErrorText(errorRead.value, "Review seat failed."));
+    return failNormalized(
+      hasValidAttribution
+        ? sanitizeErrorText(errorRead.value, "Review seat failed.")
+        : "Seat runner returned an invalid failure outcome.",
+    );
   }
 
   if (errorRead.value !== null) {
@@ -700,26 +741,9 @@ function validateAndNormalizeSeatOutcome(
   }
   const seatName = seatNameRead.value;
 
-  if (
-    typeof familyRead.value !== "string" ||
-    typeof providerIdRead.value !== "string" ||
-    typeof modelRead.value !== "string" ||
-    typeof reasoningLevelRead.value !== "string" ||
-    (hostIdRead.value !== null && typeof hostIdRead.value !== "string")
-  ) {
+  if (executedRoute === null) {
     return failNormalized("Seat outcome route identity fields are invalid.");
   }
-
-  const executedRoute = {
-    family: familyRead.value,
-    providerId: providerIdRead.value,
-    model: modelRead.value,
-    reasoningLevel: reasoningLevelRead.value,
-    hostId: hostIdRead.value,
-  };
-  const matchesPrimary = matchesRouteIdentity(executedRoute, primarySeat);
-  const matchesFallback =
-    fallbackRoute !== null && matchesRouteIdentity(executedRoute, fallbackRoute);
 
   if (attemptsRead.value !== 1 && attemptsRead.value !== 2) {
     return failNormalized("Successful seat outcome must report 1 or 2 attempts.");
@@ -731,10 +755,7 @@ function validateAndNormalizeSeatOutcome(
   }
 
   const canPrimaryUseCheckout =
-    allowCheckout &&
-    primarySeat.isCloud === false &&
-    !isCloudHostId(primarySeat.hostId) &&
-    !isQoderProvider(primarySeat.providerId);
+    allowCheckout && !primarySeat.isCloud && !isQoderProvider(primarySeat.providerId);
 
   if (attemptsRead.value === 1) {
     if (!matchesPrimary) {
@@ -765,6 +786,9 @@ function validateAndNormalizeSeatOutcome(
   if (snappedThreadIds === null || snappedEnvironmentIds === null) {
     return failNormalized("Seat outcome contains malformed thread or environment IDs.");
   }
+
+  const threadIds = snappedThreadIds;
+  const environmentIds = snappedEnvironmentIds;
 
   const findingsSnap = snapshotSafeArray(findingsRead.value, MAX_FINDINGS);
   if (!findingsSnap.ok) {
@@ -884,40 +908,77 @@ export async function runTriadReview(
     return incompleteTriadOutput();
   }
 
-  const seatsSnap = snapshotSafeArray(seatsRead.value, MAX_ROUTES);
-  if (!seatsSnap.ok) {
+  const seatsLen = getSafeArrayLength(seatsRead.value, MAX_ROUTES);
+  if (seatsLen === null || seatsLen === 0) {
     return incompleteTriadOutput();
   }
 
-  const distinctSeats: TriadReviewSeatRoute[] = [];
-  const selectedFamilies = new Set<string>();
-  const selectedSeatNames = new Set<string>();
-  for (const item of seatsSnap.items) {
-    const route = validateAndCloneRoute(item);
+  const seatsArr = seatsRead.value as unknown[];
+  const pool: TriadReviewSeatRoute[] = [];
+  let distinctSeats: TriadReviewSeatRoute[] = [];
+
+  for (let i = 0; i < seatsLen; i++) {
+    const elem = readOwnArrayElement(seatsArr, i);
+    if (!elem.ok) {
+      return incompleteTriadOutput();
+    }
+    const route = validateAndCloneRoute(elem.value);
     if (!route) {
       return incompleteTriadOutput();
     }
-    const famKey = toAsciiLower(route.family);
-    if (selectedFamilies.has(famKey) || distinctSeats.length >= TARGET_TRIAD_SEATS) {
-      continue;
+
+    let triple: TriadReviewSeatRoute[] | null = null;
+    for (let a = 0; a < pool.length && triple === null; a++) {
+      const seatA = pool[a]!;
+      if (!areSeatsCompatible(seatA, route)) continue;
+      for (let b = a + 1; b < pool.length; b++) {
+        const seatB = pool[b]!;
+        if (areSeatsCompatible(seatA, seatB) && areSeatsCompatible(seatB, route)) {
+          triple = [seatA, seatB, route];
+          break;
+        }
+      }
     }
-    if (selectedSeatNames.has(route.seatName)) {
-      return incompleteTriadOutput();
+
+    if (triple !== null) {
+      distinctSeats = triple;
+      break;
     }
-    selectedFamilies.add(famKey);
-    selectedSeatNames.add(route.seatName);
-    distinctSeats.push(route);
+    pool.push(route);
   }
 
-  let distinctFallbacks: TriadReviewSeatRoute[] = [];
+  if (distinctSeats.length === 0) {
+    let pair: TriadReviewSeatRoute[] | null = null;
+    for (let a = 0; a < pool.length && pair === null; a++) {
+      for (let b = a + 1; b < pool.length; b++) {
+        if (areSeatsCompatible(pool[a]!, pool[b]!)) {
+          pair = [pool[a]!, pool[b]!];
+          break;
+        }
+      }
+    }
+    distinctSeats = pair ?? (pool.length > 0 ? [pool[0]!] : []);
+  }
+
+  if (distinctSeats.length === 0) {
+    return incompleteTriadOutput();
+  }
+
+  const selectedFamilies = new Set(distinctSeats.map((s) => toAsciiLower(s.family)));
+  const distinctFallbacks: TriadReviewSeatRoute[] = [];
   if (fallbackPoolRead.value !== undefined) {
-    const fallbackSnap = snapshotSafeArray(fallbackPoolRead.value, MAX_ROUTES);
-    if (!fallbackSnap.ok) {
+    const fallbackLen = getSafeArrayLength(fallbackPoolRead.value, MAX_ROUTES);
+    if (fallbackLen === null) {
       return incompleteTriadOutput();
     }
+    const fallbackArr = fallbackPoolRead.value as unknown[];
     const seenFallbackFamilies = new Set<string>();
-    for (const item of fallbackSnap.items) {
-      const candidate = validateAndCloneRoute(item);
+    for (let i = 0; i < fallbackLen && distinctFallbacks.length < distinctSeats.length; i++) {
+      const elem = readOwnArrayElement(fallbackArr, i);
+      if (!elem.ok) {
+        return incompleteTriadOutput();
+      }
+      const candidate = validateAndCloneRoute(elem.value);
       if (!candidate) {
         return incompleteTriadOutput();
       }
@@ -934,10 +995,6 @@ export async function runTriadReview(
       seenFallbackFamilies.add(candFam);
       distinctFallbacks.push(candidate);
     }
-  }
-
-  if (distinctSeats.length === 0) {
-    return incompleteTriadOutput();
   }
 
   const baseBrief = buildReviewBrief({
