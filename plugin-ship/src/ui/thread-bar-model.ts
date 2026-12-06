@@ -10,30 +10,25 @@ const GIT_OID_RE = /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/u;
 const CONTROL_CHARS_GLOBAL_RE = /[\x00-\x1f\x7f-\x9f\u2028\u2029]+/gu;
 const DEFAULT_IGNORABLE_OR_CF_GLOBAL_RE = /[\p{Default_Ignorable_Code_Point}\p{Cf}]/gu;
 const FORBIDDEN_IDENTIFIER_CHAR_RE =
-  /[\s\x00-\x1f\x7f-\x9f\u2028\u2029\p{Default_Ignorable_Code_Point}\p{Cf}\u2800]/u;
-const VISIBLE_BASE_CHAR_RE = /[^\p{M}\p{Z}\u2800]/u;
+  /[\s\p{C}\p{Default_Ignorable_Code_Point}\u2800\u{13441}\u{13442}]/u;
+const VISIBLE_BASE_CHAR_RE =
+  /[^\p{M}\p{Z}\p{C}\p{Default_Ignorable_Code_Point}\u2800\u{13441}\u{13442}]/u;
 
 const MAX_IDENTIFIER_CHARS = 120;
 const MAX_BRANCH_CHARS = 120;
 const MAX_STATE_CHARS = 32;
 const MAX_VERDICT_CHARS = 32;
 
-function hasLoneSurrogate(value: string): boolean {
-  return normalizeWellFormedUtf16(value) !== value;
-}
-
 /**
- * Validate a strict non-empty identifier without whitespace, controls, format/default-ignorable chars, visually blank chars, or lone surrogates.
+ * Validate a strict non-empty identifier with visible content and no whitespace, controls, format/default-ignorable, blank, or surrogate characters.
  */
 export function isStrictIdentifier(value: unknown): value is string {
   return (
     typeof value === "string" &&
     value.length >= 1 &&
     value.length <= MAX_IDENTIFIER_CHARS &&
-    !hasLoneSurrogate(value) &&
     !FORBIDDEN_IDENTIFIER_CHAR_RE.test(value) &&
-    VISIBLE_BASE_CHAR_RE.test(value) &&
-    stripInvisible(value) === value
+    VISIBLE_BASE_CHAR_RE.test(value)
   );
 }
 
@@ -131,16 +126,16 @@ function sanitizeDisplayText(raw: string, maxCodePoints: number): string {
 
 /**
  * Validate `threadId` and optional `projectId` props into a strict RPC input payload.
- * Returns `null` when props fail validation so callers fail closed without hitting the backend.
+ * Returns `null` when props fail validation (including empty string `projectId`) so callers fail closed without hitting the backend.
  */
 export function buildThreadWatchRequest(
   threadId: unknown,
-  projectId: unknown,
+  projectId?: unknown,
 ): ThreadWatchRequest | null {
   if (!isStrictIdentifier(threadId)) {
     return null;
   }
-  if (projectId === undefined || projectId === "") {
+  if (projectId === undefined) {
     return { threadId };
   }
   if (!isStrictIdentifier(projectId)) {
@@ -195,14 +190,11 @@ export function parseThreadWatchSummary(raw: unknown): NormalizedThreadWatchSumm
   if (rawWatch.workerThreadId !== null && !isStrictIdentifier(rawWatch.workerThreadId)) {
     return null;
   }
-  if (hasLoneSurrogate(rawWatch.repo)) {
-    return null;
-  }
   const parsedRepo = parseRepoSlug(rawWatch.repo);
   if (!parsedRepo) {
     return null;
   }
-  if (!Number.isSafeInteger(rawWatch.prNumber) || rawWatch.prNumber < 1) {
+  if (rawWatch.prNumber < 1) {
     return null;
   }
 

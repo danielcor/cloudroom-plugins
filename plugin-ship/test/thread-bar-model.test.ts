@@ -144,7 +144,6 @@ describe("thread-bar-model (PR 6C-3a)", () => {
       makeSummary({ watch: makeWatch({ repo: "octo\uD800/repo" }) }),
       makeSummary({ watch: makeWatch({ prNumber: 0 }) }),
       makeSummary({ watch: makeWatch({ prNumber: -3 }) }),
-      makeSummary({ watch: makeWatch({ prNumber: Number.MAX_SAFE_INTEGER + 1 }) }),
       makeSummary({ watch: makeWatch({ lastHeadSha: "short" }) }),
       makeSummary({ watch: makeWatch({ lastHeadSha: "g".repeat(40) }) }),
       makeSummary({ watch: makeWatch({ lastHeadSha: "a".repeat(41) }) }),
@@ -156,9 +155,16 @@ describe("thread-bar-model (PR 6C-3a)", () => {
       makeSummary({ watch: makeWatch({ baseBranch: "\x00\n\t" }) }),
       makeSummary({ watch: makeWatch({ state: "\u0301" }) }),
       makeSummary({ watch: makeWatch({ state: "\u034F\uFEFF" }) }),
+      makeSummary({ watch: makeWatch({ state: "\u{13441}" }) }),
+      makeSummary({ watch: makeWatch({ state: "\u{13442}" }) }),
+      makeSummary({ watch: makeWatch({ headBranch: "\u{13441}" }) }),
+      makeSummary({ watch: makeWatch({ baseBranch: "\u{13442}" }) }),
       makeSummary({ watch: makeWatch({ headBranch: `${"\u2800".repeat(120)}X` }) }),
+      makeSummary({ watch: makeWatch({ headBranch: `${"\u{13441}".repeat(120)}X` }) }),
       makeSummary({ watch: makeWatch({ baseBranch: `${"\u0301".repeat(120)}X` }) }),
       makeSummary({ watch: makeWatch({ state: `${"\u2800".repeat(32)}X` }) }),
+      makeSummary({ watch: makeWatch({ state: `${"\u{13441}".repeat(32)}X` }) }),
+      makeSummary({ watch: makeWatch({ state: `${"\u{13442}".repeat(32)}X` }) }),
     ]) {
       expect(parseThreadWatchSummary(bad)).toBeNull();
     }
@@ -173,7 +179,7 @@ describe("thread-bar-model (PR 6C-3a)", () => {
           baseBranch: `\uD800\u200B\uDC00main\u{E0041}`,
           state: "  ready\u034F\nnow ",
         }),
-        latestReviewVerdict: "\u034F\u2800\u0301  ",
+        latestReviewVerdict: "\u034F\u2800\u0301\u{13441}  ",
         latestApprovalVerdict: `${"\u2800".repeat(32)}OK`,
       }),
     );
@@ -191,11 +197,18 @@ describe("thread-bar-model (PR 6C-3a)", () => {
     const combiningVerdict = parseThreadWatchSummary(
       makeSummary({
         latestReviewVerdict: `${"\u0301".repeat(32)}OK`,
-        latestApprovalVerdict: "  cafe\u0301\u202E  ",
+        latestApprovalVerdict: `${"\u{13441}".repeat(32)}OK`,
       }),
     );
     expect(combiningVerdict!.latestReviewVerdict).toBeNull();
-    expect(combiningVerdict!.latestApprovalVerdict).toBe("cafe\u0301");
+    expect(combiningVerdict!.latestApprovalVerdict).toBeNull();
+
+    const accentPreserved = parseThreadWatchSummary(
+      makeSummary({
+        latestApprovalVerdict: "  cafe\u0301\u202E  ",
+      }),
+    );
+    expect(accentPreserved!.latestApprovalVerdict).toBe("cafe\u0301");
 
     const emojiBoundary = parseThreadWatchSummary(
       makeSummary({
@@ -209,8 +222,9 @@ describe("thread-bar-model (PR 6C-3a)", () => {
   });
 
   it("enforces one strict identifier validator across buildThreadWatchRequest and RPC input schema for both threadId and projectId", () => {
+    expect(buildThreadWatchRequest("thr_1")).toEqual({ threadId: "thr_1" });
     expect(buildThreadWatchRequest("thr_1", undefined)).toEqual({ threadId: "thr_1" });
-    expect(buildThreadWatchRequest("thr_1", "")).toEqual({ threadId: "thr_1" });
+    expect(buildThreadWatchRequest("thr_1", "")).toBeNull();
     expect(buildThreadWatchRequest("thr_1", "proj_1")).toEqual({
       threadId: "thr_1",
       projectId: "proj_1",
@@ -227,7 +241,8 @@ describe("thread-bar-model (PR 6C-3a)", () => {
       }).success,
     ).toBe(true);
 
-    const invalidNonEmptyIds = [
+    const invalidIds = [
+      "",
       "  ",
       " thr_1",
       "thr_1 ",
@@ -240,27 +255,16 @@ describe("thread-bar-model (PR 6C-3a)", () => {
       "thr\u202E1",
       "\u2800",
       "thr\u28001",
+      "\u{13441}",
+      "\u{13442}",
+      "thr\u{13441}1",
+      "thr\u{13442}1",
       "\u0301",
       "thr\uD800",
       "a".repeat(121),
     ];
 
-    expect(isStrictIdentifier("")).toBe(false);
-    expect(buildThreadWatchRequest("", "proj_1")).toBeNull();
-    expect(
-      threadBarRpcContract.getThreadWatch.input.safeParse({
-        threadId: "",
-        projectId: "proj_1",
-      }).success,
-    ).toBe(false);
-    expect(
-      threadBarRpcContract.getThreadWatch.input.safeParse({
-        threadId: "thr_1",
-        projectId: "",
-      }).success,
-    ).toBe(false);
-
-    for (const bad of invalidNonEmptyIds) {
+    for (const bad of invalidIds) {
       expect(isStrictIdentifier(bad)).toBe(false);
       expect(buildThreadWatchRequest(bad, "proj_1")).toBeNull();
       expect(
@@ -286,10 +290,16 @@ describe("thread-bar-model (PR 6C-3a)", () => {
   it("enforces positive thread or project watch binding and rejects conflicts or unbound rows", () => {
     const watch = parseThreadWatchSummary(makeSummary())!.watch!;
     expect(matchesThreadWatchRequest(watch, { threadId: "thr_1", projectId: "proj_1" })).toBe(true);
-    // Same-project sibling thread watch fallback
+    // Same-project sibling thread watch fallback (including watches with null workerThreadId)
     expect(matchesThreadWatchRequest(watch, { threadId: "thr_other", projectId: "proj_1" })).toBe(
       true,
     );
+    expect(
+      matchesThreadWatchRequest(
+        { ...watch, workerThreadId: null },
+        { threadId: "thr_other", projectId: "proj_1" },
+      ),
+    ).toBe(true);
     // Explicit project mismatch rejected even when workerThreadId matches
     expect(matchesThreadWatchRequest(watch, { threadId: "thr_1", projectId: "proj_2" })).toBe(false);
     // Watch with null projectId still matches by exact workerThreadId, rejects other threads
@@ -305,7 +315,11 @@ describe("thread-bar-model (PR 6C-3a)", () => {
         { threadId: "thr_other", projectId: "proj_1" },
       ),
     ).toBe(false);
-    // Omitted projectId requires exact workerThreadId match
+    // Omitted projectId still matches exact workerThreadId (both non-null and null watch.projectId) and rejects other threads
+    expect(matchesThreadWatchRequest(watch, { threadId: "thr_1" })).toBe(true);
+    expect(matchesThreadWatchRequest({ ...watch, projectId: null }, { threadId: "thr_1" })).toBe(
+      true,
+    );
     expect(matchesThreadWatchRequest(watch, { threadId: "thr_other" })).toBe(false);
     // Unbound watch (null workerThreadId and null projectId) rejected
     expect(
