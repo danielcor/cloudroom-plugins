@@ -138,8 +138,8 @@ const SEVERITY_RANK: Record<FindingSeverity, number> = {
   NIT: 1,
 };
 
+const DEFAULT_THROWN_ERROR = "Single review seat runner threw an unexpected error.";
 const MAX_SHORT_STRING_LEN = 256;
-const MAX_FINDING_TEXT_LEN = 4_000;
 const MAX_ROUTES = 128;
 const MAX_FINDINGS = 1_000;
 const MAX_IDS = 128;
@@ -222,7 +222,7 @@ function snapshotSafeArray(
 
 function sanitizeSingleLineString(
   raw: unknown,
-  maxLen = MAX_SHORT_STRING_LEN,
+  maxLen: number | null = MAX_SHORT_STRING_LEN,
 ): string | null {
   if (
     typeof raw !== "string" ||
@@ -233,7 +233,7 @@ function sanitizeSingleLineString(
     return null;
   }
   const trimmed = raw.trim();
-  if (trimmed.length === 0 || trimmed.length > maxLen) {
+  if (trimmed.length === 0 || (maxLen !== null && trimmed.length > maxLen)) {
     return null;
   }
   return trimmed;
@@ -241,7 +241,6 @@ function sanitizeSingleLineString(
 
 function sanitizeOptionalMetadataText(
   raw: unknown,
-  maxLen = MAX_FINDING_TEXT_LEN,
 ): { ok: true; value: string | undefined } | { ok: false } {
   if (raw === undefined) {
     return { ok: true, value: undefined };
@@ -255,9 +254,6 @@ function sanitizeOptionalMetadataText(
     return { ok: false };
   }
   const collapsed = raw.replace(/[\r\n\t\u2028\u2029]+/gu, " ").trim();
-  if (collapsed.length > maxLen) {
-    return { ok: false };
-  }
   return { ok: true, value: collapsed.length > 0 ? collapsed : undefined };
 }
 
@@ -364,16 +360,36 @@ function validateAndCloneRoute(raw: unknown): SingleReviewSeatRoute | null {
   return cloned;
 }
 
+function isCloudHostId(hostId: string | null | undefined): boolean {
+  return typeof hostId === "string" && toAsciiLower(hostId.trim()) === "cloud";
+}
+
+function isQoderProvider(providerId: string): boolean {
+  return toAsciiLower(providerId.trim()) === "qoder";
+}
+
+function canonicalHostTarget(route: SingleReviewSeatRoute): {
+  isCloud: boolean;
+  hostId: string | null;
+} {
+  if (route.isCloud || isCloudHostId(route.hostId)) {
+    return { isCloud: true, hostId: null };
+  }
+  return { isCloud: false, hostId: route.hostId };
+}
+
 function isSameRouteTarget(a: SingleReviewSeatRoute, b: SingleReviewSeatRoute): boolean {
   if (a.routeId !== undefined && b.routeId !== undefined && a.routeId === b.routeId) {
     return true;
   }
+  const hostA = canonicalHostTarget(a);
+  const hostB = canonicalHostTarget(b);
   return (
     toAsciiLower(a.providerId) === toAsciiLower(b.providerId) &&
     toAsciiLower(a.model) === toAsciiLower(b.model) &&
     toAsciiLower(a.reasoningLevel) === toAsciiLower(b.reasoningLevel) &&
-    a.hostId === b.hostId &&
-    a.isCloud === b.isCloud
+    hostA.isCloud === hostB.isCloud &&
+    hostA.hostId === hostB.hostId
   );
 }
 
@@ -388,19 +404,51 @@ function matchesRouteIdentity(
   expected: SingleReviewSeatRoute,
 ): boolean {
   return (
-    toAsciiLower(outcomeRoute.family) === toAsciiLower(expected.family) &&
-    toAsciiLower(outcomeRoute.providerId) === toAsciiLower(expected.providerId) &&
-    toAsciiLower(outcomeRoute.model) === toAsciiLower(expected.model) &&
-    toAsciiLower(outcomeRoute.reasoningLevel) === toAsciiLower(expected.reasoningLevel) &&
+    outcomeRoute.family === expected.family &&
+    outcomeRoute.providerId === expected.providerId &&
+    outcomeRoute.model === expected.model &&
+    outcomeRoute.reasoningLevel === expected.reasoningLevel &&
     outcomeRoute.hostId === expected.hostId
   );
 }
 
-function isValidRelativeFindingPath(filePath: string): boolean {
-  const clean = sanitizeSingleLineString(filePath, MAX_FINDING_TEXT_LEN);
-  if (!clean) return false;
-  if (isAbsolute(clean) || posix.isAbsolute(clean)) return false;
-  if (clean.split("/").includes("..")) return false;
+/** Case-preserving repository path canonicalization matching `briefs-parser.ts`. */
+function canonicalizeRepoPath(filePath: string): string {
+  const clean = stripInvisible(filePath).replace(/^(?:\.\/)+/u, "");
+  return posix.normalize(clean).replace(/^\/+/u, "");
+}
+
+function isValidRelativeFindingPath(file: unknown): file is string {
+  if (
+    typeof file !== "string" ||
+    !file ||
+    hasLoneSurrogate(file) ||
+    SINGLE_LINE_CTRL_RE.test(file) ||
+    stripInvisible(file) !== file ||
+    file.startsWith("/") ||
+    file.startsWith("\\") ||
+    isAbsolute(file) ||
+    posix.isAbsolute(file)
+  ) {
+    return false;
+  }
+  if (file.endsWith("/") || file.endsWith("/.")) return false;
+  if (file === "." || file === ".." || /(?:^|[\\/])\.\.(?:[\\/]|$)/u.test(file)) {
+    return false;
+  }
+  const canonical = canonicalizeRepoPath(file);
+  if (
+    !canonical ||
+    canonical === "." ||
+    canonical === ".." ||
+    canonical.startsWith("../") ||
+    canonical.startsWith("/") ||
+    canonical.startsWith("\\") ||
+    canonical.endsWith("/") ||
+    /^[A-Za-z]:[\\/]/u.test(canonical)
+  ) {
+    return false;
+  }
   return true;
 }
 
@@ -428,21 +476,20 @@ function validateFinding(raw: unknown): ParsedReviewFinding | null {
     return null;
   }
 
-  const id = sanitizeSingleLineString(idRead.value, 64);
+  const id = sanitizeSingleLineString(idRead.value, null);
   const severity = severityRead.value;
-  const file = typeof fileRead.value === "string" && isValidRelativeFindingPath(fileRead.value)
-    ? fileRead.value.trim()
-    : null;
+  // Preserve parser finding path bytes verbatim (e.g. valid trailing spaces) instead of trimming.
+  const file = isValidRelativeFindingPath(fileRead.value) ? fileRead.value : null;
   const line = lineRead.value;
-  const claim = sanitizeSingleLineString(claimRead.value, MAX_FINDING_TEXT_LEN);
-  const evidence = sanitizeSingleLineString(evidenceRead.value, MAX_FINDING_TEXT_LEN);
-  const fix = sanitizeSingleLineString(fixRead.value, MAX_FINDING_TEXT_LEN);
+  const claim = sanitizeSingleLineString(claimRead.value, null);
+  const evidence = sanitizeSingleLineString(evidenceRead.value, null);
+  const fix = sanitizeSingleLineString(fixRead.value, null);
 
   if (
     !id ||
     typeof severity !== "string" ||
     !VALID_SEVERITIES.has(severity as FindingSeverity) ||
-    !file ||
+    file === null ||
     (line !== null && (typeof line !== "number" || !Number.isSafeInteger(line) || line < 1)) ||
     !claim ||
     !evidence ||
@@ -467,7 +514,7 @@ function snapshotIdList(raw: unknown): string[] | null {
   if (!snap.ok) return null;
   const out: string[] = [];
   for (const item of snap.items) {
-    const clean = sanitizeSingleLineString(item);
+    const clean = sanitizeSingleLineString(item, null);
     if (!clean) return null;
     out.push(clean);
   }
@@ -479,7 +526,20 @@ function sanitizeErrorText(raw: unknown, fallback: string): string {
     return fallback;
   }
   const clean = raw.replace(/[\x00-\x1F\x7F-\x9F\u2028\u2029]+/gu, " ").trim();
-  return clean.length > 0 ? clean.slice(0, MAX_FINDING_TEXT_LEN) : fallback;
+  return clean.length > 0 ? clean : fallback;
+}
+
+function formatSafeThrownError(err: unknown): string {
+  if (typeof err === "string") {
+    return sanitizeErrorText(err, DEFAULT_THROWN_ERROR);
+  }
+  if (err !== null && typeof err === "object" && !types.isProxy(err)) {
+    const msgRead = readDataPropNoGetter(err, "message");
+    if (msgRead.ok && typeof msgRead.value === "string") {
+      return sanitizeErrorText(msgRead.value, DEFAULT_THROWN_ERROR);
+    }
+  }
+  return DEFAULT_THROWN_ERROR;
 }
 
 function incompleteOutput(seatOutcomes: SingleReviewSeatOutcome[] = []): SingleReviewOutput {
@@ -598,10 +658,10 @@ function validateAndNormalizeSeatOutcome(
     return buildFailedSeatOutcome(primarySeat, "Seat runner outcome omitted required fields.");
   }
 
-  const family = sanitizeSingleLineString(familyRead.value) ?? undefined;
-  const providerId = sanitizeSingleLineString(providerIdRead.value) ?? undefined;
-  const model = sanitizeSingleLineString(modelRead.value) ?? undefined;
-  const reasoningLevel = sanitizeSingleLineString(reasoningLevelRead.value) ?? undefined;
+  const family = sanitizeSingleLineString(familyRead.value, null) ?? undefined;
+  const providerId = sanitizeSingleLineString(providerIdRead.value, null) ?? undefined;
+  const model = sanitizeSingleLineString(modelRead.value, null) ?? undefined;
+  const reasoningLevel = sanitizeSingleLineString(reasoningLevelRead.value, null) ?? undefined;
   const hostIdRes = sanitizeOptionalHostId(hostIdRead.value);
   const attempts =
     typeof attemptsRead.value === "number" &&
@@ -634,39 +694,61 @@ function validateAndNormalizeSeatOutcome(
     return failNormalized("Successful seat outcome must not include an error.");
   }
 
-  const seatName = sanitizeSingleLineString(seatNameRead.value);
-  if (seatName !== primarySeat.seatName) {
+  if (typeof seatNameRead.value !== "string" || seatNameRead.value !== primarySeat.seatName) {
     return failNormalized("Seat outcome seatName did not match requested primary seat.");
   }
+  const seatName = seatNameRead.value;
 
-  if (!family || !providerId || !model || !reasoningLevel || !hostIdRes.ok) {
+  if (
+    typeof familyRead.value !== "string" ||
+    typeof providerIdRead.value !== "string" ||
+    typeof modelRead.value !== "string" ||
+    typeof reasoningLevelRead.value !== "string" ||
+    (hostIdRead.value !== null && typeof hostIdRead.value !== "string")
+  ) {
     return failNormalized("Seat outcome route identity fields are invalid.");
   }
 
   const executedRoute = {
-    family,
-    providerId,
-    model,
-    reasoningLevel,
-    hostId: hostIdRes.value,
+    family: familyRead.value,
+    providerId: providerIdRead.value,
+    model: modelRead.value,
+    reasoningLevel: reasoningLevelRead.value,
+    hostId: hostIdRead.value,
   };
   const matchesPrimary = matchesRouteIdentity(executedRoute, primarySeat);
   const matchesFallback =
     fallbackRoute !== null && matchesRouteIdentity(executedRoute, fallbackRoute);
-  if (!matchesPrimary && !matchesFallback) {
-    return failNormalized("Seat outcome route identity did not match primary or fallback route.");
+
+  if (attemptsRead.value !== 1 && attemptsRead.value !== 2) {
+    return failNormalized("Successful seat outcome must report 1 or 2 attempts.");
   }
 
   const context = contextRead.value;
   if (context !== "checkout" && context !== "diff-only") {
     return failNormalized("Seat outcome missing valid execution context.");
   }
-  if (!allowCheckout && context !== "diff-only") {
-    return failNormalized("Seat outcome reported disallowed checkout context.");
-  }
 
-  if (attempts < 1) {
-    return failNormalized("Successful seat outcome must report at least one attempt.");
+  const canPrimaryUseCheckout =
+    allowCheckout &&
+    primarySeat.isCloud === false &&
+    !isCloudHostId(primarySeat.hostId) &&
+    !isQoderProvider(primarySeat.providerId);
+
+  if (attemptsRead.value === 1) {
+    if (!matchesPrimary) {
+      return failNormalized("Attempt 1 success must match the primary seat route.");
+    }
+    if (context !== "diff-only" && !(canPrimaryUseCheckout && context === "checkout")) {
+      return failNormalized("Seat outcome reported disallowed execution context.");
+    }
+  } else {
+    if (!matchesPrimary && !matchesFallback) {
+      return failNormalized("Seat outcome route identity did not match primary or fallback route.");
+    }
+    if (context !== "diff-only") {
+      return failNormalized("Retry attempt 2 must use diff-only context.");
+    }
   }
 
   const verdict = verdictRead.value;
@@ -702,14 +784,14 @@ function validateAndNormalizeSeatOutcome(
 
   return {
     seatName,
-    family,
-    providerId,
-    model,
-    reasoningLevel,
-    hostId: hostIdRes.value,
+    family: executedRoute.family,
+    providerId: executedRoute.providerId,
+    model: executedRoute.model,
+    reasoningLevel: executedRoute.reasoningLevel,
+    hostId: executedRoute.hostId,
     context,
     ok: true,
-    attempts,
+    attempts: attemptsRead.value,
     verdict,
     score,
     findings: validatedFindings,
@@ -777,7 +859,7 @@ export async function runSingleReview(
     typeof headShaRead.value === "string" && GIT_OID_RE.test(headShaRead.value)
       ? headShaRead.value
       : null;
-  const intent = sanitizeSingleLineString(intentRead.value, MAX_FINDING_TEXT_LEN);
+  const intent = sanitizeSingleLineString(intentRead.value, null);
   const outOfScopeRes = sanitizeOptionalMetadataText(outOfScopeRead.value);
   const checksRes = sanitizeOptionalMetadataText(checksRead.value);
   const diffText =
@@ -855,11 +937,7 @@ export async function runSingleReview(
       executor,
     });
   } catch (err) {
-    const msg = sanitizeErrorText(
-      err instanceof Error ? err.message : String(err),
-      "Single review seat runner threw an unexpected error.",
-    );
-    return incompleteOutput([buildFailedSeatOutcome(primarySeat, msg)]);
+    return incompleteOutput([buildFailedSeatOutcome(primarySeat, formatSafeThrownError(err))]);
   }
 
   const normalizedOutcome = validateAndNormalizeSeatOutcome(
@@ -873,31 +951,8 @@ export async function runSingleReview(
   }
 
   const findings = mergeSeatFindings([normalizedOutcome]);
-  const verdict = normalizedOutcome.verdict;
-  if (
-    (verdict === "APPROVE" && findings.length !== 0) ||
-    (verdict === "CHANGES" && findings.length === 0)
-  ) {
-    return incompleteOutput([
-      buildFailedSeatOutcome(
-        primarySeat,
-        "Merged findings count contradicted seat verdict.",
-        {
-          family: normalizedOutcome.family,
-          providerId: normalizedOutcome.providerId,
-          model: normalizedOutcome.model,
-          reasoningLevel: normalizedOutcome.reasoningLevel,
-          hostId: normalizedOutcome.hostId,
-          attempts: normalizedOutcome.attempts,
-          threadIds: normalizedOutcome.threadIds,
-          environmentIds: normalizedOutcome.environmentIds,
-        },
-      ),
-    ]);
-  }
-
   return {
-    verdict,
+    verdict: normalizedOutcome.verdict,
     validSeats: 1,
     targetSeats: 1,
     meanScore: normalizedOutcome.score,
