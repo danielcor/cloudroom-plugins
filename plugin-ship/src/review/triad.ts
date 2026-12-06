@@ -978,7 +978,7 @@ export async function runTriadReview(
     distinctSeats = pair ?? (pool.length > 0 ? [pool[0]!] : []);
   }
 
-  if (distinctSeats.length === 0 || (distinctSeats.length < TARGET_TRIAD_SEATS && seatsLen > MAX_ROUTES)) {
+  if (distinctSeats.length === 0) {
     return incompleteTriadOutput();
   }
 
@@ -1013,9 +1013,6 @@ export async function runTriadReview(
       }
       seenFallbackFamilies.add(candFam);
       distinctFallbacks.push(candidate);
-    }
-    if (distinctFallbacks.length < distinctSeats.length && fallbackLen > MAX_ROUTES) {
-      return incompleteTriadOutput();
     }
   }
 

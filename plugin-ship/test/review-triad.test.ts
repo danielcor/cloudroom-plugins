@@ -449,17 +449,106 @@ describe("3-family triad review orchestrator (PR 3A-1g)", () => {
     expect(tailPrimaryGetterCalled).toBe(false);
     expect(tailFallbackGetterCalled).toBe(false);
 
-    // 129-length pool that fails to fill 3 compatible primaries within 128 inspected items returns INCOMPLETE
-    const unfillable129 = Array.from({ length: 129 }, (_, i) =>
-      makeRoute(`same-${i}`, "anthropic"),
+    // 129-length fallbackPool of ineligible routes still runs all 3 primaries (leaving unfilled fallback slots null)
+    const ineligibleFallbacks129: TriadReviewSeatRoute[] = Array.from({ length: 128 }, (_, i) =>
+      makeRoute(`inelig-fb-${i}`, "anthropic", { source: "fallback" }),
     );
-    const unfillableOut = await runTriadReview(
-      makeInput({ seats: unfillable129 }),
+    ineligibleFallbacks129.length = 129;
+    let ineligFbTailGetterCalled = false;
+    Object.defineProperty(ineligibleFallbacks129, "128", {
+      enumerable: true,
+      configurable: true,
+      get() {
+        ineligFbTailGetterCalled = true;
+        return makeRoute("fb-tail", "google", { source: "fallback" });
+      },
+    });
+
+    const outWithIneligFallbacks = await runTriadReview(
+      makeInput({ fallbackPool: ineligibleFallbacks129 }),
+      dummyExecutor,
+      async (params) => {
+        expect(params.fallbackRoute).toBeNull();
+        if (params.route.seatName === "seat-anthropic") {
+          return outcomeForRoute(params.route, {
+            verdict: "CHANGES",
+            score: 3,
+            findings: [
+              {
+                id: "F1",
+                severity: "BLOCKER",
+                file: "src/auth.ts",
+                line: 10,
+                claim: "Auth bypass",
+                evidence: "Line 10 skips validation",
+                fix: "Enforce token check",
+              },
+            ],
+          });
+        }
+        return outcomeForRoute(params.route);
+      },
+    );
+    expect(ineligFbTailGetterCalled).toBe(false);
+    expect(outWithIneligFallbacks.verdict).toBe("CHANGES");
+    expect(outWithIneligFallbacks.validSeats).toBe(3);
+    expect(outWithIneligFallbacks.findings).toHaveLength(1);
+
+    // 129-length seats pool with only 2 compatible families in 0..127 still runs those 2 seats without reading index 128
+    const twoFam129: TriadReviewSeatRoute[] = [
+      makeRoute("p-anth", "anthropic"),
+      makeRoute("p-openai", "openai"),
+      ...Array.from({ length: 126 }, (_, i) => makeRoute(`pad-same-${i}`, "anthropic")),
+    ];
+    twoFam129.length = 129;
+    let twoFamTailGetterCalled = false;
+    Object.defineProperty(twoFam129, "128", {
+      enumerable: true,
+      configurable: true,
+      get() {
+        twoFamTailGetterCalled = true;
+        return makeRoute("p-xai", "xai");
+      },
+    });
+
+    const outTwoApprove = await runTriadReview(
+      makeInput({ seats: twoFam129 }),
       dummyExecutor,
       async (params) => outcomeForRoute(params.route),
     );
-    expect(unfillableOut.verdict).toBe("INCOMPLETE");
-    expect(unfillableOut.seatOutcomes).toEqual([]);
+    expect(twoFamTailGetterCalled).toBe(false);
+    expect(outTwoApprove.verdict).toBe("INCOMPLETE");
+    expect(outTwoApprove.validSeats).toBe(2);
+    expect(outTwoApprove.seatOutcomes.map((s) => s.seatName)).toEqual(["p-anth", "p-openai"]);
+
+    const outTwoBlocker = await runTriadReview(
+      makeInput({ seats: twoFam129 }),
+      dummyExecutor,
+      async (params) => {
+        if (params.route.seatName === "p-anth") {
+          return outcomeForRoute(params.route, {
+            verdict: "CHANGES",
+            score: 2,
+            findings: [
+              {
+                id: "F1",
+                severity: "BLOCKER",
+                file: "src/order.ts",
+                line: 5,
+                claim: "Missing size validation",
+                evidence: "Line 5 accepts negative qty",
+                fix: "Reject qty <= 0",
+              },
+            ],
+          });
+        }
+        return outcomeForRoute(params.route);
+      },
+    );
+    expect(twoFamTailGetterCalled).toBe(false);
+    expect(outTwoBlocker.verdict).toBe("CHANGES");
+    expect(outTwoBlocker.validSeats).toBe(2);
+    expect(outTwoBlocker.findings).toHaveLength(1);
   });
 
   it("excludes primary and duplicate fallback families, deduplicates fallback assignments, and bounds/dedups failed attribution (S4, S8)", async () => {
