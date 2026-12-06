@@ -1,5 +1,6 @@
 import type { WatchRecord } from "../contract.js";
 import { parseRepoSlug } from "../github/repo-slug.js";
+import { isValidGitBranchName } from "../safety/git-ref.js";
 import { stripInvisible } from "../safety/invisible.js";
 
 export type ShipDashboardTab = "watches" | "repos" | "setup";
@@ -54,8 +55,10 @@ const ACTIVE_WATCH_STATES: ReadonlySet<string> = new Set([
   "paused",
 ]);
 
+export const MAX_PR_NUMBER = 2_147_483_647;
+
 const WATCH_ID_RE = /^[A-Za-z0-9._-]{1,128}$/u;
-const PR_NUMBER_TEXT_RE = /^[1-9][0-9]{0,15}$/u;
+const PR_NUMBER_TEXT_RE = /^[1-9][0-9]{0,9}$/u;
 const CONTROL_OR_LINE_SEP_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u;
 
 function ok<T>(value: T): ModelResult<T> {
@@ -66,66 +69,23 @@ function fail<T>(error: string): ModelResult<T> {
   return { ok: false, error };
 }
 
-function hasLoneSurrogate(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code >= 0xd800 && code <= 0xdbff) {
-      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
-      if (next < 0xdc00 || next > 0xdfff) {
-        return true;
-      }
-      i += 1;
-      continue;
-    }
-    if (code >= 0xdc00 && code <= 0xdfff) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function isSafeWatchId(value: string): boolean {
   return WATCH_ID_RE.test(value) && value !== "." && value !== "..";
 }
 
-function isValidBranchName(value: string): boolean {
-  if (value.length < 1 || value.length > 200) return false;
-  if (hasLoneSurrogate(value)) return false;
-  if (value !== value.trim()) return false;
-  if (CONTROL_OR_LINE_SEP_RE.test(value) || stripInvisible(value) !== value) return false;
-  if (/\s/u.test(value)) return false;
-  if (
-    value === "@" ||
-    value.startsWith("-") ||
-    value.startsWith("/") ||
-    value.endsWith("/") ||
-    value.endsWith(".")
-  ) {
-    return false;
+/**
+ * Build an unambiguous `watches/<id>` navigation subPath for any safe watch ID (including `repos`, `setup`, `watches`).
+ */
+export function buildWatchSubPath(watchId: string): string | null {
+  if (typeof watchId !== "string" || !isSafeWatchId(watchId)) {
+    return null;
   }
-  if (
-    value.includes("//") ||
-    value.includes("..") ||
-    value.includes("@{") ||
-    value.includes("\\")
-  ) {
-    return false;
-  }
-  if (/[~^:?*\[]/u.test(value)) return false;
-  return !value
-    .split("/")
-    .some(
-      (seg) =>
-        seg.length === 0 ||
-        seg === "." ||
-        seg === ".." ||
-        seg.startsWith(".") ||
-        seg.endsWith(".lock"),
-    );
+  return `watches/${encodeURIComponent(watchId)}`;
 }
 
 /**
  * Parse a plugin navigation `subPath` into an initial tab and validated optional `watchId` selection.
+ * Supports explicit `watches/<id>` routes for reserved watch IDs as well as bare tab names and non-reserved watch IDs.
  * Returns `null` when `subPath` is absent or empty.
  */
 export function parseShipPageSubPath(subPath: string | null | undefined): ShipSubPathRoute | null {
@@ -135,6 +95,18 @@ export function parseShipPageSubPath(subPath: string | null | undefined): ShipSu
   const clean = subPath.trim().replace(/^\/+|\/+$/gu, "");
   if (!clean) {
     return null;
+  }
+  if (clean.startsWith("watches/")) {
+    let rawId: string;
+    try {
+      rawId = decodeURIComponent(clean.slice("watches/".length));
+    } catch {
+      return { tab: "watches", selectedWatchId: null };
+    }
+    return {
+      tab: "watches",
+      selectedWatchId: isSafeWatchId(rawId) ? rawId : null,
+    };
   }
   if (clean === "repos" || clean === "setup" || clean === "watches") {
     return { tab: clean, selectedWatchId: null };
@@ -206,7 +178,11 @@ export function buildStartWatchInput(draft: StartWatchFormDraft): ModelResult<St
     return fail("Start-watch form draft must be an object.");
   }
 
-  if (typeof draft.repo !== "string" || CONTROL_OR_LINE_SEP_RE.test(draft.repo)) {
+  if (
+    typeof draft.repo !== "string" ||
+    CONTROL_OR_LINE_SEP_RE.test(draft.repo) ||
+    stripInvisible(draft.repo) !== draft.repo
+  ) {
     return fail("Repository must use valid ASCII owner/repo format.");
   }
   const parsedRepo = parseRepoSlug(draft.repo.trim());
@@ -214,7 +190,11 @@ export function buildStartWatchInput(draft: StartWatchFormDraft): ModelResult<St
     return fail("Repository must use valid ASCII owner/repo format.");
   }
 
-  if (typeof draft.prNumberText !== "string" || CONTROL_OR_LINE_SEP_RE.test(draft.prNumberText)) {
+  if (
+    typeof draft.prNumberText !== "string" ||
+    CONTROL_OR_LINE_SEP_RE.test(draft.prNumberText) ||
+    stripInvisible(draft.prNumberText) !== draft.prNumberText
+  ) {
     return fail("PR number must be a positive integer.");
   }
   const prTrim = draft.prNumberText.trim();
@@ -222,18 +202,22 @@ export function buildStartWatchInput(draft: StartWatchFormDraft): ModelResult<St
     return fail("PR number must be a positive integer.");
   }
   const prNumber = Number(prTrim);
-  if (!Number.isSafeInteger(prNumber) || prNumber < 1) {
-    return fail("PR number exceeds safe integer range.");
+  if (!Number.isSafeInteger(prNumber) || prNumber < 1 || prNumber > MAX_PR_NUMBER) {
+    return fail(`PR number must be an integer between 1 and ${MAX_PR_NUMBER}.`);
   }
 
   let baseBranch: string | undefined;
   if (draft.baseBranch !== undefined) {
-    if (typeof draft.baseBranch !== "string" || CONTROL_OR_LINE_SEP_RE.test(draft.baseBranch)) {
+    if (
+      typeof draft.baseBranch !== "string" ||
+      CONTROL_OR_LINE_SEP_RE.test(draft.baseBranch) ||
+      stripInvisible(draft.baseBranch) !== draft.baseBranch
+    ) {
       return fail("Invalid base branch name.");
     }
     const branchTrim = draft.baseBranch.trim();
     if (branchTrim.length > 0) {
-      if (!isValidBranchName(branchTrim)) {
+      if (!isValidGitBranchName(branchTrim)) {
         return fail("Invalid base branch name.");
       }
       baseBranch = branchTrim;

@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import type { WatchRecord } from "../src/contract.js";
 import {
+  MAX_PR_NUMBER,
   buildStartWatchInput,
+  buildWatchSubPath,
   countWatchesByCategory,
   filterWatches,
   parseShipPageSubPath,
@@ -53,6 +55,29 @@ describe("ship-page-model", () => {
       selectedWatchId: "watch_1.pr-7",
     });
 
+    // Unambiguous watches/<id> route preserves watch IDs matching tab names (S1)
+    expect(buildWatchSubPath("repos")).toBe("watches/repos");
+    expect(buildWatchSubPath("setup")).toBe("watches/setup");
+    expect(buildWatchSubPath("watches")).toBe("watches/watches");
+    expect(buildWatchSubPath("watch_1")).toBe("watches/watch_1");
+    expect(buildWatchSubPath("../bad")).toBeNull();
+    expect(parseShipPageSubPath("watches/repos")).toEqual({
+      tab: "watches",
+      selectedWatchId: "repos",
+    });
+    expect(parseShipPageSubPath("watches/setup")).toEqual({
+      tab: "watches",
+      selectedWatchId: "setup",
+    });
+    expect(parseShipPageSubPath("watches/watches")).toEqual({
+      tab: "watches",
+      selectedWatchId: "watches",
+    });
+    expect(parseShipPageSubPath("/watches/watch%5F1/")).toEqual({
+      tab: "watches",
+      selectedWatchId: "watch_1",
+    });
+
     for (const unsafe of [
       ".",
       "..",
@@ -63,6 +88,9 @@ describe("ship-page-model", () => {
       "watch\n1",
       "watch 1",
       "w".repeat(129),
+      "watches/..",
+      "watches/a/b",
+      "watches/%E0%A4%A",
     ]) {
       expect(parseShipPageSubPath(unsafe), unsafe).toEqual({
         tab: "watches",
@@ -154,14 +182,53 @@ describe("ship-page-model", () => {
       }).ok,
     ).toBe(false);
 
-    for (const badRepo of ["owner/\u212A", "acme/.", "acme/..", "acme/-bad", "acme/demo\n", "acme/demo\0"]) {
+    // Valid GraphQL Int32 boundary (S2) and Git-valid >200-char branch name (S3)
+    const longBranch = "b".repeat(201);
+    expect(
+      buildStartWatchInput({
+        repo: "owner/k",
+        prNumberText: String(MAX_PR_NUMBER),
+        baseBranch: longBranch,
+        acceptTerms: true,
+      }),
+    ).toEqual({
+      ok: true,
+      value: {
+        repo: "owner/k",
+        prNumber: MAX_PR_NUMBER,
+        baseBranch: longBranch,
+        acceptTerms: true,
+      },
+    });
+
+    for (const badRepo of [
+      "owner/\u212A",
+      "acme/.",
+      "acme/..",
+      "acme/-bad",
+      "acme/demo\n",
+      "acme/demo\0",
+      "\uFEFFacme/demo",
+    ]) {
       expect(
         buildStartWatchInput({ repo: badRepo, prNumberText: "7", acceptTerms: true }).ok,
         badRepo,
       ).toBe(false);
     }
 
-    for (const badPr of ["", "0", "042", "42abc", "-5", "1.5", "+7", "9007199254740992", "42\n"]) {
+    for (const badPr of [
+      "",
+      "0",
+      "042",
+      "42abc",
+      "-5",
+      "1.5",
+      "+7",
+      String(MAX_PR_NUMBER + 1),
+      "9007199254740992",
+      "42\n",
+      "\uFEFF42",
+    ]) {
       expect(
         buildStartWatchInput({ repo: "acme/demo", prNumberText: badPr, acceptTerms: true }).ok,
         badPr,
@@ -169,6 +236,7 @@ describe("ship-page-model", () => {
     }
 
     for (const badBranch of [
+      "HEAD",
       "main\n",
       "-bad",
       "a..b",
@@ -178,8 +246,9 @@ describe("ship-page-model", () => {
       "foo.lock",
       "feat/.hidden",
       "feat\u200b",
+      "\uFEFFmain",
+      "\uFEFF",
       "feat/\ud800",
-      "b".repeat(201),
       "bad branch",
     ]) {
       expect(
