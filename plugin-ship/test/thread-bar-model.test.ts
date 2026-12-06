@@ -144,6 +144,7 @@ describe("thread-bar-model (PR 6C-3a)", () => {
       makeSummary({ watch: makeWatch({ repo: "octo\uD800/repo" }) }),
       makeSummary({ watch: makeWatch({ prNumber: 0 }) }),
       makeSummary({ watch: makeWatch({ prNumber: -3 }) }),
+      makeSummary({ watch: makeWatch({ prNumber: Number.MAX_SAFE_INTEGER + 1 }) }),
       makeSummary({ watch: makeWatch({ lastHeadSha: "short" }) }),
       makeSummary({ watch: makeWatch({ lastHeadSha: "g".repeat(40) }) }),
       makeSummary({ watch: makeWatch({ lastHeadSha: "a".repeat(41) }) }),
@@ -260,6 +261,8 @@ describe("thread-bar-model (PR 6C-3a)", () => {
       "thr\u{13441}1",
       "thr\u{13442}1",
       "\u0301",
+      "thr\uE0001",
+      "thr\u03781",
       "thr\uD800",
       "a".repeat(121),
     ];
