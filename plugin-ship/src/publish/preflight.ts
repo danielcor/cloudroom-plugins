@@ -1,6 +1,9 @@
 import type { CheckoutInspection } from "../contract.js";
 import { parseGitHubRemoteUrl, parseRepoSlug, type PullRequestSummary, type RepoMeta } from "../github/client.js";
 import { isNeverEditPath, isSecretFilename, normalizePathForCheck, stripInvisible } from "../safety/never-edit.js";
+import { isValidGitBranchName, isValidGitRemoteName } from "../safety/git-ref.js";
+
+export { isValidGitBranchName, isValidGitRemoteName };
 
 export interface PreflightIssue {
   code: string;
@@ -114,27 +117,8 @@ export interface PreflightInput {
 }
 
 const REF_CTRL_RE = /[\x00-\x1F\x7F]/u;
-const REF_FORBIDDEN_CHARS_RE = /[~^:?*[\\]/u;
 const GIT_OID_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 const PUSH_PERMISSIONS = new Set(["admin", "maintain", "write"]);
-
-function hasValidGitRefName(name: string): boolean {
-  if (!name || name.startsWith("-") || name === "@") return false;
-  if (REF_CTRL_RE.test(name) || /\p{White_Space}/u.test(name) || stripInvisible(name) !== name) return false;
-  if (REF_FORBIDDEN_CHARS_RE.test(name)) return false;
-  if (
-    name.startsWith("/") ||
-    name.endsWith("/") ||
-    name.endsWith(".") ||
-    name.includes("..") ||
-    name.includes("//") ||
-    name.includes("@{")
-  ) {
-    return false;
-  }
-  const parts = name.split("/");
-  return parts.every((p) => p.length > 0 && !p.startsWith(".") && !p.endsWith(".lock"));
-}
 
 function hasDisallowedRemoteCredentials(rawUrl: string): boolean {
   const trimmed = rawUrl.trim();
@@ -314,16 +298,6 @@ function sameCanonicalDestination(a: CanonicalGitHubDestination, b: CanonicalGit
     a.port === b.port &&
     a.slugLower === b.slugLower
   );
-}
-
-/** Validate a Git branch name using Git-compatible ref rules without silent trimming. */
-export function isValidGitBranchName(name: string): boolean {
-  return name !== "HEAD" && hasValidGitRefName(name);
-}
-
-/** Validate a Git remote name using Git-compatible ref rules without silent trimming. */
-export function isValidGitRemoteName(name: string): boolean {
-  return hasValidGitRefName(name);
 }
 
 /** Suggest a safe `ship/<slug>` branch name derived from a hint or changed filenames. */
