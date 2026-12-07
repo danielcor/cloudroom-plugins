@@ -691,10 +691,25 @@ describe("approvals reporter & outbound guards (PR 5B-2)", () => {
       "Deterministic failures (1): invalid_path",
     );
 
-    const clearingDecision = makeDecision({ deterministicErrors: ["invalid_path"] });
+    const appendedDecision = makeDecision();
+    const appendedErrors = ["invalid_path"];
+    Object.defineProperty(appendedErrors, "0", {
+      get() {
+        appendedErrors.push(undefined as unknown as string);
+        return "invalid_path";
+      },
+    });
+    appendedDecision.deterministicErrors = appendedErrors as string[];
+    expect(computeApprovalSignals("enforce", appendedDecision)).toMatchObject({
+      statusState: "failure",
+      reviewEvent: "COMMENT",
+    });
+
+    const originalErrors = ["invalid_path"];
+    const clearingDecision = makeDecision({ deterministicErrors: originalErrors });
     Object.defineProperty(clearingDecision, "requiredSeats", {
       get() {
-        clearingDecision.deterministicErrors = [];
+        originalErrors.length = 0;
         return 0;
       },
     });

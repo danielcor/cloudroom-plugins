@@ -225,8 +225,9 @@ function validateStatusField(name: string, value: unknown): string | null {
 
 function copyArrayByIndex<T>(value: readonly T[]): readonly T[] {
   if (!Array.isArray(value)) return value;
-  const copy = new Array<T>(value.length);
-  for (let i = 0; i < value.length; i += 1) copy[i] = value[i]!;
+  const length = value.length;
+  const copy = new Array<T>(length);
+  for (let i = 0; i < length; i += 1) copy[i] = value[i]!;
   return copy;
 }
 
