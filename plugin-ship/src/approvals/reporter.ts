@@ -471,7 +471,7 @@ export async function reportApprovalDecision(input: {
     matchedSource: string | null;
   }>;
 }): Promise<ApprovalReportResult> {
-  const { repo, prNumber, root, effectiveMode, botClient, scanOutboundForLocalSecrets } = input;
+  const effectiveMode = readDataProperty<ApprovalsMode>(input, "effectiveMode")!;
   if (!VALID_MODES.has(effectiveMode)) {
     throw new Error("Invalid approvals mode.");
   }
@@ -490,6 +490,13 @@ export async function reportApprovalDecision(input: {
     };
   }
 
+  const repo = readDataProperty<string>(input, "repo")!;
+  const prNumber = readDataProperty<number>(input, "prNumber")!;
+  const root = readDataProperty<string>(input, "root")!;
+  const botClient = readDataProperty<ApprovalReportBotClient | null>(input, "botClient")!;
+  const scanOutboundForLocalSecrets = readDataProperty<
+    (arg: { root: string; text: string }) => Promise<{ ok: boolean; matchedSource: string | null }>
+  >(input, "scanOutboundForLocalSecrets")!;
   const rawDecision = readDataProperty<ApprovalDecisionForReport>(input, "decision");
   if (!rawDecision || typeof rawDecision !== "object") {
     throw new Error("Invalid approval decision: expected object.");

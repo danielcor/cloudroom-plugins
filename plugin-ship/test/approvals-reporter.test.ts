@@ -1010,5 +1010,29 @@ describe("approvals reporter & outbound guards (PR 5B-2)", () => {
     await expect(reportApprovalDecision(inheritedInput)).rejects.toThrow(
       /inherited property "decision"/u,
     );
+
+    let offRepoReads = 0;
+    const offInput = { effectiveMode: "off" as const };
+    Object.defineProperty(offInput, "repo", {
+      get() {
+        offRepoReads += 1;
+        return "acme/demo";
+      },
+    });
+    expect(await reportApprovalDecision(offInput as never)).toMatchObject({ effectiveMode: "off" });
+    expect(offRepoReads).toBe(0);
+
+    let proxyInputReads = 0;
+    const proxyInput = new Proxy(
+      { effectiveMode: "off" },
+      {
+        get() {
+          proxyInputReads += 1;
+          throw new Error("proxy input getter invoked");
+        },
+      },
+    );
+    await expect(reportApprovalDecision(proxyInput as never)).rejects.toThrow(/Proxy inputs/u);
+    expect(proxyInputReads).toBe(0);
   });
 });
