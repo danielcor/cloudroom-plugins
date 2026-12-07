@@ -171,14 +171,13 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function assertEnumerableDataProps(target: object, label: string, skipLength: boolean): void {
+  if (Object.getOwnPropertySymbols(target).length > 0) {
+    throw new Error(`${label} symbol properties are disallowed.`);
+  }
   for (const key of Object.getOwnPropertyNames(target)) {
     if (skipLength && key === "length") continue;
     const desc = Object.getOwnPropertyDescriptor(target, key);
     if (!desc || !Object.hasOwn(desc, "value") || !desc.enumerable) throw new Error(`${label}.${key} must be an enumerable own data property.`);
-  }
-  for (const sym of Object.getOwnPropertySymbols(target)) {
-    const desc = Object.getOwnPropertyDescriptor(target, sym);
-    if (!desc || !Object.hasOwn(desc, "value") || !desc.enumerable) throw new Error(`${label} symbols must be enumerable own data properties.`);
   }
 }
 
@@ -195,10 +194,13 @@ function freezeObjectCopy<T extends Record<string, unknown>>(obj: T): T {
 }
 
 function snapshotDenseArray<T>(value: unknown, mapItem: (item: unknown, index: number) => T, label: string, maxLength?: number): readonly T[] {
-  if (!Array.isArray(value) || types.isProxy(value)) throw new Error(`${label} must be an Array.`);
+  if (!Array.isArray(value) || types.isProxy(value) || Object.getPrototypeOf(value) !== Array.prototype) {
+    throw new Error(`${label} must be an Array.`);
+  }
   const len = value.length;
   if (!Number.isInteger(len) || len < 0 || (maxLength !== undefined && len > maxLength)) throw new Error(`${label} exceeds limit.`);
   assertEnumerableDataProps(value, label, true);
+  if (Object.getOwnPropertyNames(value).length !== len + 1) throw new Error(`${label} must be dense.`);
   const out = new Array<T>(len);
   for (let i = 0; i < len; i += 1) {
     const desc = Object.getOwnPropertyDescriptor(value, String(i));
@@ -243,16 +245,28 @@ function hasAnyLineSecret(text: string): boolean {
 }
 
 function safeErrorMessage(err: unknown, fallback: string): string {
-  const raw = typeof err === "string" ? err : err !== null && typeof err === "object" && typeof (err as { message?: unknown }).message === "string" ? (err as { message: string }).message : null;
-  if (raw === null) return fallback;
-  if (raw.length > RAW_ERROR_MAX_SCAN_CHARS) return `${fallback} (details redacted)`;
-  const stripped = stripInvisible(raw);
-  const sanitized = stripLoneSurrogates(stripped.replace(CONTROL_AND_BIDI_RE, " ")).trim();
-  if (sanitized.length === 0) return fallback;
-  // Scan raw, stripped, and full sanitized text before truncating so surrogate-split tokens cannot escape truncation.
-  if (hasAnyLineSecret(raw) || hasAnyLineSecret(stripped) || hasAnyLineSecret(sanitized)) return `${fallback} (details redacted)`;
-  const cleaned = truncateCodePoints(sanitized, SAFE_ERROR_MAX_CHARS).trim();
-  return cleaned.length === 0 ? fallback : hasAnyLineSecret(cleaned) ? `${fallback} (details redacted)` : cleaned;
+  try {
+    let raw: string | null = null;
+    if (typeof err === "string") {
+      raw = err;
+    } else if (err !== null && typeof err === "object" && !types.isProxy(err)) {
+      const desc = Object.getOwnPropertyDescriptor(err, "message");
+      if (desc !== undefined && Object.hasOwn(desc, "value") && typeof desc.value === "string") {
+        raw = desc.value;
+      }
+    }
+    if (raw === null) return fallback;
+    if (raw.length > RAW_ERROR_MAX_SCAN_CHARS) return `${fallback} (details redacted)`;
+    const stripped = stripInvisible(raw);
+    const sanitized = stripLoneSurrogates(stripped.replace(CONTROL_AND_BIDI_RE, " ")).trim();
+    if (sanitized.length === 0) return fallback;
+    // Scan raw, stripped, and full sanitized text before truncating so surrogate-split tokens cannot escape truncation.
+    if (hasAnyLineSecret(raw) || hasAnyLineSecret(stripped) || hasAnyLineSecret(sanitized)) return `${fallback} (details redacted)`;
+    const cleaned = truncateCodePoints(sanitized, SAFE_ERROR_MAX_CHARS).trim();
+    return cleaned.length === 0 ? fallback : hasAnyLineSecret(cleaned) ? `${fallback} (details redacted)` : cleaned;
+  } catch {
+    return fallback;
+  }
 }
 
 function extractFullReasonBody(replyText: string): string | null {
@@ -285,20 +299,27 @@ function validateSafeDefText(raw: unknown, maxLen: number, multiline: boolean, l
   if (typeof raw !== "string" || raw.length === 0 || raw.length > maxLen || raw.trim().length === 0 || (!multiline && raw !== raw.trim()) || stripLoneSurrogates(raw) !== raw || ctrlRe.test(raw) || stripInvisible(raw) !== raw) {
     throw new Error(`${label} is invalid or contains disallowed characters.`);
   }
+  if (hasAnyLineSecret(raw)) {
+    throw new Error(`${label} rejected because it contains unsafe secret content.`);
+  }
   return raw;
 }
 
 function snapshotPrInfo(raw: unknown): ReadonlyClassifierPromptPrInfo {
   const obj = assertCleanObject(raw, "pr");
   if (typeof obj.number !== "number" || !Number.isSafeInteger(obj.number) || obj.number <= 0) throw new Error("pr.number must be a positive integer.");
-  if (typeof obj.title !== "string" || typeof obj.headBranch !== "string" || typeof obj.baseBranch !== "string") throw new Error("pr string metadata invalid.");
+  if (typeof obj.title !== "string" || typeof obj.headBranch !== "string" || obj.headBranch.length === 0 || typeof obj.baseBranch !== "string" || obj.baseBranch.length === 0) {
+    throw new Error("pr string metadata invalid.");
+  }
   if (typeof obj.headSha !== "string" || !GIT_OR_SHA256_OID_RE.test(obj.headSha)) throw new Error("pr.headSha invalid.");
   const changedFiles = snapshotDenseArray<ReadonlyClassifierPromptChangedFile>(
     obj.changedFiles,
     (item, idx) => {
       const f = assertCleanObject(item, `pr.changedFiles[${idx}]`);
       if (typeof f.path !== "string" || f.path.length === 0) throw new Error(`pr.changedFiles[${idx}].path invalid.`);
-      if (f.previousPath !== undefined && f.previousPath !== null && typeof f.previousPath !== "string") throw new Error(`pr.changedFiles[${idx}].previousPath invalid.`);
+      if (f.previousPath !== undefined && f.previousPath !== null && (typeof f.previousPath !== "string" || f.previousPath.length === 0)) {
+        throw new Error(`pr.changedFiles[${idx}].previousPath invalid.`);
+      }
       if (typeof f.additions !== "number" || !Number.isSafeInteger(f.additions) || f.additions < 0 || typeof f.deletions !== "number" || !Number.isSafeInteger(f.deletions) || f.deletions < 0) {
         throw new Error(`pr.changedFiles[${idx}] counts invalid.`);
       }
@@ -319,11 +340,21 @@ function snapshotPromptFiles(raw: unknown): readonly ClassifierPromptFileInput[]
       if (f.changeType !== "added" && f.changeType !== "deleted" && f.changeType !== "modified" && f.changeType !== "renamed") {
         throw new Error(`files[${idx}].changeType invalid.`);
       }
-      if (f.previousPath !== undefined && f.previousPath !== null && typeof f.previousPath !== "string") throw new Error(`files[${idx}].previousPath invalid.`);
+      if (f.previousPath !== undefined && f.previousPath !== null && (typeof f.previousPath !== "string" || f.previousPath.length === 0)) {
+        throw new Error(`files[${idx}].previousPath invalid.`);
+      }
       if ((f.oldContent !== null && typeof f.oldContent !== "string") || (f.newContent !== null && typeof f.newContent !== "string")) {
         throw new Error(`files[${idx}] contents invalid.`);
       }
       if (f.isBinary !== undefined && typeof f.isBinary !== "boolean") throw new Error(`files[${idx}].isBinary invalid.`);
+      const prevPath = f.previousPath === undefined ? null : f.previousPath;
+      if (
+        (f.changeType === "added" && (f.oldContent !== null || prevPath !== null)) ||
+        (f.changeType === "deleted" && (f.newContent !== null || prevPath !== null)) ||
+        (f.changeType === "modified" && prevPath !== null)
+      ) {
+        throw new Error(`files[${idx}] has invalid fields for changeType "${f.changeType}".`);
+      }
       return freezeObjectCopy(f) as unknown as ClassifierPromptFileInput;
     },
     "files",
@@ -551,13 +582,23 @@ function makeCacheHitOutcome(classifierName: string, validated: { readonly outco
   return Object.freeze({ ok: true as const, name: classifierName, outcome: validated.outcome, passed, reason: validated.reason, evaluatedAt: validated.evaluatedAt, cached: true, cacheable: true, source, comparisonKey });
 }
 
+function readOwnEnumerableStringProp(value: unknown, key: string): string | null {
+  if (!isPlainRecord(value)) return null;
+  const desc = Object.getOwnPropertyDescriptor(value, key);
+  return desc !== undefined && Object.hasOwn(desc, "value") && desc.enumerable && typeof desc.value === "string"
+    ? desc.value
+    : null;
+}
+
 function tryLookupCachedOutcome(runCache: ClassifierRunCache, store: ClassifierCacheStoreReader | null, scope: ScopeInfo, classifier: SnapshotClassifierDef, comparisonKey: string, canonicalPassingOutcome: string, state: RuntimeState): RunClassifierOutcome | null {
   const opts = { classifierName: classifier.name, classifierSha: classifier.sha, comparisonKey, outcomes: classifier.outcomes };
   const runEntry = getClassifierRunCacheEntry(runCache, classifier.sha, comparisonKey);
   if (runEntry !== null) {
-    const rawOutcome = isPlainRecord(runEntry) && typeof runEntry.outcome === "string" ? runEntry.outcome : null;
     const validated = validateCachedEntryForClassifier(runEntry, opts);
-    if (validated !== null) return makeCacheHitOutcome(classifier.name, validated, rawOutcome, validated.outcome.toLowerCase() === canonicalPassingOutcome.toLowerCase(), "run_cache", comparisonKey, state);
+    if (validated !== null) {
+      const rawOutcome = readOwnEnumerableStringProp(runEntry, "outcome");
+      return makeCacheHitOutcome(classifier.name, validated, rawOutcome, validated.outcome.toLowerCase() === canonicalPassingOutcome.toLowerCase(), "run_cache", comparisonKey, state);
+    }
   }
   if (store === null) return null;
 
@@ -565,9 +606,13 @@ function tryLookupCachedOutcome(runCache: ClassifierRunCache, store: ClassifierC
   let validated: { readonly outcome: string; readonly reason: string; readonly evaluatedAt: number } | null = null;
   try {
     const rawStoreEntry = store.getCachedClassifierResult(scope.repo, scope.prNumber, scope.headSha, classifier.sha, comparisonKey);
-    // Snapshot & validate rawStoreEntry BEFORE post-store nowMs().
-    rawStoreOutcome = isPlainRecord(rawStoreEntry) && typeof rawStoreEntry.outcome === "string" ? rawStoreEntry.outcome : null;
-    if (rawStoreEntry !== null && rawStoreEntry !== undefined) validated = validateCachedEntryForClassifier(rawStoreEntry, opts);
+    // Validate & snapshot rawStoreEntry via own data descriptors BEFORE post-store nowMs().
+    if (rawStoreEntry !== null && rawStoreEntry !== undefined) {
+      validated = validateCachedEntryForClassifier(rawStoreEntry, opts);
+      if (validated !== null) {
+        rawStoreOutcome = readOwnEnumerableStringProp(rawStoreEntry, "outcome");
+      }
+    }
   } catch (err) {
     const status = state.checkStatus();
     return makeErrorOutcome(classifier.name, status?.errorCode ?? "classifier_error", status?.error ?? safeErrorMessage(err, "Classifier store cache lookup failed."), status ? state.lastSafeTimestamp() : state.readOutcomeTimestamp(), comparisonKey);
@@ -715,14 +760,14 @@ export async function runClassifierWithCache(input: RunClassifierWithCacheInput)
 }
 
 export function toEvaluatedClassifierInput(outcome: RunClassifierOutcome): EvaluatedClassifierInput {
-  if (!isPlainRecord(outcome)) throw new Error("outcome must be a plain object.");
-  if (typeof outcome.ok !== "boolean") throw new Error("outcome.ok must be a boolean.");
-  if (outcome.ok) {
-    if (typeof outcome.passed !== "boolean") throw new Error("outcome.passed must be a boolean when ok is true.");
-    return outcome.passed ? { kind: "passed" } : { kind: "failed" };
+  const snap = assertCleanObject(outcome, "outcome");
+  if (typeof snap.ok !== "boolean") throw new Error("outcome.ok must be a boolean.");
+  if (snap.ok) {
+    if (typeof snap.passed !== "boolean") throw new Error("outcome.passed must be a boolean when ok is true.");
+    return snap.passed ? { kind: "passed" } : { kind: "failed" };
   }
-  if (typeof outcome.errorCode !== "string" || !ALLOWLISTED_ERROR_CODES.has(outcome.errorCode)) {
+  if (typeof snap.errorCode !== "string" || !ALLOWLISTED_ERROR_CODES.has(snap.errorCode)) {
     throw new Error("outcome.errorCode must be an allowlisted ApprovalClassifierErrorCode.");
   }
-  return { kind: "error", errorCode: outcome.errorCode as ApprovalClassifierErrorCode };
+  return { kind: "error", errorCode: snap.errorCode as ApprovalClassifierErrorCode };
 }

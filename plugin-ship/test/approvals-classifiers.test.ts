@@ -1069,4 +1069,247 @@ describe("approvals/classifiers: untrusted data validation, secrets, TOCTOU, and
     expect(await runClassifierWithCache(makeInput({ budget: Object.create(ClassifierExecutionBudget.prototype) }))).toMatchObject({ ok: false, errorCode: "classifier_error" });
     expect(await runClassifierWithCache(makeInput({ signal: Object.create(AbortSignal.prototype) }))).toMatchObject({ ok: false, errorCode: "classifier_error" });
   });
+
+  it("Round 1 regressions: blocks secret-bearing def text, getter/Proxy rejections, malformed preloaded diffs across warm/cold caches, and accessor store entries", async () => {
+    const pr = makePr();
+    const compKey = computeClassifierComparisonKey({ repo: "acme/repo", pr, baseSha: BASE_SHA });
+    const execSpy = vi.fn();
+    const loadSpy = vi.fn(async () => makeFiles());
+
+    // Seed both an in-memory runCache and a SQLite ApprovalRunStore for warm-cache parity tests.
+    const warmRunCache = makeRunCache();
+    setClassifierRunCacheEntry(warmRunCache, {
+      name: "docs-check",
+      classifierSha: CLS_SHA,
+      comparisonKey: compKey,
+      outcome: "Pass",
+      passed: true,
+      reason: "Seeded valid entry.",
+      evaluatedAt: 500,
+    });
+    const store = createStore();
+    store.insertApprovalRun({
+      id: "apr_r1_regressions",
+      repo: "acme/repo",
+      prNumber: 42,
+      headSha: HEAD_SHA,
+      policySha: "d".repeat(64),
+      mode: "enforce",
+      verdictJson: JSON.stringify({ verdict: "approve", requiredSeats: 0, matchedRuleIds: ["r1"], classifierErrors: [] }),
+      classifierCacheJson: serializeClassifierRunCacheJson(warmRunCache, compKey),
+      statusPosted: true,
+      reviewPosted: true,
+      createdAt: 500,
+    });
+    const storeSpy = vi.spyOn(store, "getCachedClassifierResult");
+
+    // 1. Secret-bearing classifier description, prompt (token & PEM), and path fail closed on cold and warm paths.
+    const pemBlock = "-----BEGIN PRIVATE KEY-----\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8=\n-----END PRIVATE KEY-----";
+    const secretDefVariants: Array<[LoadedClassifier, string]> = [
+      [makeClassifier({ description: `Check ${FAKE_TOKEN} handling.` }), FAKE_TOKEN],
+      [makeClassifier({ prompt: `Fail unless ${FAKE_TOKEN} matches.` }), FAKE_TOKEN],
+      [makeClassifier({ prompt: `Audit key block:\n${pemBlock}` }), "BEGIN PRIVATE KEY"],
+      [makeClassifier({ path: `.claude/classifiers/${FAKE_TOKEN}/def.yml` }), FAKE_TOKEN],
+    ];
+    for (const [badDef, secretSnippet] of secretDefVariants) {
+      for (const pathInput of [
+        { runCache: makeRunCache(), budget: new ClassifierExecutionBudget(1) },
+        { runCache: warmRunCache, store, budget: new ClassifierExecutionBudget(1) },
+        { runCache: makeRunCache(), store, budget: new ClassifierExecutionBudget(1) },
+      ]) {
+        const res = await runClassifierWithCache(
+          makeInput({
+            pr,
+            classifier: badDef,
+            loadFiles: loadSpy,
+            executor: execSpy,
+            ...pathInput,
+          }),
+        );
+        expect(res).toMatchObject({ ok: false, errorCode: "classifier_error", cached: false, cacheable: false, source: "error" });
+        if (!res.ok) expect(res.error).not.toContain(secretSnippet);
+        expect(pathInput.budget.used).toBe(0);
+      }
+    }
+    expect(storeSpy).not.toHaveBeenCalled();
+    expect(loadSpy).not.toHaveBeenCalled();
+    expect(execSpy).not.toHaveBeenCalled();
+
+    // 2. Rejecting/throwing with a throwing message getter or Proxy settles promptly without unhandledRejection or getter invocation.
+    const unhandledRejections: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandledRejections.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      let getterCalls = 0;
+      const errWithThrowingGetter = new Error("hidden");
+      Object.defineProperty(errWithThrowingGetter, "message", {
+        get() {
+          getterCalls += 1;
+          throw new Error("message getter boom");
+        },
+        configurable: true,
+      });
+
+      const protoWithGetter = {};
+      Object.defineProperty(protoWithGetter, "message", {
+        get() {
+          getterCalls += 1;
+          throw new Error("proto message getter boom");
+        },
+        configurable: true,
+      });
+      const inheritedGetterErr = Object.create(protoWithGetter);
+
+      let proxyTraps = 0;
+      const proxyErr = new Proxy(
+        {},
+        {
+          get() {
+            proxyTraps += 1;
+            throw new Error("proxy get trap");
+          },
+          getOwnPropertyDescriptor() {
+            proxyTraps += 1;
+            throw new Error("proxy descriptor trap");
+          },
+        },
+      );
+
+      for (const badErr of [errWithThrowingGetter, inheritedGetterErr, proxyErr]) {
+        for (const syncThrow of [false, true]) {
+          const startedAt = performance.now();
+          const res = await runClassifierWithCache(
+            makeInput({
+              timeoutMs: 10_000,
+              executor: () => {
+                if (syncThrow) throw badErr;
+                return Promise.reject(badErr);
+              },
+            }),
+          );
+          expect(performance.now() - startedAt).toBeLessThan(2_000);
+          expect(res).toMatchObject({
+            ok: false,
+            errorCode: "execution_failed",
+            error: "Classifier execution failed.",
+            source: "error",
+          });
+        }
+
+        const loaderRes = await runClassifierWithCache(
+          makeInput({
+            timeoutMs: 10_000,
+            files: undefined,
+            loadFiles: async () => {
+              throw badErr;
+            },
+          }),
+        );
+        expect(loaderRes).toMatchObject({
+          ok: false,
+          errorCode: "classifier_error",
+          error: "Failed to load PR files for classifier.",
+          source: "error",
+        });
+      }
+      expect(getterCalls).toBe(0);
+      expect(proxyTraps).toBe(0);
+      expect(unhandledRejections).toHaveLength(0);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+
+    // 3. Malformed preloaded diffs and PR metadata fail identically across cold, warm run_cache, and warm SQLite store_cache.
+    const malformedFilesCases: ClassifierPromptFileInput[][] = [
+      [{ path: "a.ts", changeType: "added", oldContent: "unexpected", newContent: "ok" }],
+      [{ path: "a.ts", changeType: "added", previousPath: "old.ts", oldContent: null, newContent: "ok" }],
+      [{ path: "a.ts", changeType: "deleted", oldContent: "ok", newContent: "unexpected" }],
+      [{ path: "a.ts", changeType: "deleted", previousPath: "old.ts", oldContent: "ok", newContent: null }],
+      [{ path: "a.ts", changeType: "modified", previousPath: "old.ts", oldContent: "a", newContent: "b" }],
+      [{ path: "a.ts", changeType: "renamed", previousPath: "", oldContent: "a", newContent: "b" }],
+    ];
+    for (const badFiles of malformedFilesCases) {
+      for (const cacheVariant of [
+        { runCache: makeRunCache() },
+        { runCache: warmRunCache, store },
+        { runCache: makeRunCache(), store },
+      ]) {
+        const res = await runClassifierWithCache(
+          makeInput({
+            pr,
+            files: badFiles,
+            loadFiles: loadSpy,
+            executor: execSpy,
+            ...cacheVariant,
+          }),
+        );
+        expect(res).toMatchObject({ ok: false, errorCode: "classifier_error" });
+      }
+    }
+    const malformedPrCases: ClassifierPromptPrInfo[] = [
+      makePr({ headBranch: "" }),
+      makePr({ baseBranch: "" }),
+      makePr({ changedFiles: [{ path: "README.md", previousPath: "", additions: 1, deletions: 0 }] }),
+    ];
+    for (const badPr of malformedPrCases) {
+      expect(
+        await runClassifierWithCache(
+          makeInput({ pr: badPr, store, loadFiles: loadSpy, executor: execSpy }),
+        ),
+      ).toMatchObject({ ok: false, errorCode: "classifier_error" });
+      expect(
+        await runClassifierWithCache(
+          makeInput({ classifier: null, classifierName: "missing-rule", pr: badPr, store, loadFiles: loadSpy, executor: execSpy }),
+        ),
+      ).toMatchObject({ ok: false, errorCode: "classifier_error" });
+    }
+    expect(storeSpy).not.toHaveBeenCalled();
+    expect(loadSpy).not.toHaveBeenCalled();
+    expect(execSpy).not.toHaveBeenCalled();
+
+    // 4. Malformed store entry with a throwing outcome getter invokes 0 getters and falls through to live execution.
+    let storeOutcomeGetterCalls = 0;
+    const entryWithOutcomeGetter: Record<string, unknown> = {
+      name: "docs-check",
+      classifierSha: CLS_SHA,
+      comparisonKey: compKey,
+      passed: true,
+      reason: "Cached reason.",
+      evaluatedAt: 500,
+    };
+    Object.defineProperty(entryWithOutcomeGetter, "outcome", {
+      enumerable: true,
+      configurable: true,
+      get() {
+        storeOutcomeGetterCalls += 1;
+        throw new Error("outcome getter boom");
+      },
+    });
+    const liveExecSpy = vi.fn(async () => ({
+      ok: true as const,
+      replyText: "VERDICT: Pass\nREASON: Live fallback after ignoring malformed cache entry.",
+    }));
+    const liveFallbackRes = await runClassifierWithCache(
+      makeInput({
+        pr,
+        runCache: makeRunCache(),
+        store: {
+          getCachedClassifierResult: () => entryWithOutcomeGetter as never,
+        },
+        executor: liveExecSpy,
+      }),
+    );
+    expect(storeOutcomeGetterCalls).toBe(0);
+    expect(liveExecSpy).toHaveBeenCalledTimes(1);
+    expect(liveFallbackRes).toMatchObject({
+      ok: true,
+      name: "docs-check",
+      outcome: "Pass",
+      passed: true,
+      cached: false,
+      source: "live",
+    });
+  });
 });
