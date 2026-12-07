@@ -748,6 +748,73 @@ describe("approvals reporter & outbound guards (PR 5B-2)", () => {
       description: "Approvals requested changes (seats=2)",
     });
 
+    for (const field of ["deterministicErrors", "erroredRuleIds"] as const) {
+      const decision = makeDecision({ verdict: "request_changes", requiredSeats: 2 });
+      const values = [field === "deterministicErrors" ? "invalid_path" : "r1"];
+      Object.defineProperty(values, "0", {
+        get() {
+          decision.headSha = "c".repeat(40);
+          decision.policySha = "d".repeat(64);
+          decision.verdict = "approve";
+          return field === "deterministicErrors" ? "invalid_path" : "r1";
+        },
+      });
+      decision[field] = values;
+      const result = await reportApprovalDecision({
+        repo: "acme/demo",
+        prNumber: 42,
+        root: "/tmp/wt",
+        effectiveMode: "enforce",
+        decision,
+        botClient,
+        scanOutboundForLocalSecrets,
+      });
+      expect(result).toMatchObject({ statusState: "failure", reviewEvent: "REQUEST_CHANGES" });
+      expect(statusSpy).toHaveBeenLastCalledWith("acme/demo", HEAD_SHA, {
+        state: "failure",
+        context: "ship/approvals",
+        description:
+          field === "deterministicErrors"
+            ? "Approvals fail-closed: deterministic error (1)"
+            : "Approvals fail-closed: rule evaluation error",
+      });
+    }
+
+    const contextOrderDecision = makeDecision({ deterministicErrors: ["invalid_path"] });
+    Object.defineProperty(contextOrderDecision, "headSha", {
+      get() {
+        contextOrderDecision.statusContext = "changed/context";
+        return HEAD_SHA;
+      },
+    });
+    await reportApprovalDecision({
+      repo: "acme/demo",
+      prNumber: 42,
+      root: "/tmp/wt",
+      effectiveMode: "enforce",
+      decision: contextOrderDecision,
+      botClient,
+      scanOutboundForLocalSecrets,
+    });
+    expect(statusSpy).toHaveBeenLastCalledWith("acme/demo", HEAD_SHA, {
+      state: "failure",
+      context: "ship/approvals",
+      description: "Approvals fail-closed: deterministic error (1)",
+    });
+
+    const signalOnlyDecision = makeDecision({ deterministicErrors: ["invalid_path"] });
+    for (const field of ["headSha", "policySha"] as const) {
+      Object.defineProperty(signalOnlyDecision, field, {
+        get() {
+          throw new Error(`computeApprovalSignals must not read ${field}`);
+        },
+      });
+    }
+    expect(computeApprovalSignals("enforce", signalOnlyDecision)).toMatchObject({
+      statusState: "failure",
+      reviewEvent: "COMMENT",
+    });
+
     const unusedContextDecision = makeDecision({ deterministicErrors: ["invalid_path"] });
     Object.defineProperty(unusedContextDecision, "statusContext", {
       get() {

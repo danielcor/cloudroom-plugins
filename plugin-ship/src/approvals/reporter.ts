@@ -233,11 +233,11 @@ function copyArrayByIndex<T>(value: readonly T[]): readonly T[] {
 
 function snapshotDecisionForReport(
   rawDecision: ApprovalDecisionForReport,
-  includeStatusContext = false,
+  include: { headSha: boolean; policySha: boolean; statusContext: boolean },
 ): ApprovalDecisionForReport {
-  const headSha = rawDecision.headSha;
-  const policySha = rawDecision.policySha;
-  const statusContext = includeStatusContext ? rawDecision.statusContext : "";
+  const statusContext = include.statusContext ? rawDecision.statusContext : "";
+  const headSha = include.headSha ? rawDecision.headSha : "";
+  const policySha = include.policySha ? rawDecision.policySha : "";
   const verdict = rawDecision.verdict;
   const rawDeterministicErrors = rawDecision.deterministicErrors;
   const deterministicErrors =
@@ -271,7 +271,11 @@ export function formatApprovalReviewBody(mode: ApprovalsMode, decision: Approval
   if (!VALID_MODES.has(mode)) {
     throw new Error(`Invalid approvals mode "${String(mode)}".`);
   }
-  decision = snapshotDecisionForReport(decision);
+  decision = snapshotDecisionForReport(decision, {
+    headSha: true,
+    policySha: true,
+    statusContext: false,
+  });
   const headSha = parseGitOid(decision.headSha, "headSha");
   const policySha = parseGitOid(decision.policySha, "policySha");
   validateDecisionCore(decision);
@@ -332,7 +336,11 @@ export function computeApprovalSignals(
   if (mode !== "observe" && mode !== "enforce") {
     throw new Error(`Invalid non-off approvals mode "${String(mode)}".`);
   }
-  decision = snapshotDecisionForReport(decision);
+  decision = snapshotDecisionForReport(decision, {
+    headSha: false,
+    policySha: false,
+    statusContext: false,
+  });
   validateDecisionCore(decision);
 
   if (mode === "observe") {
@@ -429,7 +437,11 @@ export async function reportApprovalDecision(input: {
     throw new Error("Invalid approval decision: expected object.");
   }
 
-  const snapshot = snapshotDecisionForReport(rawDecision, true);
+  const snapshot = snapshotDecisionForReport(rawDecision, {
+    headSha: true,
+    policySha: true,
+    statusContext: true,
+  });
   const statusContext = snapshot.statusContext;
 
   const headSha = parseGitOid(snapshot.headSha, "headSha");
