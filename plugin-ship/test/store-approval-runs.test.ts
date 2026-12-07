@@ -1149,23 +1149,23 @@ describe("ApprovalRunStore", () => {
     const valid = store.insertApprovalRun(
       makeRunInput({
         id: "apr_det_valid",
-        verdictJson: JSON.stringify({
-          verdict: "request_changes",
-          requiredSeats: 2,
-          matchedRuleIds: ["path-guard"],
-          classifierErrors: [],
-          deterministicErrors: ["invalid_path"],
-        }),
+        verdictJson: `{
+          "deterministicErrors": ["deterministic_error", "invalid_path", "glob_budget_exceeded"],
+          "classifierErrors": [], "matchedRuleIds": ["path-guard"],
+          "requiredSeats": 2, "verdict": "request_changes"
+        }`,
       }),
     );
-    expect(valid.verdictJson).toBe(
-      '{"verdict":"request_changes","requiredSeats":2,"matchedRuleIds":["path-guard"],"classifierErrors":[],"deterministicErrors":["invalid_path"]}',
-    );
+    const canonical =
+      '{"verdict":"request_changes","requiredSeats":2,"matchedRuleIds":["path-guard"],"classifierErrors":[],"deterministicErrors":["deterministic_error","invalid_path","glob_budget_exceeded"]}';
+    expect(valid.verdictJson).toBe(canonical);
+    expect(store.getApprovalRun("apr_det_valid")?.verdictJson).toBe(canonical);
 
     const invalidVerdicts = [
       { verdict: "approve", deterministicErrors: ["glob_budget_exceeded"] },
       { verdict: "comment", deterministicErrors: ["arbitrary leaked text"] },
-      { verdict: "comment", deterministicErrors: [" INVALID_PATH "] },
+      { verdict: "comment", deterministicErrors: [" invalid_path "] },
+      { verdict: "comment", deterministicErrors: ["INVALID_PATH"] },
     ];
     for (const [index, verdict] of invalidVerdicts.entries()) {
       expect(() =>

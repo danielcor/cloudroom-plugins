@@ -395,7 +395,9 @@ function parseStrictVerdictJson(raw: unknown): string | null {
   if (parsed.matchedRuleIds !== undefined) {
     if (!Array.isArray(parsed.matchedRuleIds)) return null;
     for (const ruleId of parsed.matchedRuleIds) {
-      if (!isValidTrimmedText(ruleId, MAX_RULE_OR_KEY_LENGTH)) return null;
+      if (!isValidTrimmedText(ruleId, MAX_RULE_OR_KEY_LENGTH)) {
+        return null;
+      }
     }
     matchedRuleIds = [...parsed.matchedRuleIds];
   }
