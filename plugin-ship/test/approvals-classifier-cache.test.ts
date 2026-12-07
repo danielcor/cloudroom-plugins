@@ -100,7 +100,7 @@ function makeValidEntry(
 }
 
 describe("classifier-cache: comparison key", () => {
-  it("computes deterministic 64-hex keys normalized on repo case, OID case, and default maxDiffBytes", () => {
+  it("computes deterministic 64-hex keys normalized on OID case, default maxDiffBytes, and empty previousPath", () => {
     expect(CLASSIFIER_COMPARISON_KEY_DOMAIN).toBe("ship-approvals-classifier-comparison:v2");
 
     const k1 = computeClassifierComparisonKey(makeComparisonInput());
@@ -108,7 +108,7 @@ describe("classifier-cache: comparison key", () => {
 
     const k2 = computeClassifierComparisonKey(
       makeComparisonInput({
-        repo: "acme/repo",
+        repo: "Acme/Repo",
         baseSha: BASE_SHA.toUpperCase(),
         maxDiffBytes: DEFAULT_MAX_CLASSIFIER_DIFF_BYTES,
         pr: makePr({
@@ -127,6 +127,7 @@ describe("classifier-cache: comparison key", () => {
     const baseline = computeClassifierComparisonKey(makeComparisonInput());
 
     const variants: ClassifierComparisonKeyInput[] = [
+      makeComparisonInput({ repo: "acme/repo" }),
       makeComparisonInput({ repo: "acme/other" }),
       makeComparisonInput({ baseSha: ALT_BASE_SHA }),
       makeComparisonInput({ maxDiffBytes: DEFAULT_MAX_CLASSIFIER_DIFF_BYTES - 1 }),

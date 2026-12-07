@@ -347,7 +347,7 @@ function trimAsciiSpaces(value: string): string {
   return value.slice(start, end);
 }
 
-function normalizeRepo(value: unknown, label: string): string {
+function validateRepoSlug(value: unknown, label: string): string {
   if (typeof value !== "string") {
     throw new Error(`Invalid ${label}: expected owner/name.`);
   }
@@ -355,7 +355,7 @@ function normalizeRepo(value: unknown, label: string): string {
   if (!parsed) {
     throw new Error(`Invalid ${label}: expected owner/name.`);
   }
-  return parsed.slug.toLowerCase();
+  return parsed.slug;
 }
 
 function normalizeGitOid(value: unknown, label: string): string {
@@ -514,7 +514,7 @@ export function computeClassifierComparisonKey(input: ClassifierComparisonKeyInp
     true,
   );
 
-  const normalizedRepo = normalizeRepo(inputSnap.repo, "repo");
+  const repoSlug = validateRepoSlug(inputSnap.repo, "repo");
   const normalizedBaseSha = normalizeGitOid(inputSnap.baseSha, "baseSha");
   const maxDiffBytes =
     Object.hasOwn(inputSnap, "maxDiffBytes") && inputSnap.maxDiffBytes !== undefined
@@ -572,7 +572,7 @@ export function computeClassifierComparisonKey(input: ClassifierComparisonKeyInp
 
   const hash = createHash("sha256");
   hashUtf16String(hash, CLASSIFIER_COMPARISON_KEY_DOMAIN);
-  hashUtf16String(hash, normalizedRepo);
+  hashUtf16String(hash, repoSlug);
   hashUint64(hash, prNumber);
   hashUtf16String(hash, headSha);
   hashUtf16String(hash, normalizedBaseSha);
@@ -727,7 +727,7 @@ export class ClassifierRunCache {
       true,
     );
     const scope: ClassifierRunCacheScope = Object.freeze({
-      repo: normalizeRepo(initSnap.repo, "ClassifierRunCache repo"),
+      repo: validateRepoSlug(initSnap.repo, "ClassifierRunCache repo").toLowerCase(),
       prNumber: normalizePositiveSafeInt(initSnap.prNumber, "ClassifierRunCache prNumber"),
       headSha: normalizeGitOid(initSnap.headSha, "ClassifierRunCache headSha"),
       baseSha: normalizeGitOid(initSnap.baseSha, "ClassifierRunCache baseSha"),
@@ -880,8 +880,10 @@ export function serializeClassifierRunCacheJson(
   cache: ClassifierRunCache,
   comparisonKey: string,
 ): string {
-  const normComp = normalizeSha256Hex(comparisonKey, "comparisonKey");
-  const entries = listClassifierRunCacheEntries(cache, normComp);
+  if (comparisonKey === undefined) {
+    throw new Error("Invalid comparisonKey: expected 64-character hexadecimal SHA-256.");
+  }
+  const entries = listClassifierRunCacheEntries(cache, comparisonKey);
   const out: Record<string, PinnedCachedClassifierEntry> = Object.create(null);
   for (let i = 0; i < entries.length; i += 1) {
     const entry = entries[i]!;
@@ -953,11 +955,7 @@ export function validateCachedEntryForClassifier(
   if (typeof snap.passed !== "boolean") {
     return null;
   }
-  if (
-    typeof snap.outcome !== "string" ||
-    !OUTCOME_LABEL_RE.test(snap.outcome) ||
-    RESERVED_IDENTIFIER_NAMES.has(snap.outcome.toLowerCase())
-  ) {
+  if (typeof snap.outcome !== "string" || !OUTCOME_LABEL_RE.test(snap.outcome)) {
     return null;
   }
   const canonicalOutcome = outcomesByLower.get(snap.outcome.toLowerCase());
