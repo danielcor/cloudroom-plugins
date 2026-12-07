@@ -5,6 +5,7 @@ import {
 } from "../gates/container-gates.js";
 import { stripInvisible } from "../safety/invisible.js";
 import { isNeverEditPath, isSecretFilename } from "../safety/never-edit.js";
+import { findSecrets } from "../safety/secrets.js";
 import { findCollisionLabels } from "../steward/state-machine.js";
 import type { ApprovalWhen } from "./parser.js";
 
@@ -346,6 +347,18 @@ export const DETERMINISTIC_ERROR_CODES = Object.freeze([
 ] as const);
 
 export type DeterministicErrorCode = (typeof DETERMINISTIC_ERROR_CODES)[number];
+
+const APPROVAL_RULE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
+const RESERVED_APPROVAL_RULE_IDS = new Set(["__proto__", "constructor", "prototype"]);
+
+export function isValidApprovalRuleId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    !RESERVED_APPROVAL_RULE_IDS.has(value) &&
+    APPROVAL_RULE_ID_RE.test(value) &&
+    findSecrets(value).length === 0
+  );
+}
 
 function formatPathLabel(file: string): string {
   return file.length > 0 ? file : "(empty path)";

@@ -898,4 +898,38 @@ rules:
       computePolicyBundleSha("a".repeat(MAX_APPROVALS_POLICY_BYTES + 1), []),
     ).toThrow(/exceeds maximum size/);
   });
+
+  it("rejects secret-shaped and reserved rule IDs at the policy boundary", () => {
+    for (const id of [
+      "sk-require-security-review",
+      "ghp_0123456789abcdef0123456789abcdef0123",
+      "constructor",
+      "__proto__",
+      "prototype",
+    ]) {
+      expect(() =>
+        approvalsPolicySchema.parse({
+          version: 1,
+          rules: [{ id, action: "comment", when: {} }],
+        }),
+      ).toThrow(/Invalid rule id/u);
+    }
+
+    const repeatedToken = "ghp_0123456789abcdef0123456789abcdef0123";
+    let thrown: unknown;
+    try {
+      parseApprovalsPolicy(`version: 1
+rules:
+  - id: ${repeatedToken}
+    action: comment
+  - id: ${repeatedToken}
+    action: comment
+`);
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(Error);
+    expect(String(thrown)).toContain("Duplicate approval rule id");
+    expect(String(thrown)).not.toContain(repeatedToken);
+  });
 });

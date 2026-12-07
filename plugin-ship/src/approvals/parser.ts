@@ -13,6 +13,7 @@ import {
 import { z } from "zod";
 import { gitOidSchema } from "../contract.js";
 import { INVISIBLE_SOURCE } from "../safety/invisible.js";
+import { isValidApprovalRuleId } from "./facts.js";
 
 export const MAX_APPROVALS_POLICY_BYTES = 256 * 1024;
 export const MAX_CLASSIFIER_DEF_BYTES = 128 * 1024;
@@ -31,7 +32,6 @@ const SINGLE_LINE_CONTROL_RE = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/u;
 const MULTILINE_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/u;
 
 const CLASSIFIER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
-const RULE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
 const OUTCOME_LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/u;
 const AUTHOR_LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,112}[A-Za-z0-9])?(?:\[bot\])?$/u;
 
@@ -597,7 +597,7 @@ export const approvalClassifierPredicateSchema = z
 
 export const approvalRuleSchema = z
   .object({
-    id: z.string().refine((v) => isSafeIdentifier(v, RULE_ID_RE), "Invalid rule id"),
+    id: z.string().refine(isValidApprovalRuleId, "Invalid rule id"),
     description: multilineTextSchema(500, "rule description").optional(),
     when: approvalWhenSchema.default({}),
     classifier: approvalClassifierPredicateSchema.optional(),
@@ -627,7 +627,9 @@ export const approvalsPolicySchema = z
         ctx.addIssue({
           code: "custom",
           path: ["rules", i, "id"],
-          message: `Duplicate approval rule id "${rule.id}" in .claude/approvals.yml.`,
+          message: isValidApprovalRuleId(rule.id)
+            ? `Duplicate approval rule id "${rule.id}" in .claude/approvals.yml.`
+            : "Duplicate approval rule id in .claude/approvals.yml.",
         });
       }
       seen.add(rule.id);

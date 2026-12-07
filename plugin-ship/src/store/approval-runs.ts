@@ -1,5 +1,8 @@
 import type Database from "better-sqlite3";
-import { DETERMINISTIC_ERROR_CODES } from "../approvals/facts.js";
+import {
+  DETERMINISTIC_ERROR_CODES,
+  isValidApprovalRuleId,
+} from "../approvals/facts.js";
 import { approvalActionSchema } from "../approvals/parser.js";
 import { approvalsModeSchema, type ApprovalsMode } from "../contract.js";
 import { normalizeRepoSlug } from "../db.js";
@@ -25,6 +28,7 @@ const ALLOWED_VERDICT_KEYS = new Set([
   "matchedRuleIds",
   "classifierErrors",
   "deterministicErrors",
+  "erroredRuleIds",
 ]);
 const REQUIRED_CACHE_ENTRY_KEYS = new Set([
   "name",
@@ -395,9 +399,7 @@ function parseStrictVerdictJson(raw: unknown): string | null {
   if (parsed.matchedRuleIds !== undefined) {
     if (!Array.isArray(parsed.matchedRuleIds)) return null;
     for (const ruleId of parsed.matchedRuleIds) {
-      if (!isValidTrimmedText(ruleId, MAX_RULE_OR_KEY_LENGTH)) {
-        return null;
-      }
+      if (!isValidApprovalRuleId(ruleId)) return null;
     }
     matchedRuleIds = [...parsed.matchedRuleIds];
   }
@@ -428,9 +430,20 @@ function parseStrictVerdictJson(raw: unknown): string | null {
     deterministicErrors = [...parsed.deterministicErrors];
   }
 
+  let erroredRuleIds: string[] | undefined;
+  if (parsed.erroredRuleIds !== undefined) {
+    if (!Array.isArray(parsed.erroredRuleIds)) return null;
+    for (const ruleId of parsed.erroredRuleIds) {
+      if (!isValidApprovalRuleId(ruleId)) return null;
+    }
+    erroredRuleIds = [...parsed.erroredRuleIds];
+  }
+
   if (
     verdictResult.data === "approve" &&
-    ((classifierErrors?.length ?? 0) > 0 || (deterministicErrors?.length ?? 0) > 0)
+    ((classifierErrors?.length ?? 0) > 0 ||
+      (deterministicErrors?.length ?? 0) > 0 ||
+      (erroredRuleIds?.length ?? 0) > 0)
   ) {
     return null;
   }
@@ -448,6 +461,9 @@ function parseStrictVerdictJson(raw: unknown): string | null {
   }
   if (deterministicErrors !== undefined) {
     canonical.deterministicErrors = deterministicErrors;
+  }
+  if (erroredRuleIds !== undefined) {
+    canonical.erroredRuleIds = erroredRuleIds;
   }
   return JSON.stringify(canonical);
 }
