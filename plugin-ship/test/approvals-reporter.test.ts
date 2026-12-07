@@ -881,25 +881,46 @@ describe("approvals reporter & outbound guards (PR 5B-2)", () => {
     );
     expect(inheritedReads).toBe(0);
 
+    let proxyHasTraps = 0;
+    const proxyPrototype = new Proxy(
+      {},
+      {
+        has() {
+          proxyHasTraps += 1;
+          return false;
+        },
+      },
+    );
+    const proxyInherited = Object.assign(
+      Object.create(proxyPrototype),
+      makeDecision(),
+    ) as ApprovalDecisionForReport;
+    expect(() => computeApprovalSignals("enforce", proxyInherited)).toThrow(/Proxy inputs/u);
+    expect(proxyHasTraps).toBe(0);
+
     const sparse = makeDecision({ deterministicErrors: new Array<string>(1) });
     expect(() => computeApprovalSignals("enforce", sparse)).toThrow(/sparse arrays/u);
 
-    const previous = Object.getOwnPropertyDescriptor(Array.prototype, "0");
-    Object.defineProperty(Array.prototype, "0", {
-      configurable: true,
-      set() {
-        throw new Error("inherited numeric setter invoked");
-      },
-    });
+    for (const key of ["0", "3"]) {
+      Object.defineProperty(Array.prototype, key, {
+        configurable: true,
+        set() {
+          throw new Error("inherited numeric setter invoked");
+        },
+      });
+    }
     try {
-      expect(
-        computeApprovalSignals("enforce", makeDecision({ deterministicErrors: ["invalid_path"] })),
-      ).toMatchObject({ statusState: "failure", reviewEvent: "COMMENT" });
+      const decision = makeDecision({ deterministicErrors: ["invalid_path"] });
+      expect(computeApprovalSignals("enforce", decision)).toMatchObject({
+        statusState: "failure",
+        reviewEvent: "COMMENT",
+      });
+      expect(formatApprovalReviewBody("enforce", decision)).toContain(
+        "Deterministic failures (1): invalid_path",
+      );
     } finally {
-      if (previous) {
-        Object.defineProperty(Array.prototype, "0", previous);
-      } else {
-        delete (Array.prototype as unknown as Record<string, unknown>)["0"];
+      for (const key of ["0", "3"]) {
+        delete (Array.prototype as unknown as Record<string, unknown>)[key];
       }
     }
   });

@@ -226,20 +226,24 @@ function validateStatusField(name: string, value: unknown): string | null {
 }
 
 function readDataProperty<T>(value: object, key: PropertyKey): T | undefined {
-  if (types.isProxy(value)) {
-    throw new Error("Approval decision Proxy inputs are not allowed.");
-  }
-  if (!Object.hasOwn(value, key)) {
-    if (key in value) {
-      throw new Error(`Approval decision inherited property "${String(key)}" is not allowed.`);
+  let current: object | null = value;
+  while (current !== null) {
+    if (types.isProxy(current)) {
+      throw new Error("Approval decision Proxy inputs are not allowed.");
     }
-    return undefined;
+    if (Object.hasOwn(current, key)) {
+      if (current !== value) {
+        throw new Error(`Approval decision inherited property "${String(key)}" is not allowed.`);
+      }
+      const descriptor = Object.getOwnPropertyDescriptor(current, key)!;
+      if (!("value" in descriptor)) {
+        throw new Error(`Approval decision accessor property "${String(key)}" is not allowed.`);
+      }
+      return descriptor.value as T;
+    }
+    current = Object.getPrototypeOf(current) as object | null;
   }
-  const descriptor = Object.getOwnPropertyDescriptor(value, key)!;
-  if (!("value" in descriptor)) {
-    throw new Error(`Approval decision accessor property "${String(key)}" is not allowed.`);
-  }
-  return descriptor.value as T;
+  return undefined;
 }
 
 function copyArrayByIndex<T>(value: readonly T[]): readonly T[] {
@@ -258,6 +262,15 @@ function copyArrayByIndex<T>(value: readonly T[]): readonly T[] {
     });
   }
   return copy;
+}
+
+function appendReviewLine(lines: string[], value: string): void {
+  Object.defineProperty(lines, lines.length, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
 }
 
 function snapshotDecisionForReport(
@@ -338,14 +351,18 @@ export function formatApprovalReviewBody(mode: ApprovalsMode, decision: Approval
 
   if (decision.classifierErrors.length > 0) {
     const uniqueCodes = [...new Set(decision.classifierErrors.map(classifyErrorCode))];
-    lines.push(`Classifier failures (${decision.classifierErrors.length}): ${uniqueCodes.join(", ")}`);
+    appendReviewLine(
+      lines,
+      `Classifier failures (${decision.classifierErrors.length}): ${uniqueCodes.join(", ")}`,
+    );
   }
 
   if (decision.deterministicErrors && decision.deterministicErrors.length > 0) {
     const uniqueCodes = [
       ...new Set(decision.deterministicErrors.map(classifyDeterministicErrorCode)),
     ];
-    lines.push(
+    appendReviewLine(
+      lines,
       `Deterministic failures (${decision.deterministicErrors.length}): ${uniqueCodes.join(", ")}`,
     );
   }
@@ -356,7 +373,7 @@ export function formatApprovalReviewBody(mode: ApprovalsMode, decision: Approval
       decision.erroredRuleIds.length > 20
         ? ` (+${decision.erroredRuleIds.length - 20} more)`
         : "";
-    lines.push(`Errored rules: ${shown}${suffix}`);
+    appendReviewLine(lines, `Errored rules: ${shown}${suffix}`);
   }
 
   return lines.join("\n");
