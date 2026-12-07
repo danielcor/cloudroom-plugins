@@ -1054,4 +1054,93 @@ describe("ApprovalRunStore", () => {
     });
     expect(() => store.insertApprovalRun(makeRunInput({ id: "䉁" }))).toThrow();
   });
+
+  it("scopes classifier cache lookups by optional 64-hex comparisonKey and treats legacy entries as misses when provided", () => {
+    const db = createDb();
+    const store = new ApprovalRunStore(db);
+    const compKeyA = "a".repeat(64);
+    const compKeyB = "B".repeat(64);
+    const compKeyOther = "c".repeat(64);
+
+    const legacyEntry = makeCacheEntry({ reason: "legacy 6-key entry", evaluatedAt: 100 });
+    store.insertApprovalRun(
+      makeRunInput({
+        id: "apr_comp_legacy",
+        repo: "acme/comp",
+        prNumber: 12,
+        classifierCacheJson: JSON.stringify({ [CLS_SHA_A]: legacyEntry }),
+        createdAt: 100,
+      }),
+    );
+
+    // Legacy 6-key rows remain valid (not corrupt): returned without comparisonKey, skipped with it.
+    expect(store.getApprovalRun("apr_comp_legacy")?.verdictJson).not.toBe(CORRUPT_VERDICT_JSON);
+    expect(store.getCachedClassifierResult("acme/comp", 12, SHA1_A, CLS_SHA_A)).toEqual(legacyEntry);
+    expect(store.getCachedClassifierResult("acme/comp", 12, SHA1_A, CLS_SHA_A, compKeyA)).toBeNull();
+
+    const compAEntry = makeCacheEntry({
+      comparisonKey: compKeyA,
+      reason: "comparison A entry",
+      evaluatedAt: 200,
+    });
+    store.insertApprovalRun(
+      makeRunInput({
+        id: "apr_comp_a",
+        repo: "acme/comp",
+        prNumber: 12,
+        classifierCacheJson: JSON.stringify({ [CLS_SHA_A]: compAEntry }),
+        createdAt: 200,
+      }),
+    );
+
+    const compBEntry = makeCacheEntry({
+      comparisonKey: compKeyB.toLowerCase(),
+      reason: "comparison B entry",
+      evaluatedAt: 300,
+    });
+    store.insertApprovalRun(
+      makeRunInput({
+        id: "apr_comp_b",
+        repo: "acme/comp",
+        prNumber: 12,
+        classifierCacheJson: JSON.stringify({
+          [CLS_SHA_A]: { ...compBEntry, comparisonKey: compKeyB },
+        }),
+        createdAt: 300,
+      }),
+    );
+
+    // Newest row matches compKeyB (case-insensitive query); compKeyA falls back to older matching row.
+    expect(store.getCachedClassifierResult("acme/comp", 12, SHA1_A, CLS_SHA_A, compKeyB)).toEqual(
+      compBEntry,
+    );
+    expect(store.getCachedClassifierResult("acme/comp", 12, SHA1_A, CLS_SHA_A, compKeyA)).toEqual(
+      compAEntry,
+    );
+    expect(
+      store.getCachedClassifierResult("acme/comp", 12, SHA1_A, CLS_SHA_A, compKeyOther),
+    ).toBeNull();
+
+    for (const badComp of ["short", "g".repeat(64), 123, null]) {
+      expect(() =>
+        store.insertApprovalRun(
+          makeRunInput({
+            id: `apr_bad_comp_${String(badComp)}`,
+            classifierCacheJson: JSON.stringify({
+              [CLS_SHA_A]: { ...makeCacheEntry(), comparisonKey: badComp },
+            }),
+          }),
+        ),
+      ).toThrow(/classifierCacheJson/);
+      expect(() =>
+        store.getCachedClassifierResult(
+          "acme/comp",
+          12,
+          SHA1_A,
+          CLS_SHA_A,
+          badComp as unknown as string,
+        ),
+      ).toThrow(/comparisonKey/);
+    }
+  });
 });

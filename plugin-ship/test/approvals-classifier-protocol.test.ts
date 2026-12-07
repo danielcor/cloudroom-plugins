@@ -153,6 +153,19 @@ describe("approvals classifier protocol (PR 5B-3b)", () => {
 
     const spacedRes = parseClassifierReply(`VERDICT: pass\nREASON: a${" ".repeat(7000)}b`, ["pass"]);
     expect(spacedRes.ok).toBe(true);
+    if (spacedRes.ok) {
+      expect(spacedRes.reason).toBe("a");
+    }
+
+    const truncSpaceRes = parseClassifierReply(
+      `VERDICT: pass\nREASON: ${"a".repeat(239)} trailing`,
+      ["pass"],
+    );
+    expect(truncSpaceRes).toEqual({
+      ok: true,
+      outcome: "pass",
+      reason: "a".repeat(239),
+    });
 
     // S4: Case-folded reserved identifier names rejected across parser and reply outcome lists
     expect(() => parseClassifierReply("VERDICT: pass\nREASON: ok", [])).toThrow(/allowedOutcomes/u);
