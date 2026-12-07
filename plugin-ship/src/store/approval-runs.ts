@@ -15,7 +15,7 @@ const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f]/u;
 const DISALLOWED_REASON_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u;
 const MAX_ID_LENGTH = 256;
 const MAX_SHORT_LABEL_LENGTH = 64;
-const MAX_RULE_OR_KEY_LENGTH = 128;
+const MAX_CACHE_KEY_LENGTH = 128;
 const DEFAULT_LIST_LIMIT = 50;
 const MAX_LIST_LIMIT = 200;
 const MAX_JSON_DEPTH = 8;
@@ -552,7 +552,7 @@ function parseStrictClassifierCacheJson(
   const canonical: Record<string, CachedClassifierEntry> = Object.create(null);
 
   for (const key of Object.getOwnPropertyNames(parsed)) {
-    if (RESERVED_JSON_KEYS.has(key) || !isValidTrimmedText(key, MAX_RULE_OR_KEY_LENGTH)) {
+    if (RESERVED_JSON_KEYS.has(key) || !isValidTrimmedText(key, MAX_CACHE_KEY_LENGTH)) {
       return null;
     }
     const entry = parseCacheEntry(key, parsed[key], seenShas);
