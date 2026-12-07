@@ -5,6 +5,7 @@ import { normalizeRepoSlug } from "../db.js";
 import { parseRepoSlug } from "../github/repo-slug.js";
 
 const GIT_OID_RE = /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/u;
+const SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/u;
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f]/u;
 // Classifier reasons may span lines/tabs, while still rejecting NUL and ANSI/control characters.
 const DISALLOWED_REASON_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u;
@@ -22,9 +23,18 @@ const ALLOWED_VERDICT_KEYS = new Set([
   "matchedRuleIds",
   "classifierErrors",
 ]);
+const REQUIRED_CACHE_ENTRY_KEYS = new Set([
+  "name",
+  "classifierSha",
+  "outcome",
+  "passed",
+  "reason",
+  "evaluatedAt",
+]);
 const ALLOWED_CACHE_ENTRY_KEYS = new Set([
   "name",
   "classifierSha",
+  "comparisonKey",
   "outcome",
   "passed",
   "reason",
@@ -50,6 +60,7 @@ const CORRUPT_VERDICT_JSON = JSON.stringify({
 export interface CachedClassifierEntry {
   name: string;
   classifierSha: string;
+  comparisonKey?: string;
   outcome: string;
   passed: boolean;
   reason: string;
@@ -339,6 +350,11 @@ function parseNormalizedOid(value: unknown): string | null {
   return value.toLowerCase();
 }
 
+function parseNormalizedSha256(value: unknown): string | null {
+  if (typeof value !== "string" || !SHA256_HEX_RE.test(value)) return null;
+  return value.toLowerCase();
+}
+
 function parseApprovalMode(value: unknown): ApprovalsMode | null {
   if (!isValidWellFormedText(value)) return null;
   const parsed = approvalsModeSchema.safeParse(value);
@@ -425,13 +441,27 @@ function parseCacheEntry(
   if (!isPlainObject(value)) return null;
 
   const ownKeys = Object.getOwnPropertyNames(value);
-  if (ownKeys.length !== ALLOWED_CACHE_ENTRY_KEYS.size) {
+  if (ownKeys.length < REQUIRED_CACHE_ENTRY_KEYS.size || ownKeys.length > ALLOWED_CACHE_ENTRY_KEYS.size) {
     return null;
   }
   for (const entryKey of ownKeys) {
     if (RESERVED_JSON_KEYS.has(entryKey) || !ALLOWED_CACHE_ENTRY_KEYS.has(entryKey)) {
       return null;
     }
+  }
+  for (const reqKey of REQUIRED_CACHE_ENTRY_KEYS) {
+    if (!Object.hasOwn(value, reqKey)) {
+      return null;
+    }
+  }
+
+  let comparisonKey: string | undefined;
+  if (Object.hasOwn(value, "comparisonKey")) {
+    const normalizedComp = parseNormalizedSha256(value.comparisonKey);
+    if (normalizedComp === null) {
+      return null;
+    }
+    comparisonKey = normalizedComp;
   }
 
   const name = isValidTrimmedText(value.name, MAX_SHORT_LABEL_LENGTH) ? value.name : null;
@@ -468,6 +498,7 @@ function parseCacheEntry(
   return {
     name,
     classifierSha,
+    ...(comparisonKey !== undefined ? { comparisonKey } : {}),
     outcome,
     passed,
     reason,
@@ -895,14 +926,16 @@ export class ApprovalRunStore {
   }
 
   /**
-   * Look up the newest valid cached classifier entry matching `(repo, prNumber, headSha, classifierSha)`.
-   * Corrupt `approval_runs` rows are skipped so untrusted cache payloads are never returned.
+   * Look up the newest valid cached classifier entry matching `(repo, prNumber, headSha, classifierSha)`
+   * and optional `comparisonKey`. Corrupt `approval_runs` rows are skipped fail-closed, and when
+   * `comparisonKey` is specified, entries lacking it or bound to a different comparison are skipped as misses.
    */
   getCachedClassifierResult(
     repo: string,
     prNumber: number,
     headSha: string,
     classifierSha: string,
+    comparisonKey?: string,
   ): CachedClassifierEntry | null {
     const normalizedRepo = parseNormalizedRepo(repo, true);
     if (normalizedRepo === null) {
@@ -919,6 +952,13 @@ export class ApprovalRunStore {
     const normalizedClassifierSha = parseNormalizedOid(classifierSha);
     if (normalizedClassifierSha === null) {
       throw new Error("Invalid classifier cache classifierSha.");
+    }
+    let normalizedComparisonKey: string | null = null;
+    if (comparisonKey !== undefined) {
+      normalizedComparisonKey = parseNormalizedSha256(comparisonKey);
+      if (normalizedComparisonKey === null) {
+        throw new Error("Invalid classifier cache comparisonKey.");
+      }
     }
 
     const stmt = this.db.prepare(
@@ -941,9 +981,16 @@ export class ApprovalRunStore {
         continue;
       }
       for (const entry of decoded.classifierCacheEntries) {
-        if (entry.classifierSha === normalizedClassifierSha) {
-          return { ...entry };
+        if (entry.classifierSha !== normalizedClassifierSha) {
+          continue;
         }
+        if (
+          normalizedComparisonKey !== null &&
+          entry.comparisonKey !== normalizedComparisonKey
+        ) {
+          continue;
+        }
+        return { ...entry };
       }
     }
     return null;
