@@ -1,3 +1,4 @@
+import { types } from "node:util";
 import type { ApprovalsMode } from "../contract.js";
 import type { CommitStatusState, GitHubBotClient, ReviewEvent } from "../github/bot.js";
 import { parseRepoSlug } from "../github/repo-slug.js";
@@ -223,11 +224,25 @@ function validateStatusField(name: string, value: unknown): string | null {
   return null;
 }
 
+function readDataProperty<T>(value: object, key: PropertyKey): T | undefined {
+  if (types.isProxy(value)) {
+    throw new Error("Approval decision Proxy inputs are not allowed.");
+  }
+  const descriptor = Object.getOwnPropertyDescriptor(value, key);
+  if (descriptor === undefined) return undefined;
+  if (!("value" in descriptor)) {
+    throw new Error(`Approval decision accessor property "${String(key)}" is not allowed.`);
+  }
+  return descriptor.value as T;
+}
+
 function copyArrayByIndex<T>(value: readonly T[]): readonly T[] {
   if (!Array.isArray(value)) return value;
-  const length = value.length;
+  const length = readDataProperty<number>(value, "length")!;
   const copy = new Array<T>(length);
-  for (let i = 0; i < length; i += 1) copy[i] = value[i]!;
+  for (let i = 0; i < length; i += 1) {
+    copy[i] = readDataProperty<T>(value, i)!;
+  }
   return copy;
 }
 
@@ -235,20 +250,31 @@ function snapshotDecisionForReport(
   rawDecision: ApprovalDecisionForReport,
   include: { headSha: boolean; policySha: boolean; statusContext: boolean },
 ): ApprovalDecisionForReport {
-  const statusContext = include.statusContext ? rawDecision.statusContext : "";
-  const headSha = include.headSha ? rawDecision.headSha : "";
-  const policySha = include.policySha ? rawDecision.policySha : "";
-  const verdict = rawDecision.verdict;
-  const rawDeterministicErrors = rawDecision.deterministicErrors;
+  const statusContext = include.statusContext
+    ? readDataProperty<string>(rawDecision, "statusContext")!
+    : "";
+  const headSha = include.headSha ? readDataProperty<string>(rawDecision, "headSha")! : "";
+  const policySha = include.policySha
+    ? readDataProperty<string>(rawDecision, "policySha")!
+    : "";
+  const verdict = readDataProperty<ApprovalAction>(rawDecision, "verdict")!;
+  const rawDeterministicErrors = readDataProperty<readonly string[]>(
+    rawDecision,
+    "deterministicErrors",
+  );
   const deterministicErrors =
     rawDeterministicErrors === undefined ? undefined : copyArrayByIndex(rawDeterministicErrors);
-  const rawErroredRuleIds = rawDecision.erroredRuleIds;
+  const rawErroredRuleIds = readDataProperty<readonly string[]>(rawDecision, "erroredRuleIds");
   const erroredRuleIds =
     rawErroredRuleIds === undefined ? undefined : copyArrayByIndex(rawErroredRuleIds);
-  const requiredSeats = rawDecision.requiredSeats;
-  const usedFallbackDefault = Boolean(rawDecision.usedFallbackDefault);
-  const matchedRuleIds = copyArrayByIndex(rawDecision.matchedRuleIds);
-  const classifierErrors = copyArrayByIndex(rawDecision.classifierErrors);
+  const requiredSeats = readDataProperty<number>(rawDecision, "requiredSeats")!;
+  const usedFallbackDefault = Boolean(readDataProperty(rawDecision, "usedFallbackDefault"));
+  const matchedRuleIds = copyArrayByIndex(
+    readDataProperty<readonly string[]>(rawDecision, "matchedRuleIds")!,
+  );
+  const classifierErrors = copyArrayByIndex(
+    readDataProperty<readonly string[]>(rawDecision, "classifierErrors")!,
+  );
   return {
     headSha,
     policySha,

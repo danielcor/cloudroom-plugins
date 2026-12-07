@@ -583,6 +583,11 @@ describe("approvals reporter & outbound guards (PR 5B-2)", () => {
       event: "COMMENT",
       body: expect.stringContaining("Deterministic failures (1): invalid_path"),
     });
+    expect(reviewSpy).toHaveBeenCalledWith("acme/demo", 42, {
+      commitId: HEAD_SHA,
+      event: "COMMENT",
+      body: expect.stringContaining(`policy=${POLICY_SHA.slice(0, 12)}`),
+    });
 
     let errorReads = 0;
     const changingDecision = makeDecision();
@@ -590,49 +595,27 @@ describe("approvals reporter & outbound guards (PR 5B-2)", () => {
       enumerable: true,
       get() {
         errorReads += 1;
-        return errorReads === 1 ? ["invalid_path"] : undefined;
+        return ["invalid_path"];
       },
     });
-    const changingResult = await reportApprovalDecision({
-      repo: "acme/demo",
-      prNumber: 42,
-      root: "/tmp/wt",
-      effectiveMode: "enforce",
-      decision: changingDecision,
-      botClient: { postCommitStatus: statusSpy, submitReview: reviewSpy },
-      scanOutboundForLocalSecrets: async () => ({ ok: true, matchedSource: null }),
-    });
-    expect(errorReads).toBe(1);
-    expect(changingResult).toMatchObject({ statusState: "failure", reviewEvent: "COMMENT" });
-    expect(statusSpy).toHaveBeenLastCalledWith("acme/demo", HEAD_SHA, {
-      state: "failure",
-      context: "ship/approvals",
-      description: "Approvals fail-closed: deterministic error (1)",
-    });
-
-    const makeChangingDecision = () => {
-      let reads = 0;
-      const decision = makeDecision();
-      Object.defineProperty(decision, "deterministicErrors", {
-        enumerable: true,
-        get() {
-          reads += 1;
-          return reads === 1 ? ["invalid_path"] : undefined;
-        },
-      });
-      return { decision, reads: () => reads };
-    };
-    const signalInput = makeChangingDecision();
-    expect(computeApprovalSignals("enforce", signalInput.decision)).toMatchObject({
-      statusState: "failure",
-      reviewEvent: "COMMENT",
-    });
-    expect(signalInput.reads()).toBe(1);
-    const bodyInput = makeChangingDecision();
-    expect(formatApprovalReviewBody("enforce", bodyInput.decision)).toContain(
-      "Deterministic failures (1): invalid_path",
+    expect(() => computeApprovalSignals("enforce", changingDecision)).toThrow(
+      /accessor property/u,
     );
-    expect(bodyInput.reads()).toBe(1);
+    expect(() => formatApprovalReviewBody("enforce", changingDecision)).toThrow(
+      /accessor property/u,
+    );
+    await expect(
+      reportApprovalDecision({
+        repo: "acme/demo",
+        prNumber: 42,
+        root: "/tmp/wt",
+        effectiveMode: "enforce",
+        decision: changingDecision,
+        botClient: { postCommitStatus: statusSpy, submitReview: reviewSpy },
+        scanOutboundForLocalSecrets: async () => ({ ok: true, matchedSource: null }),
+      }),
+    ).rejects.toThrow(/accessor property/u);
+    expect(errorReads).toBe(0);
 
     const body = formatApprovalReviewBody(
       "enforce",
@@ -676,6 +659,11 @@ describe("approvals reporter & outbound guards (PR 5B-2)", () => {
       event: "COMMENT",
       body: expect.stringContaining("Errored rules: r1"),
     });
+    expect(reviewSpy).toHaveBeenCalledWith("acme/demo", 42, {
+      commitId: HEAD_SHA,
+      event: "COMMENT",
+      body: expect.stringContaining(`policy=${POLICY_SHA.slice(0, 12)}`),
+    });
 
     const iteratorDecision = makeDecision();
     const iteratorErrors = ["invalid_path"];
@@ -691,6 +679,31 @@ describe("approvals reporter & outbound guards (PR 5B-2)", () => {
       "Deterministic failures (1): invalid_path",
     );
 
+    const optionalGetterDecision = makeDecision({
+      requiredSeats: 2,
+      classifierErrors: ["timeout"],
+    });
+    Object.defineProperty(optionalGetterDecision, "deterministicErrors", {
+      get() {
+        optionalGetterDecision.requiredSeats = 0;
+        optionalGetterDecision.classifierErrors = [];
+        return undefined;
+      },
+    });
+    await expect(
+      reportApprovalDecision({
+        repo: "acme/demo",
+        prNumber: 42,
+        root: "/tmp/wt",
+        effectiveMode: "enforce",
+        decision: optionalGetterDecision,
+        botClient,
+        scanOutboundForLocalSecrets,
+      }),
+    ).rejects.toThrow(/accessor property "deterministicErrors"/u);
+    expect(optionalGetterDecision.requiredSeats).toBe(2);
+    expect(optionalGetterDecision.classifierErrors).toEqual(["timeout"]);
+
     const appendedDecision = makeDecision();
     const appendedErrors = ["invalid_path"];
     Object.defineProperty(appendedErrors, "0", {
@@ -700,10 +713,9 @@ describe("approvals reporter & outbound guards (PR 5B-2)", () => {
       },
     });
     appendedDecision.deterministicErrors = appendedErrors as string[];
-    expect(computeApprovalSignals("enforce", appendedDecision)).toMatchObject({
-      statusState: "failure",
-      reviewEvent: "COMMENT",
-    });
+    expect(() => computeApprovalSignals("enforce", appendedDecision)).toThrow(
+      /accessor property "0"/u,
+    );
 
     const originalErrors = ["invalid_path"];
     const clearingDecision = makeDecision({ deterministicErrors: originalErrors });
@@ -713,10 +725,10 @@ describe("approvals reporter & outbound guards (PR 5B-2)", () => {
         return 0;
       },
     });
-    expect(computeApprovalSignals("enforce", clearingDecision)).toMatchObject({
-      statusState: "failure",
-      reviewEvent: "COMMENT",
-    });
+    expect(() => computeApprovalSignals("enforce", clearingDecision)).toThrow(
+      /accessor property "requiredSeats"/u,
+    );
+    expect(originalErrors).toEqual(["invalid_path"]);
 
     const reorderedDecision = makeDecision({ verdict: "request_changes", requiredSeats: 2 });
     const reorderedRuleIds = ["docs-only"];
@@ -729,24 +741,19 @@ describe("approvals reporter & outbound guards (PR 5B-2)", () => {
       },
     });
     reorderedDecision.matchedRuleIds = reorderedRuleIds;
-    const reorderedResult = await reportApprovalDecision({
-      repo: "acme/demo",
-      prNumber: 42,
-      root: "/tmp/wt",
-      effectiveMode: "enforce",
-      decision: reorderedDecision,
-      botClient,
-      scanOutboundForLocalSecrets,
-    });
-    expect(reorderedResult).toMatchObject({
-      statusState: "failure",
-      reviewEvent: "REQUEST_CHANGES",
-    });
-    expect(statusSpy).toHaveBeenLastCalledWith("acme/demo", HEAD_SHA, {
-      state: "failure",
-      context: "ship/approvals",
-      description: "Approvals requested changes (seats=2)",
-    });
+    await expect(
+      reportApprovalDecision({
+        repo: "acme/demo",
+        prNumber: 42,
+        root: "/tmp/wt",
+        effectiveMode: "enforce",
+        decision: reorderedDecision,
+        botClient,
+        scanOutboundForLocalSecrets,
+      }),
+    ).rejects.toThrow(/accessor property "0"/u);
+    expect(reorderedDecision.headSha).toBe(HEAD_SHA);
+    expect(reorderedDecision.verdict).toBe("request_changes");
 
     for (const field of ["deterministicErrors", "erroredRuleIds"] as const) {
       const decision = makeDecision({ verdict: "request_changes", requiredSeats: 2 });
@@ -760,24 +767,20 @@ describe("approvals reporter & outbound guards (PR 5B-2)", () => {
         },
       });
       decision[field] = values;
-      const result = await reportApprovalDecision({
-        repo: "acme/demo",
-        prNumber: 42,
-        root: "/tmp/wt",
-        effectiveMode: "enforce",
-        decision,
-        botClient,
-        scanOutboundForLocalSecrets,
-      });
-      expect(result).toMatchObject({ statusState: "failure", reviewEvent: "REQUEST_CHANGES" });
-      expect(statusSpy).toHaveBeenLastCalledWith("acme/demo", HEAD_SHA, {
-        state: "failure",
-        context: "ship/approvals",
-        description:
-          field === "deterministicErrors"
-            ? "Approvals fail-closed: deterministic error (1)"
-            : "Approvals fail-closed: rule evaluation error",
-      });
+      await expect(
+        reportApprovalDecision({
+          repo: "acme/demo",
+          prNumber: 42,
+          root: "/tmp/wt",
+          effectiveMode: "enforce",
+          decision,
+          botClient,
+          scanOutboundForLocalSecrets,
+        }),
+      ).rejects.toThrow(/accessor property "0"/u);
+      expect(decision.headSha).toBe(HEAD_SHA);
+      expect(decision.policySha).toBe(POLICY_SHA);
+      expect(decision.verdict).toBe("request_changes");
     }
 
     const contextOrderDecision = makeDecision({ deterministicErrors: ["invalid_path"] });
@@ -787,20 +790,18 @@ describe("approvals reporter & outbound guards (PR 5B-2)", () => {
         return HEAD_SHA;
       },
     });
-    await reportApprovalDecision({
-      repo: "acme/demo",
-      prNumber: 42,
-      root: "/tmp/wt",
-      effectiveMode: "enforce",
-      decision: contextOrderDecision,
-      botClient,
-      scanOutboundForLocalSecrets,
-    });
-    expect(statusSpy).toHaveBeenLastCalledWith("acme/demo", HEAD_SHA, {
-      state: "failure",
-      context: "ship/approvals",
-      description: "Approvals fail-closed: deterministic error (1)",
-    });
+    await expect(
+      reportApprovalDecision({
+        repo: "acme/demo",
+        prNumber: 42,
+        root: "/tmp/wt",
+        effectiveMode: "enforce",
+        decision: contextOrderDecision,
+        botClient,
+        scanOutboundForLocalSecrets,
+      }),
+    ).rejects.toThrow(/accessor property "headSha"/u);
+    expect(contextOrderDecision.statusContext).toBe("ship/approvals");
 
     const signalOnlyDecision = makeDecision({ deterministicErrors: ["invalid_path"] });
     for (const field of ["headSha", "policySha"] as const) {
@@ -838,16 +839,17 @@ describe("approvals reporter & outbound guards (PR 5B-2)", () => {
         return "ship/approvals";
       },
     });
-    const contextResult = await reportApprovalDecision({
-      repo: "acme/demo",
-      prNumber: 42,
-      root: "/tmp/wt",
-      effectiveMode: "enforce",
-      decision: contextDecision,
-      botClient,
-      scanOutboundForLocalSecrets,
-    });
-    expect(contextReads).toBe(1);
-    expect(contextResult).toMatchObject({ statusState: "failure", reviewEvent: "COMMENT" });
+    await expect(
+      reportApprovalDecision({
+        repo: "acme/demo",
+        prNumber: 42,
+        root: "/tmp/wt",
+        effectiveMode: "enforce",
+        decision: contextDecision,
+        botClient,
+        scanOutboundForLocalSecrets,
+      }),
+    ).rejects.toThrow(/accessor property "statusContext"/u);
+    expect(contextReads).toBe(0);
   });
 });
