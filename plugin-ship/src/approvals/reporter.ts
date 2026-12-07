@@ -150,16 +150,17 @@ function formatRuleBoundedDescription(
 
 function validateDecisionCore(decision: ApprovalDecisionForReport): void {
   if (!VALID_VERDICTS.has(decision.verdict)) {
-    throw new Error(`Invalid approval decision verdict "${String(decision.verdict)}".`);
+    throw new Error("Invalid approval decision verdict.");
   }
   if (
     typeof decision.requiredSeats !== "number" ||
     !Number.isSafeInteger(decision.requiredSeats) ||
     decision.requiredSeats < 0
   ) {
-    throw new Error(
-      `Invalid approval requiredSeats "${String(decision.requiredSeats)}": expected non-negative safe integer.`,
-    );
+    throw new Error("Invalid approval requiredSeats: expected non-negative safe integer.");
+  }
+  if (typeof decision.usedFallbackDefault !== "boolean") {
+    throw new Error("Invalid approval usedFallbackDefault: expected boolean.");
   }
   if (!Array.isArray(decision.matchedRuleIds)) {
     throw new Error("Invalid approval matchedRuleIds: expected array.");
@@ -228,8 +229,13 @@ function readDataProperty<T>(value: object, key: PropertyKey): T | undefined {
   if (types.isProxy(value)) {
     throw new Error("Approval decision Proxy inputs are not allowed.");
   }
-  const descriptor = Object.getOwnPropertyDescriptor(value, key);
-  if (descriptor === undefined) return undefined;
+  if (!Object.hasOwn(value, key)) {
+    if (key in value) {
+      throw new Error(`Approval decision inherited property "${String(key)}" is not allowed.`);
+    }
+    return undefined;
+  }
+  const descriptor = Object.getOwnPropertyDescriptor(value, key)!;
   if (!("value" in descriptor)) {
     throw new Error(`Approval decision accessor property "${String(key)}" is not allowed.`);
   }
@@ -241,7 +247,15 @@ function copyArrayByIndex<T>(value: readonly T[]): readonly T[] {
   const length = readDataProperty<number>(value, "length")!;
   const copy = new Array<T>(length);
   for (let i = 0; i < length; i += 1) {
-    copy[i] = readDataProperty<T>(value, i)!;
+    if (!Object.hasOwn(value, i)) {
+      throw new Error("Approval decision sparse arrays are not allowed.");
+    }
+    Object.defineProperty(copy, i, {
+      value: readDataProperty<T>(value, i),
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
   }
   return copy;
 }
@@ -268,7 +282,7 @@ function snapshotDecisionForReport(
   const erroredRuleIds =
     rawErroredRuleIds === undefined ? undefined : copyArrayByIndex(rawErroredRuleIds);
   const requiredSeats = readDataProperty<number>(rawDecision, "requiredSeats")!;
-  const usedFallbackDefault = Boolean(readDataProperty(rawDecision, "usedFallbackDefault"));
+  const usedFallbackDefault = readDataProperty<boolean>(rawDecision, "usedFallbackDefault")!;
   const matchedRuleIds = copyArrayByIndex(
     readDataProperty<readonly string[]>(rawDecision, "matchedRuleIds")!,
   );
@@ -284,8 +298,8 @@ function snapshotDecisionForReport(
     usedFallbackDefault,
     matchedRuleIds,
     classifierErrors,
-    ...(deterministicErrors !== undefined ? { deterministicErrors } : {}),
-    ...(erroredRuleIds !== undefined ? { erroredRuleIds } : {}),
+    deterministicErrors,
+    erroredRuleIds,
   };
 }
 

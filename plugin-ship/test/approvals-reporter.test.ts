@@ -852,4 +852,55 @@ describe("approvals reporter & outbound guards (PR 5B-2)", () => {
     ).rejects.toThrow(/accessor property "statusContext"/u);
     expect(contextReads).toBe(0);
   });
+
+  it("rejects inherited, sparse, coercive, and setter-backed decision inputs", () => {
+    const coerciveVerdict = makeDecision({ verdict: {} as never });
+    expect(() => computeApprovalSignals("enforce", coerciveVerdict)).toThrow(
+      /^Invalid approval decision verdict\.$/u,
+    );
+    const coerciveSeats = makeDecision({ requiredSeats: {} as never });
+    expect(() => computeApprovalSignals("enforce", coerciveSeats)).toThrow(
+      /^Invalid approval requiredSeats: expected non-negative safe integer\.$/u,
+    );
+    const missingFallback = makeDecision();
+    delete (missingFallback as Partial<ApprovalDecisionForReport>).usedFallbackDefault;
+    expect(() => computeApprovalSignals("enforce", missingFallback)).toThrow(
+      /usedFallbackDefault/u,
+    );
+
+    let inheritedReads = 0;
+    const prototype = {
+      get erroredRuleIds() {
+        inheritedReads += 1;
+        return ["r1"];
+      },
+    };
+    const inherited = Object.assign(Object.create(prototype), makeDecision()) as ApprovalDecisionForReport;
+    expect(() => computeApprovalSignals("enforce", inherited)).toThrow(
+      /inherited property "erroredRuleIds"/u,
+    );
+    expect(inheritedReads).toBe(0);
+
+    const sparse = makeDecision({ deterministicErrors: new Array<string>(1) });
+    expect(() => computeApprovalSignals("enforce", sparse)).toThrow(/sparse arrays/u);
+
+    const previous = Object.getOwnPropertyDescriptor(Array.prototype, "0");
+    Object.defineProperty(Array.prototype, "0", {
+      configurable: true,
+      set() {
+        throw new Error("inherited numeric setter invoked");
+      },
+    });
+    try {
+      expect(
+        computeApprovalSignals("enforce", makeDecision({ deterministicErrors: ["invalid_path"] })),
+      ).toMatchObject({ statusState: "failure", reviewEvent: "COMMENT" });
+    } finally {
+      if (previous) {
+        Object.defineProperty(Array.prototype, "0", previous);
+      } else {
+        delete (Array.prototype as unknown as Record<string, unknown>)["0"];
+      }
+    }
+  });
 });
