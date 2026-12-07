@@ -893,9 +893,15 @@ describe("approvals reporter & outbound guards (PR 5B-2)", () => {
     );
     const proxyInherited = Object.assign(
       Object.create(proxyPrototype),
-      makeDecision(),
+      makeDecision({ deterministicErrors: ["invalid_path"], erroredRuleIds: ["r1"] }),
     ) as ApprovalDecisionForReport;
     expect(() => computeApprovalSignals("enforce", proxyInherited)).toThrow(/Proxy inputs/u);
+    expect(proxyHasTraps).toBe(0);
+
+    const proxyArray = ["invalid_path"];
+    Object.setPrototypeOf(proxyArray, proxyPrototype);
+    const proxyArrayDecision = makeDecision({ deterministicErrors: proxyArray });
+    expect(() => computeApprovalSignals("enforce", proxyArrayDecision)).toThrow(/Proxy inputs/u);
     expect(proxyHasTraps).toBe(0);
 
     const sparse = makeDecision({ deterministicErrors: new Array<string>(1) });
@@ -966,5 +972,43 @@ describe("approvals reporter & outbound guards (PR 5B-2)", () => {
         delete (Array.prototype as unknown as Record<string, unknown>)[key];
       }
     }
+
+    let modeCoercions = 0;
+    const invalidMode = {
+      toString() {
+        modeCoercions += 1;
+        return "arbitrary";
+      },
+    } as never;
+    expect(() => computeApprovalSignals(invalidMode, makeDecision())).toThrow(
+      /^Invalid non-off approvals mode\.$/u,
+    );
+    expect(() => formatApprovalReviewBody(invalidMode, makeDecision())).toThrow(
+      /^Invalid approvals mode\.$/u,
+    );
+    await expect(
+      reportApprovalDecision({
+        repo: "acme/demo",
+        prNumber: 42,
+        root: "/tmp/wt",
+        effectiveMode: invalidMode,
+        decision: makeDecision(),
+        botClient: null,
+        scanOutboundForLocalSecrets: async () => ({ ok: true, matchedSource: null }),
+      }),
+    ).rejects.toThrow(/^Invalid approvals mode\.$/u);
+    expect(modeCoercions).toBe(0);
+
+    const inheritedInput = Object.assign(Object.create({ decision: makeDecision() }), {
+      repo: "acme/demo",
+      prNumber: 42,
+      root: "/tmp/wt",
+      effectiveMode: "enforce",
+      botClient: null,
+      scanOutboundForLocalSecrets: async () => ({ ok: true, matchedSource: null }),
+    });
+    await expect(reportApprovalDecision(inheritedInput)).rejects.toThrow(
+      /inherited property "decision"/u,
+    );
   });
 });

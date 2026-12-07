@@ -235,22 +235,24 @@ function validateStatusField(name: string, value: unknown): string | null {
 }
 
 function readDataProperty<T>(value: object, key: PropertyKey): T | undefined {
-  let current: object | null = value;
-  while (current !== null) {
+  for (let current: object | null = value; current !== null; current = Object.getPrototypeOf(current)) {
     if (types.isProxy(current)) {
       throw new Error("Approval decision Proxy inputs are not allowed.");
     }
-    if (Object.hasOwn(current, key)) {
-      if (current !== value) {
-        throw new Error(`Approval decision inherited property "${String(key)}" is not allowed.`);
-      }
-      const descriptor = Object.getOwnPropertyDescriptor(current, key)!;
-      if (!Object.hasOwn(descriptor, "value")) {
-        throw new Error(`Approval decision accessor property "${String(key)}" is not allowed.`);
-      }
-      return descriptor.value as T;
+  }
+
+  const descriptor = Object.getOwnPropertyDescriptor(value, key);
+  if (descriptor !== undefined) {
+    if (!Object.hasOwn(descriptor, "value")) {
+      throw new Error(`Approval decision accessor property "${String(key)}" is not allowed.`);
     }
-    current = Object.getPrototypeOf(current) as object | null;
+    return descriptor.value as T;
+  }
+
+  for (let current = Object.getPrototypeOf(value) as object | null; current !== null; current = Object.getPrototypeOf(current)) {
+    if (Object.hasOwn(current, key)) {
+      throw new Error(`Approval decision inherited property "${String(key)}" is not allowed.`);
+    }
   }
   return undefined;
 }
@@ -321,7 +323,7 @@ function snapshotDecisionForReport(
  */
 export function formatApprovalReviewBody(mode: ApprovalsMode, decision: ApprovalDecisionForReport): string {
   if (!VALID_MODES.has(mode)) {
-    throw new Error(`Invalid approvals mode "${String(mode)}".`);
+    throw new Error("Invalid approvals mode.");
   }
   decision = snapshotDecisionForReport(decision, {
     headSha: true,
@@ -390,7 +392,7 @@ export function computeApprovalSignals(
   reviewEvent: ReviewEvent;
 } {
   if (mode !== "observe" && mode !== "enforce") {
-    throw new Error(`Invalid non-off approvals mode "${String(mode)}".`);
+    throw new Error("Invalid non-off approvals mode.");
   }
   decision = snapshotDecisionForReport(decision, {
     headSha: false,
@@ -471,7 +473,7 @@ export async function reportApprovalDecision(input: {
 }): Promise<ApprovalReportResult> {
   const { repo, prNumber, root, effectiveMode, botClient, scanOutboundForLocalSecrets } = input;
   if (!VALID_MODES.has(effectiveMode)) {
-    throw new Error(`Invalid approvals mode "${String(effectiveMode)}".`);
+    throw new Error("Invalid approvals mode.");
   }
 
   if (effectiveMode === "off") {
@@ -488,7 +490,7 @@ export async function reportApprovalDecision(input: {
     };
   }
 
-  const rawDecision = input.decision;
+  const rawDecision = readDataProperty<ApprovalDecisionForReport>(input, "decision");
   if (!rawDecision || typeof rawDecision !== "object") {
     throw new Error("Invalid approval decision: expected object.");
   }
