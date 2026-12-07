@@ -106,6 +106,15 @@ export function classifyDeterministicErrorCode(raw: string): DeterministicErrorC
   return "deterministic_error";
 }
 
+function ownDataDescriptor(value: unknown): PropertyDescriptor {
+  return Object.assign(Object.create(null) as PropertyDescriptor, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
 function formatRuleBoundedDescription(
   prefix: string,
   ruleIds: readonly string[],
@@ -131,7 +140,7 @@ function formatRuleBoundedDescription(
     const moreSuffix = remaining > 0 ? `,+${remaining}` : "";
     const sepLen = chosen.length > 0 ? 1 : 0;
     if (used + sepLen + id.length + moreSuffix.length <= budget) {
-      chosen.push(id);
+      Object.defineProperty(chosen, chosen.length, ownDataDescriptor(id));
       used += sepLen + id.length;
     } else {
       break;
@@ -236,7 +245,7 @@ function readDataProperty<T>(value: object, key: PropertyKey): T | undefined {
         throw new Error(`Approval decision inherited property "${String(key)}" is not allowed.`);
       }
       const descriptor = Object.getOwnPropertyDescriptor(current, key)!;
-      if (!("value" in descriptor)) {
+      if (!Object.hasOwn(descriptor, "value")) {
         throw new Error(`Approval decision accessor property "${String(key)}" is not allowed.`);
       }
       return descriptor.value as T;
@@ -254,23 +263,13 @@ function copyArrayByIndex<T>(value: readonly T[]): readonly T[] {
     if (!Object.hasOwn(value, i)) {
       throw new Error("Approval decision sparse arrays are not allowed.");
     }
-    Object.defineProperty(copy, i, {
-      value: readDataProperty<T>(value, i),
-      writable: true,
-      enumerable: true,
-      configurable: true,
-    });
+    Object.defineProperty(copy, i, ownDataDescriptor(readDataProperty<T>(value, i)));
   }
   return copy;
 }
 
 function appendReviewLine(lines: string[], value: string): void {
-  Object.defineProperty(lines, lines.length, {
-    value,
-    writable: true,
-    enumerable: true,
-    configurable: true,
-  });
+  Object.defineProperty(lines, lines.length, ownDataDescriptor(value));
 }
 
 function snapshotDecisionForReport(

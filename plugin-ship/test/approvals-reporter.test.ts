@@ -853,7 +853,7 @@ describe("approvals reporter & outbound guards (PR 5B-2)", () => {
     expect(contextReads).toBe(0);
   });
 
-  it("rejects inherited, sparse, coercive, and setter-backed decision inputs", () => {
+  it("rejects inherited, sparse, coercive, and setter-backed decision inputs", async () => {
     const coerciveVerdict = makeDecision({ verdict: {} as never });
     expect(() => computeApprovalSignals("enforce", coerciveVerdict)).toThrow(
       /^Invalid approval decision verdict\.$/u,
@@ -901,6 +901,33 @@ describe("approvals reporter & outbound guards (PR 5B-2)", () => {
     const sparse = makeDecision({ deterministicErrors: new Array<string>(1) });
     expect(() => computeApprovalSignals("enforce", sparse)).toThrow(/sparse arrays/u);
 
+    const accessorDecision = makeDecision();
+    Object.defineProperty(accessorDecision, "deterministicErrors", {
+      get() {
+        return ["invalid_path"];
+      },
+    });
+    let inheritedValueReads = 0;
+    Object.defineProperty(Object.prototype, "value", {
+      configurable: true,
+      get() {
+        inheritedValueReads += 1;
+        return true;
+      },
+    });
+    let inheritedValueError: unknown;
+    try {
+      computeApprovalSignals("enforce", accessorDecision);
+    } catch (error) {
+      inheritedValueError = error;
+    } finally {
+      delete (Object.prototype as unknown as Record<string, unknown>)["value"];
+    }
+    expect(inheritedValueError).toEqual(
+      new Error('Approval decision accessor property "deterministicErrors" is not allowed.'),
+    );
+    expect(inheritedValueReads).toBe(0);
+
     for (const key of ["0", "3"]) {
       Object.defineProperty(Array.prototype, key, {
         configurable: true,
@@ -918,6 +945,22 @@ describe("approvals reporter & outbound guards (PR 5B-2)", () => {
       expect(formatApprovalReviewBody("enforce", decision)).toContain(
         "Deterministic failures (1): invalid_path",
       );
+
+      const observed = await reportApprovalDecision({
+        repo: "acme/demo",
+        prNumber: 42,
+        root: "/tmp/wt",
+        effectiveMode: "observe",
+        decision: makeDecision({
+          matchedRuleIds: ["a".repeat(64), "b".repeat(64), "c".repeat(64)],
+        }),
+        botClient: {
+          postCommitStatus: async () => ({ id: 1, state: "success" }),
+          submitReview: async () => ({ id: 2, state: "COMMENTED" }),
+        },
+        scanOutboundForLocalSecrets: async () => ({ ok: true, matchedSource: null }),
+      });
+      expect(observed).toMatchObject({ statusPosted: true, reviewPosted: true });
     } finally {
       for (const key of ["0", "3"]) {
         delete (Array.prototype as unknown as Record<string, unknown>)[key];
