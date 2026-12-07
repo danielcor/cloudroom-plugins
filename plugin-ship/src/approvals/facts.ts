@@ -339,6 +339,14 @@ export function buildApprovalFacts(
   };
 }
 
+export const DETERMINISTIC_ERROR_CODES = Object.freeze([
+  "glob_budget_exceeded",
+  "invalid_path",
+  "deterministic_error",
+] as const);
+
+export type DeterministicErrorCode = (typeof DETERMINISTIC_ERROR_CODES)[number];
+
 function formatPathLabel(file: string): string {
   return file.length > 0 ? file : "(empty path)";
 }

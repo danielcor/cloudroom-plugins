@@ -1143,4 +1143,36 @@ describe("ApprovalRunStore", () => {
       ).toThrow(/comparisonKey/);
     }
   });
+
+  it("enforces deterministic error contracts at the persistence boundary", () => {
+    const store = new ApprovalRunStore(createDb());
+    const valid = store.insertApprovalRun(
+      makeRunInput({
+        id: "apr_det_valid",
+        verdictJson: JSON.stringify({
+          verdict: "request_changes",
+          requiredSeats: 2,
+          matchedRuleIds: ["path-guard"],
+          classifierErrors: [],
+          deterministicErrors: ["invalid_path"],
+        }),
+      }),
+    );
+    expect(valid.verdictJson).toBe(
+      '{"verdict":"request_changes","requiredSeats":2,"matchedRuleIds":["path-guard"],"classifierErrors":[],"deterministicErrors":["invalid_path"]}',
+    );
+
+    const invalidVerdicts = [
+      { verdict: "approve", deterministicErrors: ["glob_budget_exceeded"] },
+      { verdict: "comment", deterministicErrors: ["arbitrary leaked text"] },
+      { verdict: "comment", deterministicErrors: [" INVALID_PATH "] },
+    ];
+    for (const [index, verdict] of invalidVerdicts.entries()) {
+      expect(() =>
+        store.insertApprovalRun(
+          makeRunInput({ id: `apr_det_invalid_${index}`, verdictJson: JSON.stringify(verdict) }),
+        ),
+      ).toThrow(/Invalid approval run verdictJson/u);
+    }
+  });
 });

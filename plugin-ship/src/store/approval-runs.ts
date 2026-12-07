@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { DETERMINISTIC_ERROR_CODES } from "../approvals/facts.js";
 import { approvalActionSchema } from "../approvals/parser.js";
 import { approvalsModeSchema, type ApprovalsMode } from "../contract.js";
 import { normalizeRepoSlug } from "../db.js";
@@ -17,11 +18,13 @@ const MAX_LIST_LIMIT = 200;
 const MAX_JSON_DEPTH = 8;
 
 const RESERVED_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const DETERMINISTIC_ERROR_CODE_SET = new Set<string>(DETERMINISTIC_ERROR_CODES);
 const ALLOWED_VERDICT_KEYS = new Set([
   "verdict",
   "requiredSeats",
   "matchedRuleIds",
   "classifierErrors",
+  "deterministicErrors",
 ]);
 const REQUIRED_CACHE_ENTRY_KEYS = new Set([
   "name",
@@ -392,9 +395,7 @@ function parseStrictVerdictJson(raw: unknown): string | null {
   if (parsed.matchedRuleIds !== undefined) {
     if (!Array.isArray(parsed.matchedRuleIds)) return null;
     for (const ruleId of parsed.matchedRuleIds) {
-      if (!isValidTrimmedText(ruleId, MAX_RULE_OR_KEY_LENGTH)) {
-        return null;
-      }
+      if (!isValidTrimmedText(ruleId, MAX_RULE_OR_KEY_LENGTH)) return null;
     }
     matchedRuleIds = [...parsed.matchedRuleIds];
   }
@@ -414,8 +415,21 @@ function parseStrictVerdictJson(raw: unknown): string | null {
     classifierErrors = [...parsed.classifierErrors];
   }
 
-  // Fail-closed invariant: persisted verdict JSON must never approve alongside classifier errors.
-  if (classifierErrors !== undefined && classifierErrors.length > 0 && verdictResult.data === "approve") {
+  let deterministicErrors: string[] | undefined;
+  if (parsed.deterministicErrors !== undefined) {
+    if (!Array.isArray(parsed.deterministicErrors)) return null;
+    for (const err of parsed.deterministicErrors) {
+      if (typeof err !== "string" || !DETERMINISTIC_ERROR_CODE_SET.has(err)) {
+        return null;
+      }
+    }
+    deterministicErrors = [...parsed.deterministicErrors];
+  }
+
+  if (
+    verdictResult.data === "approve" &&
+    ((classifierErrors?.length ?? 0) > 0 || (deterministicErrors?.length ?? 0) > 0)
+  ) {
     return null;
   }
 
@@ -429,6 +443,9 @@ function parseStrictVerdictJson(raw: unknown): string | null {
   }
   if (classifierErrors !== undefined) {
     canonical.classifierErrors = classifierErrors;
+  }
+  if (deterministicErrors !== undefined) {
+    canonical.deterministicErrors = deterministicErrors;
   }
   return JSON.stringify(canonical);
 }
