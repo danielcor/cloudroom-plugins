@@ -1221,7 +1221,18 @@ describe("approvals/classifiers: untrusted data validation, secrets, TOCTOU, and
       process.off("unhandledRejection", onUnhandled);
     }
 
-    // 3. Malformed preloaded diffs and PR metadata fail identically across cold, warm run_cache, and warm SQLite store_cache.
+    // 3. Malformed preloaded diffs and PR metadata (including reserved own keys) fail identically across cold, warm run_cache, and warm SQLite store_cache.
+    const withReservedOwnKey = <T extends Record<string, unknown>>(base: T, key: string): T => {
+      const copy = { ...base };
+      Object.defineProperty(copy, key, { value: "reserved", enumerable: true, configurable: true });
+      return copy;
+    };
+    const baseValidFile: ClassifierPromptFileInput = {
+      path: "README.md",
+      changeType: "modified",
+      oldContent: "# Title\n",
+      newContent: "# Updated Title\n",
+    };
     const malformedFilesCases: ClassifierPromptFileInput[][] = [
       [{ path: "a.ts", changeType: "added", oldContent: "unexpected", newContent: "ok" }],
       [{ path: "a.ts", changeType: "added", previousPath: "old.ts", oldContent: null, newContent: "ok" }],
@@ -1229,6 +1240,9 @@ describe("approvals/classifiers: untrusted data validation, secrets, TOCTOU, and
       [{ path: "a.ts", changeType: "deleted", previousPath: "old.ts", oldContent: "ok", newContent: null }],
       [{ path: "a.ts", changeType: "modified", previousPath: "old.ts", oldContent: "a", newContent: "b" }],
       [{ path: "a.ts", changeType: "renamed", previousPath: "", oldContent: "a", newContent: "b" }],
+      [withReservedOwnKey(baseValidFile as unknown as Record<string, unknown>, "constructor") as unknown as ClassifierPromptFileInput],
+      [withReservedOwnKey(baseValidFile as unknown as Record<string, unknown>, "prototype") as unknown as ClassifierPromptFileInput],
+      [withReservedOwnKey(baseValidFile as unknown as Record<string, unknown>, "__proto__") as unknown as ClassifierPromptFileInput],
     ];
     for (const badFiles of malformedFilesCases) {
       for (const cacheVariant of [
@@ -1246,6 +1260,30 @@ describe("approvals/classifiers: untrusted data validation, secrets, TOCTOU, and
           }),
         );
         expect(res).toMatchObject({ ok: false, errorCode: "classifier_error" });
+      }
+    }
+    const reservedChangedPr = makePr({
+      changedFiles: [
+        withReservedOwnKey(
+          { path: "README.md", additions: 4, deletions: 1 },
+          "constructor",
+        ) as unknown as ClassifierPromptPrInfo["changedFiles"][number],
+      ],
+    });
+    for (const reservedInput of [
+      { pr: withReservedOwnKey(pr as unknown as Record<string, unknown>, "constructor") as unknown as ClassifierPromptPrInfo },
+      { pr: reservedChangedPr },
+      { pr, classifier: withReservedOwnKey(makeClassifier() as unknown as Record<string, unknown>, "constructor") as unknown as LoadedClassifier },
+    ]) {
+      for (const cacheVariant of [
+        { runCache: warmRunCache, store },
+        { runCache: makeRunCache(), store },
+      ]) {
+        expect(
+          await runClassifierWithCache(
+            makeInput({ loadFiles: loadSpy, executor: execSpy, ...cacheVariant, ...reservedInput }),
+          ),
+        ).toMatchObject({ ok: false, errorCode: "classifier_error" });
       }
     }
     const malformedPrCases: ClassifierPromptPrInfo[] = [

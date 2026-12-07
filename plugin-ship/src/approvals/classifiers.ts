@@ -176,6 +176,9 @@ function assertEnumerableDataProps(target: object, label: string, skipLength: bo
   }
   for (const key of Object.getOwnPropertyNames(target)) {
     if (skipLength && key === "length") continue;
+    if (RESERVED_LABELS.has(key)) {
+      throw new Error(`${label}.${key} reserved key is disallowed.`);
+    }
     const desc = Object.getOwnPropertyDescriptor(target, key);
     if (!desc || !Object.hasOwn(desc, "value") || !desc.enumerable) throw new Error(`${label}.${key} must be an enumerable own data property.`);
   }
@@ -667,6 +670,7 @@ export async function runClassifierWithCache(input: RunClassifierWithCacheInput)
     const maxDiffBytes = input.maxDiffBytes ?? DEFAULT_MAX_CLASSIFIER_DIFF_BYTES;
     if (typeof maxDiffBytes !== "number" || !Number.isSafeInteger(maxDiffBytes) || maxDiffBytes <= 0) throw new Error("maxDiffBytes invalid.");
     const preloadedFiles = input.files === undefined ? null : snapshotPromptFiles(input.files);
+    const preloadedCacheable = preloadedFiles === null ? null : isClassifierEvidenceCompleteForCaching({ changedFiles: pr.changedFiles, files: preloadedFiles });
 
     let classifier: SnapshotClassifierDef | null = null;
     let canonicalPassingOutcome: string | null = null;
@@ -708,7 +712,7 @@ export async function runClassifierWithCache(input: RunClassifierWithCacheInput)
       resolvedFiles = loadStep.value;
     }
 
-    const cacheable = isClassifierEvidenceCompleteForCaching({ changedFiles: pr.changedFiles, files: resolvedFiles });
+    const cacheable = preloadedCacheable !== null ? preloadedCacheable : isClassifierEvidenceCompleteForCaching({ changedFiles: pr.changedFiles, files: resolvedFiles });
     const promptClassifier: ReadonlyClassifierPromptDef = Object.freeze({ name: classifier.name, description: classifier.description, outcomes: classifier.outcomes, prompt: classifier.prompt });
     let prompt: string;
     try {
