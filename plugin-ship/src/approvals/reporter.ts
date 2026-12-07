@@ -233,22 +233,29 @@ function copyArrayByIndex<T>(value: readonly T[]): readonly T[] {
 
 function snapshotDecisionForReport(
   rawDecision: ApprovalDecisionForReport,
+  includeStatusContext = false,
 ): ApprovalDecisionForReport {
+  const headSha = rawDecision.headSha;
+  const policySha = rawDecision.policySha;
+  const statusContext = includeStatusContext ? rawDecision.statusContext : "";
+  const verdict = rawDecision.verdict;
   const rawDeterministicErrors = rawDecision.deterministicErrors;
   const deterministicErrors =
     rawDeterministicErrors === undefined ? undefined : copyArrayByIndex(rawDeterministicErrors);
   const rawErroredRuleIds = rawDecision.erroredRuleIds;
   const erroredRuleIds =
     rawErroredRuleIds === undefined ? undefined : copyArrayByIndex(rawErroredRuleIds);
+  const requiredSeats = rawDecision.requiredSeats;
+  const usedFallbackDefault = Boolean(rawDecision.usedFallbackDefault);
   const matchedRuleIds = copyArrayByIndex(rawDecision.matchedRuleIds);
   const classifierErrors = copyArrayByIndex(rawDecision.classifierErrors);
   return {
-    headSha: rawDecision.headSha,
-    policySha: rawDecision.policySha,
-    statusContext: rawDecision.statusContext,
-    verdict: rawDecision.verdict,
-    requiredSeats: rawDecision.requiredSeats,
-    usedFallbackDefault: Boolean(rawDecision.usedFallbackDefault),
+    headSha,
+    policySha,
+    statusContext,
+    verdict,
+    requiredSeats,
+    usedFallbackDefault,
     matchedRuleIds,
     classifierErrors,
     ...(deterministicErrors !== undefined ? { deterministicErrors } : {}),
@@ -422,7 +429,7 @@ export async function reportApprovalDecision(input: {
     throw new Error("Invalid approval decision: expected object.");
   }
 
-  const snapshot = snapshotDecisionForReport(rawDecision);
+  const snapshot = snapshotDecisionForReport(rawDecision, true);
   const statusContext = snapshot.statusContext;
 
   const headSha = parseGitOid(snapshot.headSha, "headSha");

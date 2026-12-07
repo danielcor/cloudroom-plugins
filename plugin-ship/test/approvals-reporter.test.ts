@@ -718,6 +718,50 @@ describe("approvals reporter & outbound guards (PR 5B-2)", () => {
       reviewEvent: "COMMENT",
     });
 
+    const reorderedDecision = makeDecision({ verdict: "request_changes", requiredSeats: 2 });
+    const reorderedRuleIds = ["docs-only"];
+    Object.defineProperty(reorderedRuleIds, "0", {
+      get() {
+        reorderedDecision.headSha = "c".repeat(40);
+        reorderedDecision.verdict = "approve";
+        reorderedDecision.requiredSeats = 0;
+        return "docs-only";
+      },
+    });
+    reorderedDecision.matchedRuleIds = reorderedRuleIds;
+    const reorderedResult = await reportApprovalDecision({
+      repo: "acme/demo",
+      prNumber: 42,
+      root: "/tmp/wt",
+      effectiveMode: "enforce",
+      decision: reorderedDecision,
+      botClient,
+      scanOutboundForLocalSecrets,
+    });
+    expect(reorderedResult).toMatchObject({
+      statusState: "failure",
+      reviewEvent: "REQUEST_CHANGES",
+    });
+    expect(statusSpy).toHaveBeenLastCalledWith("acme/demo", HEAD_SHA, {
+      state: "failure",
+      context: "ship/approvals",
+      description: "Approvals requested changes (seats=2)",
+    });
+
+    const unusedContextDecision = makeDecision({ deterministicErrors: ["invalid_path"] });
+    Object.defineProperty(unusedContextDecision, "statusContext", {
+      get() {
+        throw new Error("standalone helpers must not read statusContext");
+      },
+    });
+    expect(computeApprovalSignals("enforce", unusedContextDecision)).toMatchObject({
+      statusState: "failure",
+      reviewEvent: "COMMENT",
+    });
+    expect(formatApprovalReviewBody("enforce", unusedContextDecision)).toContain(
+      "Deterministic failures (1): invalid_path",
+    );
+
     let contextReads = 0;
     const contextDecision = makeDecision({ deterministicErrors: ["invalid_path"] });
     Object.defineProperty(contextDecision, "statusContext", {
