@@ -1187,7 +1187,7 @@ export function parseClassifierReply(
   return Object.freeze({
     ok: true,
     outcome: matched,
-    reason: truncateByCodePoints(trimmedReason, MAX_CLASSIFIER_REASON_CHARS),
+    reason: trimAsciiSpaces(truncateByCodePoints(trimmedReason, MAX_CLASSIFIER_REASON_CHARS)),
   });
 }
 

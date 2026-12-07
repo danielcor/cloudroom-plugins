@@ -25,6 +25,7 @@ import {
 } from "../src/approvals/classifier-cache.js";
 import {
   DEFAULT_MAX_CLASSIFIER_DIFF_BYTES,
+  parseClassifierReply,
   type ClassifierPromptFileInput,
   type ClassifierPromptPrInfo,
 } from "../src/approvals/classifier-protocol.js";
@@ -402,7 +403,12 @@ describe("classifier-cache: ClassifierRunCache & ApprovalRunStore round-trip", (
       evaluatedAt: 300,
     });
 
-    // Unfiltered serialization with same classifierSha under two comparisonKeys keeps newest write per SHA.
+    // Requiring a comparisonKey prevents mixing or silently dropping distinct comparisons on serialization (S7).
+    expect(() => cache.toCacheJson(undefined as unknown as string)).toThrow(/comparisonKey/i);
+    expect(() =>
+      serializeClassifierRunCacheJson(cache, undefined as unknown as string),
+    ).toThrow(/comparisonKey/i);
+
     setClassifierRunCacheEntry(
       cache,
       makeValidEntry({
@@ -413,10 +419,12 @@ describe("classifier-cache: ClassifierRunCache & ApprovalRunStore round-trip", (
         evaluatedAt: 400,
       }),
     );
-    const mergedJson = cache.toCacheJson();
-    const parsedMerged = JSON.parse(mergedJson) as Record<string, PinnedCachedClassifierEntry>;
-    expect(Object.keys(parsedMerged).sort()).toEqual([CLS_SHA_A, CLS_SHA_B].sort());
-    expect(parsedMerged[CLS_SHA_A]?.comparisonKey).toBe(COMP_KEY_B);
+    const sliceA = JSON.parse(cache.toCacheJson(compKey)) as Record<string, PinnedCachedClassifierEntry>;
+    const sliceB = JSON.parse(cache.toCacheJson(COMP_KEY_B)) as Record<string, PinnedCachedClassifierEntry>;
+    expect(Object.keys(sliceA)).toEqual([CLS_SHA_A]);
+    expect(sliceA[CLS_SHA_A]?.comparisonKey).toBe(compKey);
+    expect(Object.keys(sliceB).sort()).toEqual([CLS_SHA_A, CLS_SHA_B].sort());
+    expect(sliceB[CLS_SHA_A]?.comparisonKey).toBe(COMP_KEY_B);
   });
 
   it("blocks subclassing, Proxies, forged objects, and invalid cache entries", () => {
@@ -495,6 +503,19 @@ describe("classifier-cache: validateCachedEntryForClassifier & reason checks", (
     expect(
       validateCachedEntryForClassifier(makeValidEntry({ outcome: "maybe" }), opts),
     ).toBeNull();
+    // Reject Unicode case-folding lookalikes that the ASCII live reply parser rejects (S5)
+    expect(
+      validateCachedEntryForClassifier(makeValidEntry({ outcome: "o\u212A" }), {
+        ...opts,
+        outcomes: ["ok", "fail"],
+      }),
+    ).toBeNull();
+    expect(
+      validateCachedEntryForClassifier(makeValidEntry({ outcome: "pa\u017F\u017F" }), {
+        ...opts,
+        outcomes: ["pass", "fail"],
+      }),
+    ).toBeNull();
     expect(
       validateCachedEntryForClassifier(
         new Proxy(makeValidEntry(), {}),
@@ -525,6 +546,24 @@ describe("classifier-cache: validateCachedEntryForClassifier & reason checks", (
 
     expect(containsUnsafeReasonSecret("normal reason")).toBe(false);
     expect(containsUnsafeReasonSecret("secret ghp_" + "B".repeat(36))).toBe(true);
+
+    // Cross-module S6 check: live replies truncated at an ASCII space trim cleanly and cache without error
+    const parsedReply = parseClassifierReply(
+      `VERDICT: yes\nREASON: ${"a".repeat(239)} overflow`,
+      ["yes", "no"],
+    );
+    expect(parsedReply.ok).toBe(true);
+    if (parsedReply.ok) {
+      expect(isSafeClassifierReason(parsedReply.reason)).toBe(true);
+      const cache = new ClassifierRunCache({
+        repo: "acme/repo",
+        prNumber: 7,
+        headSha: HEAD_SHA,
+        baseSha: BASE_SHA,
+      });
+      setClassifierRunCacheEntry(cache, makeValidEntry({ reason: parsedReply.reason }));
+      expect(getClassifierRunCacheEntry(cache, CLS_SHA_A, COMP_KEY_A)?.reason).toBe("a".repeat(239));
+    }
   });
 });
 
@@ -631,6 +670,20 @@ describe("classifier-cache: isClassifierEvidenceCompleteForCaching", () => {
       }),
     ).toBe(false);
 
+    // Reversed fetched file order breaks comparison-key order parity under diff truncation (S1)
+    expect(
+      isClassifierEvidenceCompleteForCaching({
+        changedFiles: [
+          { path: "a.ts", additions: 1, deletions: 0 },
+          { path: "b.ts", additions: 1, deletions: 0 },
+        ],
+        files: [
+          { path: "b.ts", changeType: "added", oldContent: null, newContent: "b" },
+          { path: "a.ts", changeType: "added", oldContent: null, newContent: "a" },
+        ],
+      }),
+    ).toBe(false);
+
     // Case-colliding sibling in changedFiles where only one was fetched
     expect(
       isClassifierEvidenceCompleteForCaching({
@@ -642,11 +695,67 @@ describe("classifier-cache: isClassifierEvidenceCompleteForCaching", () => {
       }),
     ).toBe(false);
 
-    // Unique normalized match succeeds when unambiguous
+    // Case-only path substitute must not satisfy distinct Git path (S2)
     expect(
       isClassifierEvidenceCompleteForCaching({
         changedFiles: [{ path: "README.md", additions: 1, deletions: 0 }],
         files: [{ path: "readme.md", changeType: "modified", oldContent: "a", newContent: "b" }],
+      }),
+    ).toBe(false);
+
+    // Secret-file exemption must not mask conflicting rename metadata (S3)
+    expect(
+      isClassifierEvidenceCompleteForCaching({
+        changedFiles: [{ path: "new.md", previousPath: "old.md", additions: 1, deletions: 1 }],
+        files: [
+          {
+            path: "new.md",
+            changeType: "renamed",
+            previousPath: ".env",
+            oldContent: null,
+            newContent: null,
+          },
+        ],
+      }),
+    ).toBe(false);
+    expect(
+      isClassifierEvidenceCompleteForCaching({
+        changedFiles: [{ path: "new.md", previousPath: ".env", additions: 1, deletions: 1 }],
+        files: [
+          {
+            path: "new.md",
+            changeType: "renamed",
+            previousPath: null,
+            oldContent: null,
+            newContent: null,
+          },
+        ],
+      }),
+    ).toBe(true);
+
+    // Contradictory added/deleted line counts against summary fail completeness, even for secret/binary files (S4)
+    expect(
+      isClassifierEvidenceCompleteForCaching({
+        changedFiles: [{ path: "a.ts", additions: 1, deletions: 2 }],
+        files: [{ path: "a.ts", changeType: "added", oldContent: null, newContent: "x" }],
+      }),
+    ).toBe(false);
+    expect(
+      isClassifierEvidenceCompleteForCaching({
+        changedFiles: [{ path: ".env", additions: 1, deletions: 2 }],
+        files: [{ path: ".env", changeType: "added", oldContent: null, newContent: null }],
+      }),
+    ).toBe(false);
+    expect(
+      isClassifierEvidenceCompleteForCaching({
+        changedFiles: [{ path: "a.ts", additions: 1, deletions: 2 }],
+        files: [{ path: "a.ts", changeType: "deleted", oldContent: "x", newContent: null }],
+      }),
+    ).toBe(false);
+    expect(
+      isClassifierEvidenceCompleteForCaching({
+        changedFiles: [{ path: "empty.png", additions: 0, deletions: 0 }],
+        files: [{ path: "empty.png", changeType: "added", oldContent: null, newContent: null, isBinary: true }],
       }),
     ).toBe(true);
 

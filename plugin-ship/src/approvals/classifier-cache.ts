@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { types } from "node:util";
 import { parseRepoSlug } from "../github/repo-slug.js";
 import { stripInvisible } from "../safety/invisible.js";
-import { isSecretFilename, normalizePathForCheck } from "../safety/never-edit.js";
+import { isSecretFilename } from "../safety/never-edit.js";
 import { findSecrets } from "../safety/secrets.js";
 import type { CachedClassifierEntry } from "../store/approval-runs.js";
 import {
@@ -23,8 +23,8 @@ export const DEFAULT_MAX_CLASSIFIERS_PER_EVAL = 5;
 export const MAX_CLASSIFIERS_PER_EVAL = 50;
 
 const MAX_OUTCOMES_COUNT = 50;
-const GIT_OID_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/iu;
-const SHA256_HEX_RE = /^[0-9a-f]{64}$/iu;
+const GIT_OID_RE = /^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$/u;
+const SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/u;
 const CLASSIFIER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
 const OUTCOME_LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/u;
 const CANONICAL_ARRAY_INDEX_RE = /^(?:0|[1-9]\d{0,9})$/u;
@@ -200,7 +200,6 @@ function hasUnsafeNumericPropOnProto(proto: object): boolean {
 
 function assertCleanRuntimePrototype(): void {
   if (
-    Object.getPrototypeOf(Object.prototype) !== null ||
     Object.getPrototypeOf(Array.prototype) !== Object.prototype ||
     hasUnsafeNumericPropOnProto(Array.prototype) ||
     hasUnsafeNumericPropOnProto(Object.prototype)
@@ -772,7 +771,7 @@ export class ClassifierRunCache {
     return listClassifierRunCacheEntries(this, comparisonKey);
   }
 
-  toCacheJson(comparisonKey?: string): string {
+  toCacheJson(comparisonKey: string): string {
     return serializeClassifierRunCacheJson(this, comparisonKey);
   }
 }
@@ -850,7 +849,6 @@ export function setClassifierRunCacheEntry(
     evaluatedAt,
   });
   const mapKey = makeRunCacheEntryMapKey(classifierSha, comparisonKey);
-  state.entries.delete(mapKey);
   state.entries.set(mapKey, stored);
 }
 
@@ -874,14 +872,16 @@ export function listClassifierRunCacheEntries(
 }
 
 /**
- * Serialize validated cache entries as `{ [classifierSha]: entry }` compatible with
- * `ApprovalRunStore.insertApprovalRun`, keeping the newest write per `classifierSha`.
+ * Serialize validated cache entries for a single required `comparisonKey` as
+ * `{ [classifierSha]: entry }` compatible with `ApprovalRunStore.insertApprovalRun`,
+ * ensuring entries from distinct comparisons are never mixed or silently dropped.
  */
 export function serializeClassifierRunCacheJson(
   cache: ClassifierRunCache,
-  comparisonKey?: string,
+  comparisonKey: string,
 ): string {
-  const entries = listClassifierRunCacheEntries(cache, comparisonKey);
+  const normComp = normalizeSha256Hex(comparisonKey, "comparisonKey");
+  const entries = listClassifierRunCacheEntries(cache, normComp);
   const out: Record<string, PinnedCachedClassifierEntry> = Object.create(null);
   for (let i = 0; i < entries.length; i += 1) {
     const entry = entries[i]!;
@@ -953,7 +953,11 @@ export function validateCachedEntryForClassifier(
   if (typeof snap.passed !== "boolean") {
     return null;
   }
-  if (typeof snap.outcome !== "string") {
+  if (
+    typeof snap.outcome !== "string" ||
+    !OUTCOME_LABEL_RE.test(snap.outcome) ||
+    RESERVED_IDENTIFIER_NAMES.has(snap.outcome.toLowerCase())
+  ) {
     return null;
   }
   const canonicalOutcome = outcomesByLower.get(snap.outcome.toLowerCase());
@@ -974,83 +978,9 @@ export function validateCachedEntryForClassifier(
   });
 }
 
-function addSummaryPrevMapping(
-  map: Map<string, Set<string | null>>,
-  key: string,
-  prevPath: string | null,
-): void {
-  let set = map.get(key);
-  if (!set) {
-    set = new Set<string | null>();
-    map.set(key, set);
-  }
-  set.add(prevPath);
-}
-
-function reconcileFileWithSummary(
-  path: string,
-  changeType: ClassifierPromptFileChangeType,
-  previousPath: string | null,
-  summaryPrevByExactPath: ReadonlyMap<string, ReadonlySet<string | null>>,
-  summaryPrevByNormPath: ReadonlyMap<string, ReadonlySet<string | null>>,
-): "ok" | "withheld_secret_file" | "withheld_conflict" {
-  const exactSummarySet = summaryPrevByExactPath.get(path);
-  const summaryPrevSet =
-    exactSummarySet !== undefined
-      ? exactSummarySet
-      : summaryPrevByNormPath.get(normalizePathForCheck(path, true));
-
-  let effectivePreviousPath = previousPath;
-  if (previousPath === null && summaryPrevSet && summaryPrevSet.size === 1) {
-    const onlySummaryPrev = summaryPrevSet.values().next().value as string | null;
-    if (onlySummaryPrev !== null && changeType === "renamed") {
-      effectivePreviousPath = onlySummaryPrev;
-    }
-  }
-
-  let hasSecretPath =
-    isSecretFilename(path) || (previousPath !== null && isSecretFilename(previousPath));
-  if (!hasSecretPath && summaryPrevSet) {
-    for (const candidatePrev of summaryPrevSet) {
-      if (candidatePrev !== null && isSecretFilename(candidatePrev)) {
-        hasSecretPath = true;
-        break;
-      }
-    }
-  }
-  if (hasSecretPath) {
-    return "withheld_secret_file";
-  }
-
-  let hasConflict = false;
-  if (summaryPrevSet) {
-    if (summaryPrevSet.size > 1) {
-      hasConflict = true;
-    } else {
-      const onlySummaryPrev = summaryPrevSet.values().next().value as string | null;
-      if (onlySummaryPrev !== null) {
-        if (previousPath !== null && previousPath !== onlySummaryPrev) {
-          hasConflict = true;
-        } else if (changeType !== "renamed") {
-          hasConflict = true;
-        } else {
-          effectivePreviousPath = onlySummaryPrev;
-        }
-      } else if (previousPath !== null || changeType === "renamed") {
-        hasConflict = true;
-      }
-    }
-  }
-  if (changeType === "renamed" && effectivePreviousPath === null) {
-    hasConflict = true;
-  }
-
-  return hasConflict ? "withheld_conflict" : "ok";
-}
-
 /**
- * Verify that loaded PR diff evidence covers every entry in `changedFiles` without
- * duplicate/unpinned files, rename metadata conflicts, or omitted (`null`) non-binary
+ * Verify that loaded PR diff evidence matches `changedFiles` in exact Git path and keyed order,
+ * with consistent rename metadata and summary line counts and no omitted (`null`) non-binary
  * text sides before persisting a classifier outcome into the run cache.
  */
 export function isClassifierEvidenceCompleteForCaching(
@@ -1076,10 +1006,13 @@ export function isClassifierEvidenceCompleteForCaching(
     "prompt files",
   );
 
-  const changedExactPaths = new Set<string>();
-  const exactPathsByNormPath = new Map<string, Set<string>>();
-  const summaryPrevByExactPath = new Map<string, Set<string | null>>();
-  const summaryPrevByNormPath = new Map<string, Set<string | null>>();
+  const seenChangedExactPaths = new Set<string>();
+  const parsedChangedFiles = new Array<{
+    readonly path: string;
+    readonly previousPath: string | null;
+    readonly additions: number;
+    readonly deletions: number;
+  }>(changedFilesSnap.length);
   let hasDuplicateChangedPath = false;
 
   for (let i = 0; i < changedFilesSnap.length; i += 1) {
@@ -1094,28 +1027,18 @@ export function isClassifierEvidenceCompleteForCaching(
     if (typeof path !== "string" || path.length === 0) {
       throw new Error(`Invalid PR changedFiles path at index ${i}.`);
     }
-    const prevPath = readOptionalPreviousPath(fileSnap, `PR changedFiles entry at index ${i}`);
-    normalizeNonNegativeSafeInt(fileSnap.additions, `PR changedFiles additions at index ${i}`);
-    normalizeNonNegativeSafeInt(fileSnap.deletions, `PR changedFiles deletions at index ${i}`);
+    const previousPath = readOptionalPreviousPath(fileSnap, `PR changedFiles entry at index ${i}`);
+    const additions = normalizeNonNegativeSafeInt(fileSnap.additions, `PR changedFiles additions at index ${i}`);
+    const deletions = normalizeNonNegativeSafeInt(fileSnap.deletions, `PR changedFiles deletions at index ${i}`);
 
-    if (changedExactPaths.has(path)) {
+    if (seenChangedExactPaths.has(path)) {
       hasDuplicateChangedPath = true;
     }
-    changedExactPaths.add(path);
-
-    const normPath = normalizePathForCheck(path, true);
-    let exactSet = exactPathsByNormPath.get(normPath);
-    if (!exactSet) {
-      exactSet = new Set<string>();
-      exactPathsByNormPath.set(normPath, exactSet);
-    }
-    exactSet.add(path);
-    addSummaryPrevMapping(summaryPrevByExactPath, path, prevPath);
-    addSummaryPrevMapping(summaryPrevByNormPath, normPath, prevPath);
+    seenChangedExactPaths.add(path);
+    parsedChangedFiles[i] = { path, previousPath, additions, deletions };
   }
 
-  let complete = !hasDuplicateChangedPath;
-  const claimedTargets = new Set<string>();
+  let complete = !hasDuplicateChangedPath && promptFilesSnap.length === parsedChangedFiles.length;
 
   for (let i = 0; i < promptFilesSnap.length; i += 1) {
     const fileSnap = snapshotPlainObject(
@@ -1163,34 +1086,39 @@ export function isClassifierEvidenceCompleteForCaching(
       continue;
     }
 
-    let matchedTarget: string | null = null;
-    if (changedExactPaths.has(path)) {
-      matchedTarget = path;
-    } else {
-      const normPath = normalizePathForCheck(path, true);
-      const candidates = exactPathsByNormPath.get(normPath);
-      if (candidates && candidates.size === 1) {
-        matchedTarget = candidates.values().next().value as string;
-      }
-    }
-    if (matchedTarget === null || claimedTargets.has(matchedTarget)) {
+    const summary = parsedChangedFiles[i]!;
+    if (path !== summary.path) {
       complete = false;
       continue;
     }
-    claimedTargets.add(matchedTarget);
 
-    const reconcileOutcome = reconcileFileWithSummary(
-      path,
-      changeType,
-      previousPath,
-      summaryPrevByExactPath,
-      summaryPrevByNormPath,
-    );
-    if (reconcileOutcome === "withheld_conflict") {
+    let effectivePreviousPath: string | null = null;
+    if (summary.previousPath !== null) {
+      if (
+        changeType !== "renamed" ||
+        (previousPath !== null && previousPath !== summary.previousPath)
+      ) {
+        complete = false;
+        continue;
+      }
+      effectivePreviousPath = summary.previousPath;
+    } else if (changeType === "renamed" || previousPath !== null) {
       complete = false;
       continue;
     }
-    if (reconcileOutcome === "withheld_secret_file" || isBinary) {
+
+    if (
+      (changeType === "added" && summary.deletions > 0) ||
+      (changeType === "deleted" && summary.additions > 0)
+    ) {
+      complete = false;
+      continue;
+    }
+
+    const isSecret =
+      isSecretFilename(path) ||
+      (effectivePreviousPath !== null && isSecretFilename(effectivePreviousPath));
+    if (isSecret || isBinary) {
       continue;
     }
 
@@ -1203,5 +1131,5 @@ export function isClassifierEvidenceCompleteForCaching(
     }
   }
 
-  return complete && claimedTargets.size === changedExactPaths.size;
+  return complete;
 }
