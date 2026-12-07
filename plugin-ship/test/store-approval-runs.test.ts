@@ -1145,7 +1145,8 @@ describe("ApprovalRunStore", () => {
   });
 
   it("enforces deterministic error contracts at the persistence boundary", () => {
-    const store = new ApprovalRunStore(createDb());
+    const db = createDb();
+    const store = new ApprovalRunStore(db);
     const valid = store.insertApprovalRun(
       makeRunInput({
         id: "apr_det_valid",
@@ -1160,6 +1161,9 @@ describe("ApprovalRunStore", () => {
       '{"verdict":"request_changes","requiredSeats":2,"matchedRuleIds":["path-guard"],"classifierErrors":[],"deterministicErrors":["deterministic_error","invalid_path","glob_budget_exceeded"]}';
     expect(valid.verdictJson).toBe(canonical);
     expect(store.getApprovalRun("apr_det_valid")?.verdictJson).toBe(canonical);
+    expect(
+      db.prepare("SELECT verdict_json FROM approval_runs WHERE id = ?").get("apr_det_valid"),
+    ).toEqual({ verdict_json: canonical });
 
     const invalidVerdicts = [
       { verdict: "approve", deterministicErrors: ["glob_budget_exceeded"] },
