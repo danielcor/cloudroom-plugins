@@ -5,6 +5,7 @@ import {
   MAX_RULE_GLOB_WORK_STEPS,
   buildApprovalFacts,
   evaluateDeterministicWhen,
+  evaluateDeterministicWhenDetailed,
   matchGlobPath,
   type ApprovalPrInfo,
 } from "../src/approvals/facts.js";
@@ -478,5 +479,81 @@ describe("approval facts builder & deterministic predicate evaluator (PR 5B-1)",
       matched: false,
       failedReasons: ["no_path_matches: glob evaluation work budget exceeded"],
     });
+
+    expect(
+      evaluateDeterministicWhenDetailed({ no_path_matches: parsedGlobs }, largePrFacts),
+    ).toEqual({
+      matched: false,
+      indeterminate: true,
+      indeterminateCode: "glob_budget_exceeded",
+      failedReasons: ["no_path_matches: glob evaluation work budget exceeded"],
+    });
+    expect(
+      evaluateDeterministicWhenDetailed({ no_path_matches: ["src/**"] }, mediumFacts),
+    ).toEqual({
+      matched: false,
+      indeterminate: false,
+      indeterminateCode: null,
+      failedReasons: ["no_path_matches: excluded or unsafe file(s) touched (src/dir/file-0.ts, src/dir/file-1.ts, src/dir/file-2.ts)"],
+    });
+    const backslashFacts = buildApprovalFacts(
+      makePr({ changedFiles: [{ path: "src\\secret.ts", additions: 1, deletions: 0 }] }),
+      [],
+    );
+    expect(
+      evaluateDeterministicWhenDetailed({ any_path_matches: ["src/**"] }, backslashFacts),
+    ).toEqual({
+      matched: false,
+      indeterminate: true,
+      indeterminateCode: "invalid_path",
+      failedReasons: ["any_path_matches: unsupported or invalid changed file path"],
+    });
+    expect(
+      evaluateDeterministicWhenDetailed({ all_paths_match: ["docs/**"] }, backslashFacts),
+    ).toEqual({
+      matched: false,
+      indeterminate: true,
+      indeterminateCode: "invalid_path",
+      failedReasons: ["all_paths_match: src\\secret.ts outside allowed globs"],
+    });
+    expect(
+      evaluateDeterministicWhenDetailed({ no_path_matches: ["src/**"] }, backslashFacts),
+    ).toEqual({
+      matched: false,
+      indeterminate: true,
+      indeterminateCode: "invalid_path",
+      failedReasons: ["no_path_matches: excluded or unsafe file(s) touched (src\\secret.ts)"],
+    });
+  });
+});
+
+describe("deterministic path intake hardening", () => {
+  it("fails closed on invalid paths without path predicates", () => {
+    const facts = buildApprovalFacts(
+      makePr({ changedFiles: [{ path: "src\\secret.ts", additions: 1, deletions: 0 }] }),
+      [],
+    );
+    expect(evaluateDeterministicWhenDetailed({ is_draft: false }, facts)).toMatchObject({
+      matched: false,
+      indeterminate: true,
+      indeterminateCode: "invalid_path",
+    });
+  });
+});
+
+describe("deterministic malformed path diagnostics", () => {
+  it("returns invalid_path instead of throwing for non-string runtime paths", () => {
+    for (const when of [{ all_paths_match: ["docs/**"] }, { no_path_matches: ["src/**"] }]) {
+      const facts = buildApprovalFacts(
+        makePr({ changedFiles: [{ path: null as never, additions: 1, deletions: 0 }] }),
+        [],
+      );
+      expect(() => evaluateDeterministicWhenDetailed(when, facts)).not.toThrow();
+      expect(evaluateDeterministicWhenDetailed(when, facts)).toMatchObject({
+        matched: false,
+        indeterminate: true,
+        indeterminateCode: "invalid_path",
+      });
+    }
   });
 });

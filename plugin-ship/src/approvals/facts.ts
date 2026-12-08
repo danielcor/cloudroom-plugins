@@ -278,7 +278,7 @@ export function buildApprovalFacts(
 ): ApprovalFacts {
   const changedPathsSet = new Set<string>();
   for (const file of pr.changedFiles) {
-    changedPathsSet.add(file.path);
+    changedPathsSet.add(typeof file.path === "string" ? file.path : "\0");
     if (file.previousPath !== undefined && file.previousPath !== null) {
       changedPathsSet.add(typeof file.previousPath === "string" ? file.previousPath : "");
     }
@@ -340,6 +340,11 @@ export function buildApprovalFacts(
   };
 }
 
+function formatPathLabel(file: string): string {
+  if (typeof file !== "string") return "(invalid path)";
+  return file.length > 0 ? file : "(empty path)";
+}
+
 export const DETERMINISTIC_ERROR_CODES = Object.freeze([
   "glob_budget_exceeded",
   "invalid_path",
@@ -360,19 +365,34 @@ export function isValidApprovalRuleId(value: unknown): value is string {
   );
 }
 
-function formatPathLabel(file: string): string {
-  return file.length > 0 ? file : "(empty path)";
+export interface DeterministicWhenEvaluation {
+  readonly matched: boolean;
+  readonly indeterminate: boolean;
+  readonly indeterminateCode: DeterministicErrorCode | null;
+  readonly failedReasons: string[];
 }
 
 /**
- * Evaluate free deterministic `when` conditions; any unmet condition returns `matched: false`.
+ * Evaluate free deterministic `when` conditions, distinguishing ordinary predicate misses
+ * from fail-closed `indeterminate` results (such as shared glob work budget exhaustion or
+ * unsupported/invalid file paths).
  */
-export function evaluateDeterministicWhen(
+export function evaluateDeterministicWhenDetailed(
   when: ApprovalWhen,
   facts: ApprovalFacts,
-): { matched: boolean; failedReasons: string[] } {
+): DeterministicWhenEvaluation {
   const failedReasons: string[] = [];
   const globBudget = { remaining: MAX_RULE_GLOB_WORK_STEPS };
+  let indeterminate = false;
+  let indeterminateCode: DeterministicErrorCode | null = null;
+
+  for (const file of facts.changedPaths) {
+    if (normalizeSafeRelativePosixPath(file) === null) {
+      indeterminate = true;
+      indeterminateCode = "invalid_path";
+      break;
+    }
+  }
 
   if (when.all_paths_match) {
     if (facts.changedPaths.length === 0) {
@@ -380,13 +400,18 @@ export function evaluateDeterministicWhen(
     } else {
       const nonMatching: string[] = [];
       let budgetExceeded = false;
+      let sawInvalidPath = false;
       for (const file of facts.changedPaths) {
         let matchedFile = false;
+        let fileHadInvalid = false;
         for (const pat of when.all_paths_match) {
           const res = evaluateGlobMatch(pat, file, globBudget);
           if (res === "budget_exceeded") {
             budgetExceeded = true;
             break;
+          }
+          if (res === "invalid") {
+            fileHadInvalid = true;
           }
           if (res === "match") {
             matchedFile = true;
@@ -395,12 +420,19 @@ export function evaluateDeterministicWhen(
         }
         if (budgetExceeded) break;
         if (!matchedFile) {
+          if (fileHadInvalid) sawInvalidPath = true;
           nonMatching.push(formatPathLabel(file));
         }
       }
       if (budgetExceeded) {
+        indeterminate = true;
+        indeterminateCode = "glob_budget_exceeded";
         failedReasons.push("all_paths_match: glob evaluation work budget exceeded");
       } else if (nonMatching.length > 0) {
+        if (sawInvalidPath) {
+          indeterminate = true;
+          indeterminateCode ??= "invalid_path";
+        }
         failedReasons.push(`all_paths_match: ${nonMatching.slice(0, 3).join(", ")} outside allowed globs`);
       }
     }
@@ -409,12 +441,16 @@ export function evaluateDeterministicWhen(
   if (when.any_path_matches) {
     let anyHit = false;
     let budgetExceeded = false;
+    let sawInvalidPath = false;
     for (const file of facts.changedPaths) {
       for (const pat of when.any_path_matches) {
         const res = evaluateGlobMatch(pat, file, globBudget);
         if (res === "budget_exceeded") {
           budgetExceeded = true;
           break;
+        }
+        if (res === "invalid") {
+          sawInvalidPath = true;
         }
         if (res === "match") {
           anyHit = true;
@@ -424,17 +460,27 @@ export function evaluateDeterministicWhen(
       if (budgetExceeded || anyHit) break;
     }
     if (budgetExceeded) {
+      indeterminate = true;
+      indeterminateCode = "glob_budget_exceeded";
       failedReasons.push("any_path_matches: glob evaluation work budget exceeded");
     } else if (!anyHit) {
-      failedReasons.push("any_path_matches: no changed file matched");
+      if (sawInvalidPath) {
+        indeterminate = true;
+        indeterminateCode ??= "invalid_path";
+        failedReasons.push("any_path_matches: unsupported or invalid changed file path");
+      } else {
+        failedReasons.push("any_path_matches: no changed file matched");
+      }
     }
   }
 
   if (when.no_path_matches) {
     const blockedOrUnsafe: string[] = [];
     let budgetExceeded = false;
+    let sawInvalidPath = false;
     for (const file of facts.changedPaths) {
       if (normalizeSafeRelativePosixPath(file) === null) {
+        sawInvalidPath = true;
         blockedOrUnsafe.push(formatPathLabel(file));
         continue;
       }
@@ -444,7 +490,12 @@ export function evaluateDeterministicWhen(
           budgetExceeded = true;
           break;
         }
-        if (res === "match" || res === "invalid") {
+        if (res === "invalid") {
+          sawInvalidPath = true;
+          blockedOrUnsafe.push(formatPathLabel(file));
+          break;
+        }
+        if (res === "match") {
           blockedOrUnsafe.push(formatPathLabel(file));
           break;
         }
@@ -452,8 +503,14 @@ export function evaluateDeterministicWhen(
       if (budgetExceeded) break;
     }
     if (budgetExceeded) {
+      indeterminate = true;
+      indeterminateCode = "glob_budget_exceeded";
       failedReasons.push("no_path_matches: glob evaluation work budget exceeded");
     } else if (blockedOrUnsafe.length > 0) {
+      if (sawInvalidPath) {
+        indeterminate = true;
+        indeterminateCode ??= "invalid_path";
+      }
       failedReasons.push(
         `no_path_matches: excluded or unsafe file(s) touched (${blockedOrUnsafe.slice(0, 3).join(", ")})`,
       );
@@ -556,8 +613,28 @@ export function evaluateDeterministicWhen(
     }
   }
 
+  if (indeterminateCode === "invalid_path" && failedReasons.length === 0) {
+    failedReasons.push("changed_paths: unsupported or invalid changed file path");
+  }
+
   return {
-    matched: failedReasons.length === 0,
+    matched: !indeterminate && failedReasons.length === 0,
+    indeterminate,
+    indeterminateCode: indeterminate ? (indeterminateCode ?? "deterministic_error") : null,
     failedReasons,
+  };
+}
+
+/**
+ * Evaluate free deterministic `when` conditions; any unmet condition returns `matched: false`.
+ */
+export function evaluateDeterministicWhen(
+  when: ApprovalWhen,
+  facts: ApprovalFacts,
+): { matched: boolean; failedReasons: string[] } {
+  const res = evaluateDeterministicWhenDetailed(when, facts);
+  return {
+    matched: res.matched,
+    failedReasons: res.failedReasons,
   };
 }
