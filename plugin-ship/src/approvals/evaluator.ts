@@ -815,9 +815,15 @@ function redactFactMetadata(values: readonly string[]): string[] {
   return values.map(redactFactValue);
 }
 
-function publicApprovalFacts(facts: ApprovalFacts): ApprovalFacts {
+function publicApprovalFacts(
+  facts: ApprovalFacts,
+  rawLabels: readonly string[],
+  rawCollisionLabels: readonly string[],
+): ApprovalFacts {
   const unsafeCollisionLabels = new Set(
-    facts.labels.filter((label) => redactFactValue(label) === "[redacted]").map(normalizeLabelForMatch),
+    [...rawLabels, ...rawCollisionLabels]
+      .filter((label) => redactFactValue(label) === "[redacted]")
+      .map(normalizeLabelForMatch),
   );
   return {
     ...facts,
@@ -1263,7 +1269,7 @@ export async function evaluateApprovalsPolicy(
     classifierCache: Object.freeze(classifierCacheObj),
     classifierCacheJson,
     verdictJson,
-    facts: publicApprovalFacts(facts),
+    facts: publicApprovalFacts(facts, prSnapshot.labels, prSnapshot.collisionLabels ?? []),
   });
 
   return decision;

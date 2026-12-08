@@ -35,7 +35,7 @@ import {
   DEFAULT_MAX_CLASSIFIER_DIFF_BYTES,
   MAX_CHANGED_FILES_INPUT,
   MAX_PROMPT_FILES_INPUT,
-  buildClassifierPrompt,
+  buildClassifierPromptDetails,
   parseClassifierReply,
 } from "./classifier-protocol.js";
 import { APPROVAL_CLASSIFIER_ERROR_CODES, type ApprovalClassifierErrorCode, type EvaluatedClassifierInput } from "./combiner.js";
@@ -714,8 +714,11 @@ export async function runClassifierWithCache(input: RunClassifierWithCacheInput)
 
     const promptClassifier: ReadonlyClassifierPromptDef = Object.freeze({ name: classifier.name, description: classifier.description, outcomes: classifier.outcomes, prompt: classifier.prompt });
     let prompt: string;
+    let promptTruncated: boolean;
     try {
-      prompt = buildClassifierPrompt({ classifier: { name: classifier.name, description: classifier.description, outcomes: [...classifier.outcomes], prompt: classifier.prompt }, repo, pr, files: resolvedFiles, maxDiffBytes });
+      const built = buildClassifierPromptDetails({ classifier: { name: classifier.name, description: classifier.description, outcomes: [...classifier.outcomes], prompt: classifier.prompt }, repo, pr, files: resolvedFiles, maxDiffBytes });
+      prompt = built.prompt;
+      promptTruncated = built.truncated;
     } catch (err) {
       const promptStatus = state.checkStatus();
       if (promptStatus !== null) return finishFail(promptStatus);
@@ -723,7 +726,7 @@ export async function runClassifierWithCache(input: RunClassifierWithCacheInput)
     }
     const cacheable =
       (preloadedCacheable !== null ? preloadedCacheable : isClassifierEvidenceCompleteForCaching({ changedFiles: pr.changedFiles, files: resolvedFiles })) &&
-      !prompt.includes("; TRUNCATED:");
+      !promptTruncated;
 
     const execStep = await runCancellableStep(
       state,

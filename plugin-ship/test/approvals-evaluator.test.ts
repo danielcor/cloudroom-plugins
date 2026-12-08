@@ -851,6 +851,19 @@ rules:
     expect(truncated.failClosedTriggered).toBe(true);
     expect(truncated.classifierCache).toEqual({});
     expect(truncated.classifierCacheJson).toBe("{}");
+
+    const literalMarker = await evaluateApprovalsPolicy(
+      makeEvalInput({
+        files: [{
+          path: "docs/guide.md",
+          changeType: "modified",
+          oldContent: "# Old Guide\n",
+          newContent: "# Updated Guide\n\n; TRUNCATED:\n",
+        }],
+      }),
+    );
+    expect(literalMarker.verdict).toBe("approve");
+    expect(literalMarker.failClosedTriggered).toBe(false);
   });
 
   it("redacts scalar PR metadata and rejects noncanonical classifier sources", async () => {
@@ -873,6 +886,18 @@ rules:
     expect(decision.facts.authorAssociation).toBe("[redacted]");
     expect(decision.facts.collisionLabels).toEqual(["[redacted]"]);
     expect(JSON.stringify(decision)).not.toContain("akiaiosfodnn7example");
+
+    const syntheticCollision = await evaluateApprovalsPolicy(
+      makeEvalInput({
+        policyRaw: "version: 1\ndefault_action: comment\nrules: []\n",
+        classifiers: new Map(),
+        pr: makePr({
+          labels: [],
+          collisionLabels: ["steward:AKIAIOSFODNN7EXAMPLE"],
+        }),
+      }),
+    );
+    expect(syntheticCollision.facts.collisionLabels).toEqual(["[redacted]"]);
 
     const setup = makeDefaultSetup();
     const classifier = setup.classifiers.get("docs-safety")!;

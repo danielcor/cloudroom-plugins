@@ -1306,6 +1306,13 @@ function reconcileFileWithSummary(
  * escaping and trailing-newline fidelity, and wraps diffs in dynamic backtick fences.
  */
 export function buildClassifierPrompt(input: BuildClassifierPromptInput): string {
+  return buildClassifierPromptDetails(input).prompt;
+}
+
+export function buildClassifierPromptDetails(input: BuildClassifierPromptInput): {
+  readonly prompt: string;
+  readonly truncated: boolean;
+} {
   assertCleanRuntimePrototype();
 
   const inputSnap = snapshotPlainObject(
@@ -1680,5 +1687,5 @@ export function buildClassifierPrompt(input: BuildClassifierPromptInput): string
   promptLines[promptLines.length] = fencedDiffBody;
   promptLines[promptLines.length] = fence;
 
-  return promptLines.join("\n");
+  return Object.freeze({ prompt: promptLines.join("\n"), truncated: diffCollector.isTruncated });
 }
