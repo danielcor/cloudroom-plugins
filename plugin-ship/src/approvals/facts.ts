@@ -428,10 +428,7 @@ export function evaluateDeterministicWhenDetailed(
             break;
           }
           if (res === "invalid") {
-            indeterminateCode ??= normalizeSafeRelativePosixPath(pat) === null
-            ? "deterministic_error"
-            : "invalid_path";
-            fileHadInvalid = true;
+              fileHadInvalid = true;
           }
           if (res === "match") {
             matchedFile = true;
@@ -446,7 +443,7 @@ export function evaluateDeterministicWhenDetailed(
       }
       if (budgetExceeded) {
         indeterminate = true;
-        if (indeterminateCode !== "deterministic_error") indeterminateCode = "glob_budget_exceeded";
+        indeterminateCode = "glob_budget_exceeded";
         failedReasons.push("all_paths_match: glob evaluation work budget exceeded");
       } else if (nonMatching.length > 0) {
         if (sawInvalidPath) {
@@ -470,9 +467,6 @@ export function evaluateDeterministicWhenDetailed(
           break;
         }
         if (res === "invalid") {
-          indeterminateCode ??= normalizeSafeRelativePosixPath(pat) === null
-            ? "deterministic_error"
-            : "invalid_path";
           sawInvalidPath = true;
         }
         if (res === "match") {
@@ -484,7 +478,7 @@ export function evaluateDeterministicWhenDetailed(
     }
     if (budgetExceeded) {
       indeterminate = true;
-      if (indeterminateCode !== "deterministic_error") indeterminateCode = "glob_budget_exceeded";
+      indeterminateCode = "glob_budget_exceeded";
       failedReasons.push("any_path_matches: glob evaluation work budget exceeded");
     } else if (!anyHit) {
       if (sawInvalidPath) {
@@ -512,9 +506,6 @@ export function evaluateDeterministicWhenDetailed(
           break;
         }
         if (res === "invalid") {
-          indeterminateCode ??= normalizeSafeRelativePosixPath(pat) === null
-            ? "deterministic_error"
-            : "invalid_path";
           sawInvalidPath = true;
           blockedOrUnsafe.push(formatPathLabel(file));
           break;
@@ -528,7 +519,7 @@ export function evaluateDeterministicWhenDetailed(
     }
     if (budgetExceeded) {
       indeterminate = true;
-      if (indeterminateCode !== "deterministic_error") indeterminateCode = "glob_budget_exceeded";
+      indeterminateCode = "glob_budget_exceeded";
       failedReasons.push("no_path_matches: glob evaluation work budget exceeded");
     } else if (blockedOrUnsafe.length > 0) {
       if (sawInvalidPath) {

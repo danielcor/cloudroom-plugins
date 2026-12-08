@@ -577,7 +577,6 @@ describe("deterministic diagnostic compatibility", () => {
   });
 });
 
-
 describe("deterministic error precedence", () => {
   it("rejects invalid patterns before valid matches or empty path lists", () => {
     expect(
@@ -611,7 +610,7 @@ describe("deterministic error precedence", () => {
     );
     expect(
       evaluateDeterministicWhenDetailed(
-        { no_path_matches: manyGlobs, all_paths_match: ["docs/**"] },
+        { all_paths_match: manyGlobs, any_path_matches: ["docs/**"] },
         facts,
       ),
     ).toMatchObject({ indeterminate: true, indeterminateCode: "glob_budget_exceeded" });
