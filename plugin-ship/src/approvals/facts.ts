@@ -278,7 +278,7 @@ export function buildApprovalFacts(
 ): ApprovalFacts {
   const changedPathsSet = new Set<string>();
   for (const file of pr.changedFiles) {
-    changedPathsSet.add(typeof file.path === "string" ? file.path : "\0");
+    changedPathsSet.add(typeof file.path === "string" ? file.path : "");
     if (file.previousPath !== undefined && file.previousPath !== null) {
       changedPathsSet.add(typeof file.previousPath === "string" ? file.previousPath : "");
     }
@@ -411,6 +411,9 @@ export function evaluateDeterministicWhenDetailed(
             break;
           }
           if (res === "invalid") {
+          indeterminateCode = normalizeSafeRelativePosixPath(pat) === null
+            ? "deterministic_error"
+            : "invalid_path";
             fileHadInvalid = true;
           }
           if (res === "match") {
@@ -450,6 +453,9 @@ export function evaluateDeterministicWhenDetailed(
           break;
         }
         if (res === "invalid") {
+          indeterminateCode = normalizeSafeRelativePosixPath(pat) === null
+            ? "deterministic_error"
+            : "invalid_path";
           sawInvalidPath = true;
         }
         if (res === "match") {
@@ -467,10 +473,8 @@ export function evaluateDeterministicWhenDetailed(
       if (sawInvalidPath) {
         indeterminate = true;
         indeterminateCode ??= "invalid_path";
-        failedReasons.push("any_path_matches: unsupported or invalid changed file path");
-      } else {
-        failedReasons.push("any_path_matches: no changed file matched");
       }
+      failedReasons.push("any_path_matches: no changed file matched");
     }
   }
 
@@ -491,6 +495,9 @@ export function evaluateDeterministicWhenDetailed(
           break;
         }
         if (res === "invalid") {
+          indeterminateCode = normalizeSafeRelativePosixPath(pat) === null
+            ? "deterministic_error"
+            : "invalid_path";
           sawInvalidPath = true;
           blockedOrUnsafe.push(formatPathLabel(file));
           break;

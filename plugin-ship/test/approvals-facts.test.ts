@@ -506,7 +506,7 @@ describe("approval facts builder & deterministic predicate evaluator (PR 5B-1)",
       matched: false,
       indeterminate: true,
       indeterminateCode: "invalid_path",
-      failedReasons: ["any_path_matches: unsupported or invalid changed file path"],
+      failedReasons: ["any_path_matches: no changed file matched"],
     });
     expect(
       evaluateDeterministicWhenDetailed({ all_paths_match: ["docs/**"] }, backslashFacts),
@@ -555,5 +555,33 @@ describe("deterministic malformed path diagnostics", () => {
         indeterminateCode: "invalid_path",
       });
     }
+  });
+});
+
+
+describe("deterministic diagnostic compatibility", () => {
+  it("preserves legacy any_path_matches text and distinguishes invalid globs", () => {
+    const facts = buildApprovalFacts(
+      makePr({ changedFiles: [{ path: "src\\secret.ts", additions: 1, deletions: 0 }] }),
+      [],
+    );
+    expect(evaluateDeterministicWhenDetailed({ any_path_matches: ["src/**"] }, facts)).toMatchObject({
+      indeterminateCode: "invalid_path",
+      failedReasons: ["any_path_matches: no changed file matched"],
+    });
+    expect(
+      evaluateDeterministicWhenDetailed({ any_path_matches: ["/src/**"] }, buildApprovalFacts(makePr(), [])),
+    ).toMatchObject({ indeterminate: true, indeterminateCode: "deterministic_error" });
+  });
+
+  it("uses an empty-string sentinel for non-string current paths", () => {
+    const facts = buildApprovalFacts(
+      makePr({ changedFiles: [{ path: null as never, additions: 1, deletions: 0 }] }),
+      [],
+    );
+    expect(facts.changedPaths).toEqual([""]);
+    expect(evaluateDeterministicWhenDetailed({ all_paths_match: ["docs/**"] }, facts).failedReasons.join("\n")).not.toContain(
+      "\0",
+    );
   });
 });
