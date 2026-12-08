@@ -792,27 +792,107 @@ rules:
     expect(decision.facts.changedPaths).toEqual(["[redacted]"]);
   });
 
-  it("bounds per-string and aggregate facts fingerprint sizes", async () => {
-    await expect(
-      evaluateApprovalsPolicy(
-        makeEvalInput({
-          policyRaw: "version: 1\ndefault_action: approve\nrules: []\n",
-          classifiers: new Map(),
-          pr: makePr({ labels: ["x".repeat(64 * 1024 + 1)] }),
-          files: [],
-        }),
-      ),
-    ).rejects.toThrow(/string exceeds size budget/u);
+});
+
+describe("approvals/evaluator: Round 1 security regressions", () => {
+  it("uses Git LF line semantics and blocks fallback approval for invalid paths", async () => {
+    const lineDecision = await evaluateApprovalsPolicy(
+      makeEvalInput({
+        pr: makePr({ changedFiles: [{ path: "docs/new.md", additions: 1, deletions: 0 }] }),
+        files: [
+          {
+            path: "docs/new.md",
+            changeType: "added",
+            oldContent: null,
+            newContent: "\r\u2028\n",
+          },
+        ],
+      }),
+    );
+    expect(lineDecision.verdict).toBe("approve");
 
     await expect(
       evaluateApprovalsPolicy(
         makeEvalInput({
           policyRaw: "version: 1\ndefault_action: approve\nrules: []\n",
           classifiers: new Map(),
-          pr: makePr({ labels: Array.from({ length: 100 }, () => "x".repeat(50 * 1024)) }),
+          pr: makePr({ changedFiles: [{ path: "src\\secret.ts", additions: 1, deletions: 0 }] }),
           files: [],
         }),
       ),
-    ).rejects.toThrow(/aggregate string size exceeds budget/u);
+    ).rejects.toThrow(/Invalid changed file path/u);
+  });
+
+  it("fails closed when a live pass has incomplete diff evidence", async () => {
+    const decision = await evaluateApprovalsPolicy(makeEvalInput({ files: [] }));
+    expect(decision.failClosedTriggered).toBe(true);
+    expect(decision.classifierErrors).toEqual(["classifier_error"]);
+    expect(decision.verdict).not.toBe("approve");
+  });
+
+  it("redacts scalar PR metadata and rejects noncanonical classifier sources", async () => {
+    const decision = await evaluateApprovalsPolicy(
+      makeEvalInput({
+        policyRaw: "version: 1\ndefault_action: comment\nrules: []\n",
+        classifiers: new Map(),
+        pr: makePr({
+          baseBranch: `dev-${FAKE_TOKEN}`,
+          authorLogin: `user-${FAKE_TOKEN}`,
+          authorAssociation: `OWNER-${FAKE_TOKEN}`,
+        }),
+      }),
+    );
+    expect(JSON.stringify(decision)).not.toContain(FAKE_TOKEN);
+    expect(decision.baseBranch).toBe("[redacted]");
+    expect(decision.facts.authorLogin).toBe("[redacted]");
+    expect(decision.facts.authorAssociation).toBe("[redacted]");
+
+    const setup = makeDefaultSetup();
+    const classifier = setup.classifiers.get("docs-safety")!;
+    await expect(
+      evaluateApprovalsPolicy(
+        makeEvalInput({
+          classifiers: new Map([
+            ["docs-safety", { ...classifier, path: `other/${FAKE_TOKEN}` }],
+          ]),
+        }),
+      ),
+    ).rejects.toThrow(/^Invalid classifier definition\.$/u);
+  });
+
+  it("preserves fallback reporting during deterministic escalation", async () => {
+    const decision = await evaluateApprovalsPolicy(
+      makeEvalInput({
+        policyRaw: `version: 1
+default_action: request_changes
+rules:
+  - id: invalid-path
+    when:
+      any_path_matches:
+        - "src/**"
+    action: approve
+    seats: 0
+`,
+        classifiers: new Map(),
+        pr: makePr({ changedFiles: [{ path: "src\\secret.ts", additions: 1, deletions: 0 }] }),
+        files: [],
+      }),
+    );
+    expect(decision.verdict).toBe("request_changes");
+    expect(decision.usedFallbackDefault).toBe(true);
+  });
+
+  it("counts only classifier calls made by each concurrent evaluation", async () => {
+    const budget = new ClassifierExecutionBudget(5);
+    const executor: ClassifierExecutor = async () => {
+      await Promise.resolve();
+      return { ok: true, replyText: "VERDICT: Pass\nREASON: Clean markdown edit." };
+    };
+    const decisions = await Promise.all([
+      evaluateApprovalsPolicy(makeEvalInput({ budget, executor })),
+      evaluateApprovalsPolicy(makeEvalInput({ budget, executor })),
+    ]);
+    expect(decisions.map((decision) => decision.classifierCallCount)).toEqual([1, 1]);
+    expect(getClassifierBudgetSnapshot(budget).used).toBe(2);
   });
 });

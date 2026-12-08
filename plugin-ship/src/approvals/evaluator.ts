@@ -8,7 +8,6 @@
  *   classifier definitions, PR metadata/changedFiles/checkRuns/diffs/gate receipts, and
  *   auto-merge guard inputs (`pr`, `facts`, `decision`, `latestReviewRun`).
  */
-import { createHash } from "node:crypto";
 import { types } from "node:util";
 import type { GateCheckRun, ParsedGateReceipt } from "../gates/container-gates.js";
 import { parseRepoSlug } from "../github/repo-slug.js";
@@ -71,7 +70,6 @@ import {
 } from "./parser.js";
 import type { ApprovalDecisionForReport } from "./reporter.js";
 
-const FACTS_FINGERPRINT_DOMAIN = "ship-approvals-facts:v1";
 const GIT_OR_SHA256_OID_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/iu;
 const RESERVED_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const LINE_SPLIT_RE = /\r\n?|\n|\u2028|\u2029/gu;
@@ -79,9 +77,6 @@ const CONTROL_OR_IGN_RE = /[\u0000-\u001F\u007F-\u009F\u2028\u2029\p{Default_Ign
 const MAX_CHECK_RUNS = 5_000;
 const MAX_PR_LABELS = 500;
 const MAX_CLASSIFIER_OUTCOMES = 10;
-const MAX_SNAPSHOT_DEPTH = 12;
-const MAX_POLICY_SNAPSHOT_NODES = 25_000;
-const MAX_POLICY_CONTAINER_ENTRIES = 200;
 
 const RECEIPT_KEYS = new Set([
   "repo",
@@ -166,27 +161,6 @@ export interface EvaluateApprovalsPolicyInput {
   readonly nowMs?: () => number;
 }
 
-interface AuthenticatedDecisionRecord {
-  readonly repoSlug: string;
-  readonly repoLower: string;
-  readonly prNumber: number;
-  readonly headShaLower: string;
-  readonly baseBranch: string;
-  readonly baseShaLower: string;
-  readonly policyShaLower: string;
-  readonly maxDiffBytes: number;
-  readonly comparisonKey: string;
-  readonly factsFingerprint: string;
-  readonly verdict: ApprovalAction;
-  readonly requiredSeats: number;
-  readonly failClosedTriggered: boolean;
-  readonly classifierErrorsCount: number;
-  readonly deterministicErrorsCount: number;
-  readonly erroredRuleIdsCount: number;
-}
-
-const AUTHENTICATED_DECISIONS = new WeakMap<ApprovalDecision, AuthenticatedDecisionRecord>();
-
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value) || types.isProxy(value)) return false;
   const proto = Object.getPrototypeOf(value);
@@ -247,51 +221,6 @@ function snapshotDenseArray<T>(
     out[i] = mapItem(desc.value, i);
   }
   return Object.freeze(out);
-}
-
-function snapshotPlainData(
-  value: unknown,
-  label: string,
-  depth = 0,
-  budget: { remaining: number } = { remaining: MAX_POLICY_SNAPSHOT_NODES },
-  ancestors: Set<object> = new Set(),
-): unknown {
-  if (depth > MAX_SNAPSHOT_DEPTH) throw new Error(`${label} exceeds maximum nesting depth.`);
-  budget.remaining -= 1;
-  if (budget.remaining < 0) throw new Error(`${label} exceeds maximum snapshot node budget.`);
-
-  if (value === null || value === undefined) return value;
-  const t = typeof value;
-  if (t === "string" || t === "number" || t === "boolean") return value;
-  if (t !== "object") throw new Error(`${label} contains unsupported value type.`);
-  const objVal = value as object;
-  if (types.isProxy(objVal)) throw new Error(`${label} must not be a Proxy.`);
-  if (ancestors.has(objVal)) throw new Error(`${label} contains circular references.`);
-
-  ancestors.add(objVal);
-  try {
-    if (Array.isArray(objVal)) {
-      return [
-        ...snapshotDenseArray(
-          objVal,
-          (item) => snapshotPlainData(item, label, depth + 1, budget, ancestors),
-          label,
-          MAX_POLICY_CONTAINER_ENTRIES,
-        ),
-      ];
-    }
-    const obj = assertCleanObject(objVal, label, MAX_POLICY_CONTAINER_ENTRIES);
-    const keys = Object.getOwnPropertyNames(obj);
-    const out: Record<string, unknown> = {};
-    for (let i = 0; i < keys.length; i += 1) {
-      const key = keys[i]!;
-      const desc = Object.getOwnPropertyDescriptor(obj, key)!;
-      out[key] = snapshotPlainData(desc.value, label, depth + 1, budget, ancestors);
-    }
-    return out;
-  } finally {
-    ancestors.delete(objVal);
-  }
 }
 
 function freezeCopy<T extends Record<string, unknown>>(obj: T): T {
@@ -594,11 +523,11 @@ function snapshotPromptFiles(raw: unknown): readonly ClassifierPromptFileInput[]
 
 function countContentLines(content: string): number {
   if (content.length === 0) return 0;
-  const lines = content.split(LINE_SPLIT_RE);
-  const last = content.charCodeAt(content.length - 1);
-  return last === 0x0a || last === 0x0d || last === 0x2028 || last === 0x2029
-    ? lines.length - 1
-    : lines.length;
+  let lines = 0;
+  for (let i = 0; i < content.length; i += 1) {
+    if (content.charCodeAt(i) === 0x0a) lines += 1;
+  }
+  return lines + (content.charCodeAt(content.length - 1) === 0x0a ? 0 : 1);
 }
 
 /**
@@ -850,7 +779,7 @@ function finalizeCombinedWithIndeterminate(
   return {
     verdict,
     requiredSeats,
-    usedFallbackDefault: false,
+    usedFallbackDefault: combined.usedFallbackDefault,
     failClosedTriggered: true,
     matchedRuleIds: combined.matchedRuleIds,
     erroredRuleIds: Object.freeze(erroredList),
@@ -877,108 +806,20 @@ function formatVerdictJson(combined: {
   });
 }
 
-function hashUtf16(hash: ReturnType<typeof createHash>, value: string): void {
-  const len = Buffer.allocUnsafe(4);
-  len.writeUInt32BE(value.length, 0);
-  hash.update(len);
-  hash.update(Buffer.from(value, "utf16le"));
-}
-
-function hashOptionalUtf16(hash: ReturnType<typeof createHash>, value: string | null): void {
-  if (value === null) {
-    hash.update(Buffer.from([0]));
-    return;
-  }
-  hash.update(Buffer.from([1]));
-  hashUtf16(hash, value);
-}
-
-function hashFactsCount(hash: ReturnType<typeof createHash>, value: number): void {
-  if (value === Number.POSITIVE_INFINITY) {
-    hash.update(Buffer.from([0]));
-    return;
-  }
-  hash.update(Buffer.from([1]));
-  const buf = Buffer.allocUnsafe(8);
-  buf.writeBigUInt64BE(BigInt(value), 0);
-  hash.update(buf);
-}
-
-function hashOptionalCount(hash: ReturnType<typeof createHash>, value: number | null): void {
-  if (value === null) {
-    hash.update(Buffer.from([0]));
-    return;
-  }
-  hash.update(Buffer.from([1]));
-  hashFactsCount(hash, value);
-}
-
-function hashStringList(hash: ReturnType<typeof createHash>, items: readonly string[]): void {
-  hashFactsCount(hash, items.length);
-  let aggregateLength = 0;
-  for (let i = 0; i < items.length; i += 1) {
-    const item = items[i]!;
-    if (item.length > 64 * 1024) throw new Error("Facts fingerprint string exceeds size budget.");
-    aggregateLength += item.length;
-    if (aggregateLength > 4 * 1024 * 1024) {
-      throw new Error("Facts fingerprint aggregate string size exceeds budget.");
-    }
-    hashUtf16(hash, item);
-  }
-}
-
-function computeFactsFingerprint(facts: ApprovalFacts, validatedReceipt: ParsedGateReceipt | null): string {
-  const hash = createHash("sha256");
-  hashUtf16(hash, FACTS_FINGERPRINT_DOMAIN);
-  hashStringList(hash, facts.changedPaths);
-  hashFactsCount(hash, facts.totalChangedFiles);
-  hashFactsCount(hash, facts.totalChangedLines);
-  hashUtf16(hash, facts.baseBranch);
-  hashUtf16(hash, facts.authorLogin);
-  hashUtf16(hash, facts.authorAssociation);
-  hashStringList(hash, facts.labels);
-  hashStringList(hash, facts.collisionLabels);
-  hash.update(Buffer.from([facts.isDraft ? 1 : 0]));
-  hashStringList(hash, facts.touchedNeverEditPaths);
-  hashFactsCount(hash, facts.failingChecks);
-  hashFactsCount(hash, facts.pendingChecks);
-  hashFactsCount(hash, facts.totalChecks);
-  hash.update(Buffer.from([facts.ciGreen ? 1 : 0]));
-  hashUtf16(hash, facts.gateSource);
-  hash.update(Buffer.from([facts.gateSatisfied ? 1 : 0]));
-  hash.update(Buffer.from([facts.hasCloudroomBootstrap ? 1 : 0]));
-
-  if (validatedReceipt === null) {
-    hash.update(Buffer.from([0]));
-  } else {
-    hash.update(Buffer.from([1]));
-    hashUtf16(hash, validatedReceipt.repo);
-    hashUtf16(hash, validatedReceipt.base);
-    hashUtf16(hash, validatedReceipt.commit);
-    hashUtf16(hash, validatedReceipt.gate);
-    hashUtf16(hash, validatedReceipt.result);
-    hashOptionalCount(hash, validatedReceipt.passedCount);
-    hashOptionalCount(hash, validatedReceipt.failedCount);
-    hashOptionalCount(hash, validatedReceipt.skippedCount);
-    hashOptionalUtf16(hash, validatedReceipt.wall);
-    hashOptionalUtf16(hash, validatedReceipt.host);
-    hashOptionalUtf16(hash, validatedReceipt.bootstrap);
-    hashOptionalUtf16(hash, validatedReceipt.notRun);
-    hashOptionalUtf16(hash, validatedReceipt.sourceAuthor);
-    hashOptionalUtf16(hash, validatedReceipt.sourceKind);
-  }
-  return hash.digest("hex");
+function redactFactValue(value: string): string {
+  return hasAnyLineSecret(value) || isSecretFilename(value) ? "[redacted]" : value;
 }
 
 function redactFactMetadata(values: readonly string[]): string[] {
-  return values.map((value) =>
-    hasAnyLineSecret(value) || isSecretFilename(value) ? "[redacted]" : value,
-  );
+  return values.map(redactFactValue);
 }
 
 function publicApprovalFacts(facts: ApprovalFacts): ApprovalFacts {
   return {
     ...facts,
+    baseBranch: redactFactValue(facts.baseBranch),
+    authorLogin: redactFactValue(facts.authorLogin),
+    authorAssociation: redactFactValue(facts.authorAssociation),
     changedPaths: redactFactMetadata(facts.changedPaths),
     labels: redactFactMetadata(facts.labels),
     collisionLabels: redactFactMetadata(facts.collisionLabels),
@@ -1072,12 +913,25 @@ export async function evaluateApprovalsPolicy(
   const classifierSnapshots = snapshotClassifiersMap(input.classifiers);
   const classifierSources = new Array<{ path: string; sha: string }>(classifierSnapshots.size);
   let classifierIndex = 0;
-  for (const entry of classifierSnapshots.values()) {
-    if (!entry.ok) throw new Error("Invalid classifier definition.");
+  for (const [key, entry] of classifierSnapshots.entries()) {
+    if (
+      !entry.ok ||
+      entry.def.name !== key ||
+      entry.def.path !== `.claude/classifiers/${key}/def.yml` ||
+      typeof entry.def.sha !== "string" ||
+      !GIT_OR_SHA256_OID_RE.test(entry.def.sha)
+    ) {
+      throw new Error("Invalid classifier definition.");
+    }
     classifierSources[classifierIndex] = { path: entry.def.path, sha: entry.def.sha };
     classifierIndex += 1;
   }
-  const policyShaLower = computePolicyBundleSha(input.policyRaw, classifierSources);
+  let policyShaLower: string;
+  try {
+    policyShaLower = computePolicyBundleSha(input.policyRaw, classifierSources);
+  } catch {
+    throw new Error("Invalid approvals policy bundle.");
+  }
 
   const { prSnapshot, promptPrSnapshot, headShaLower } = snapshotPrInfo(input.pr);
   const checkRunsSnapshot = snapshotCheckRuns(input.checkRuns);
@@ -1143,6 +997,12 @@ export async function evaluateApprovalsPolicy(
     sandboxGateReceipt: receiptSnapshot,
     hasCloudroomBootstrap,
   });
+  if (
+    policy.rules.length === 0 &&
+    evaluateDeterministicWhenDetailed({}, facts).indeterminateCode !== null
+  ) {
+    throw new Error("Invalid changed file path.");
+  }
   const validatedFactReceipt = snapshotOptionalGateReceipt(facts.sandboxGateReceipt);
   const deterministicEvaluations = new Array<{
     readonly rule: ApprovalsPolicy["rules"][number];
@@ -1251,21 +1111,26 @@ export async function evaluateApprovalsPolicy(
     const classifierArg: LoadedClassifier | null =
       clsEntry === undefined ? null : clsEntry.ok ? clsEntry.def : ({} as unknown as LoadedClassifier);
     const budgetRemaining = getClassifierBudgetSnapshot(budget).remaining;
-    const usedBefore = getClassifierBudgetSnapshot(budget).used;
-
     const effectiveBudget =
       executor !== null || budgetRemaining <= 0 ? budget : new ClassifierExecutionBudget(1);
-    const effectiveExecutor: ClassifierExecutor =
+    const baseExecutor: ClassifierExecutor =
       executor ??
       (async () => ({
         ok: false,
         errorCode: "execution_failed",
         error: "Classifier executor is not configured.",
       }));
+    const effectiveExecutor: ClassifierExecutor =
+      executor === null
+        ? baseExecutor
+        : async (executorInput) => {
+            classifierCallCount += 1;
+            return baseExecutor(executorInput);
+          };
     const filesForCall = executor === null ? cachedFiles ?? Object.freeze([]) : cachedFiles ?? undefined;
     const loaderForCall = executor === null ? undefined : cachedFiles === null ? memoizedLoadFiles : undefined;
 
-    const clsOutcome = await runClassifierWithCache({
+    const rawOutcome = await runClassifierWithCache({
       classifier: classifierArg,
       classifierName: rule.classifier.name,
       repo: repoSlug,
@@ -1288,10 +1153,20 @@ export async function evaluateApprovalsPolicy(
       throw createAbortError();
     }
 
-    const usedAfter = getClassifierBudgetSnapshot(budget).used;
-    if (executor !== null && usedAfter > usedBefore) {
-      classifierCallCount += usedAfter - usedBefore;
-    }
+    const clsOutcome: RunClassifierOutcome =
+      rawOutcome.ok && rawOutcome.source === "live" && rawOutcome.passed && !rawOutcome.cacheable
+        ? {
+            ok: false,
+            name: rawOutcome.name,
+            errorCode: "classifier_error",
+            error: "Classifier approved with incomplete diff evidence.",
+            evaluatedAt: rawOutcome.evaluatedAt,
+            cached: false,
+            cacheable: false,
+            source: "error",
+            comparisonKey: rawOutcome.comparisonKey,
+          }
+        : rawOutcome;
     if (clsOutcome.ok && clsOutcome.cached) {
       classifierCacheHits += 1;
     }
@@ -1332,6 +1207,20 @@ export async function evaluateApprovalsPolicy(
   const classifierCacheObj: Record<string, PinnedCachedClassifierEntry> = {};
   for (let i = 0; i < entries.length; i += 1) {
     const entry = entries[i]!;
+    if (
+      typeof entry.name !== "string" ||
+      typeof entry.classifierSha !== "string" ||
+      !GIT_OR_SHA256_OID_RE.test(entry.classifierSha) ||
+      typeof entry.outcome !== "string" ||
+      typeof entry.reason !== "string" ||
+      typeof entry.passed !== "boolean" ||
+      !Number.isSafeInteger(entry.evaluatedAt) ||
+      hasAnyLineSecret(entry.name) ||
+      hasAnyLineSecret(entry.outcome) ||
+      containsUnsafeReasonSecret(entry.reason)
+    ) {
+      continue;
+    }
     Object.defineProperty(classifierCacheObj, entry.classifierSha, {
       value: entry,
       writable: true,
@@ -1340,15 +1229,14 @@ export async function evaluateApprovalsPolicy(
     });
   }
 
-  const classifierCacheJson = serializeClassifierRunCacheJson(runCache, comparisonKey);
+  const classifierCacheJson = JSON.stringify(classifierCacheObj);
   const verdictJson = formatVerdictJson(combined);
-  const factsFingerprint = computeFactsFingerprint(facts, validatedFactReceipt);
 
   const decision: ApprovalDecision = Object.freeze({
     repo: repoSlug,
     prNumber: prSnapshot.number,
     headSha: headShaLower,
-    baseBranch: prSnapshot.baseBranch,
+    baseBranch: redactFactValue(prSnapshot.baseBranch),
     baseSha: baseShaLower,
     policySha: policyShaLower,
     maxDiffBytes,
@@ -1370,25 +1258,6 @@ export async function evaluateApprovalsPolicy(
     classifierCacheJson,
     verdictJson,
     facts: publicApprovalFacts(facts),
-  });
-
-  AUTHENTICATED_DECISIONS.set(decision, {
-    repoSlug,
-    repoLower,
-    prNumber: prSnapshot.number,
-    headShaLower,
-    baseBranch: prSnapshot.baseBranch,
-    baseShaLower,
-    policyShaLower,
-    maxDiffBytes,
-    comparisonKey,
-    factsFingerprint,
-    verdict: combined.verdict,
-    requiredSeats: combined.requiredSeats,
-    failClosedTriggered: combined.failClosedTriggered,
-    classifierErrorsCount: combined.classifierErrors.length,
-    deterministicErrorsCount: combined.deterministicErrors.length,
-    erroredRuleIdsCount: combined.erroredRuleIds.length,
   });
 
   return decision;
