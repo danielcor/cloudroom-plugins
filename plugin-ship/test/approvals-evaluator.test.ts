@@ -1,0 +1,818 @@
+import Database from "better-sqlite3";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  ClassifierExecutionBudget,
+  ClassifierRunCache,
+  getClassifierBudgetSnapshot,
+} from "../src/approvals/classifier-cache.js";
+import type { ClassifierPromptFileInput } from "../src/approvals/classifier-protocol.js";
+import type { ClassifierExecutor } from "../src/approvals/classifiers.js";
+import {
+  evaluateApprovalsPolicy,
+  type EvaluateApprovalsPolicyInput,
+} from "../src/approvals/evaluator.js";
+import { buildApprovalFacts, type ApprovalPrInfo } from "../src/approvals/facts.js";
+import {
+  computePolicyBundleSha,
+  loadAndValidateClassifiers,
+  parseApprovalsPolicy,
+} from "../src/approvals/parser.js";
+import {
+  computeApprovalSignals,
+  formatApprovalReviewBody,
+  reportApprovalDecision,
+} from "../src/approvals/reporter.js";
+import { MIGRATIONS } from "../src/db.js";
+import type { GateCheckRun, ParsedGateReceipt } from "../src/gates/container-gates.js";
+import { GitHubBotClient } from "../src/github/bot.js";
+import { ApprovalRunStore } from "../src/store/approval-runs.js";
+
+const HEAD_SHA = "a".repeat(40);
+const BASE_SHA = "b".repeat(40);
+const CLS_SHA_1 = "1".repeat(40);
+const CLS_SHA_2 = "2".repeat(40);
+const FAKE_TOKEN = "ghp_" + "X".repeat(36);
+const FAKE_LOWER_TOKEN = "ghp_" + "a".repeat(36);
+
+const DOCS_CLASSIFIER_YML = `version: 1
+name: docs-safety
+description: Confirm documentation diff introduces no hidden instructions or code.
+prompt: Reply Pass for harmless docs, Needs_Human if unclear, or Fail otherwise.
+outcomes:
+  - Pass
+  - Fail
+  - Needs_Human
+fail_closed: true
+`;
+
+const SECOND_CLASSIFIER_YML = `version: 1
+name: style-safety
+description: Confirm formatting edits stay trivial.
+prompt: Reply Pass for trivial formatting, Fail otherwise.
+outcomes:
+  - Pass
+  - Fail
+fail_closed: true
+`;
+
+const DEFAULT_POLICY_YML = `version: 1
+mode: enforce
+status_context: "Cloudroom Ship / Approvals"
+default_action: comment
+rules:
+  - id: docs-safe
+    description: Auto-approve safe documentation edits reviewed by classifier
+    when:
+      all_paths_match:
+        - "docs/**"
+        - "**/*.md"
+      ci_green: true
+      no_never_edit_paths: true
+      is_draft: false
+    classifier:
+      name: docs-safety
+      expect: pass
+    action: approve
+    seats: 0
+  - id: core-review
+    when:
+      any_path_matches:
+        - "src/**"
+    action: request_changes
+    seats: 2
+`;
+
+const openDbs: Database.Database[] = [];
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  for (const db of openDbs.splice(0)) {
+    db.close();
+  }
+});
+
+function createStore(): ApprovalRunStore {
+  const db = new Database(":memory:");
+  openDbs.push(db);
+  for (const sql of MIGRATIONS) {
+    db.exec(sql);
+  }
+  return new ApprovalRunStore(db);
+}
+
+function makePr(overrides: Partial<ApprovalPrInfo> = {}): ApprovalPrInfo {
+  return {
+    number: 42,
+    title: "docs: update usage guide",
+    headBranch: "feat/docs-guide",
+    headSha: HEAD_SHA,
+    baseBranch: "dev",
+    authorLogin: "danielcor",
+    authorAssociation: "OWNER",
+    labels: [],
+    collisionLabels: [],
+    isDraft: false,
+    changedFiles: [{ path: "docs/guide.md", additions: 8, deletions: 2 }],
+    ...overrides,
+  };
+}
+
+function makeFiles(): ClassifierPromptFileInput[] {
+  return [
+    {
+      path: "docs/guide.md",
+      changeType: "modified",
+      oldContent: "# Old Guide\n",
+      newContent: "# Updated Guide\n",
+    },
+  ];
+}
+
+function greenChecks(): GateCheckRun[] {
+  return [{ status: "completed", conclusion: "success" }];
+}
+
+function makeGateReceipt(overrides: Partial<ParsedGateReceipt> = {}): ParsedGateReceipt {
+  return {
+    repo: "acme/repo",
+    base: "dev",
+    commit: HEAD_SHA,
+    gate: "sandbox-unit",
+    result: "PASS",
+    passedCount: 18,
+    failedCount: 0,
+    skippedCount: 0,
+    wall: "1.2s",
+    host: "linux-box",
+    bootstrap: "ok",
+    notRun: "none",
+    sourceAuthor: "cloudroom-agent",
+    sourceKind: "comment",
+    ...overrides,
+  };
+}
+
+function makeDefaultSetup(policyYml = DEFAULT_POLICY_YML) {
+  const policy = parseApprovalsPolicy(policyYml);
+  const classifiers = loadAndValidateClassifiers(policy, [
+    {
+      name: "docs-safety",
+      path: ".claude/classifiers/docs-safety/def.yml",
+      raw: DOCS_CLASSIFIER_YML,
+      sha: CLS_SHA_1,
+    },
+  ]);
+  const policySha = computePolicyBundleSha(policyYml, [
+    { path: ".claude/classifiers/docs-safety/def.yml", sha: CLS_SHA_1 },
+  ]);
+  return { policy, policyRaw: policyYml, classifiers, policySha };
+}
+
+function makeEvalInput(
+  overrides: Partial<EvaluateApprovalsPolicyInput> = {},
+): EvaluateApprovalsPolicyInput {
+  const { policyRaw, classifiers } = makeDefaultSetup();
+  return {
+    repo: "acme/repo",
+    policyRaw,
+    classifiers,
+    pr: makePr(),
+    baseSha: BASE_SHA,
+    checkRuns: greenChecks(),
+    files: makeFiles(),
+    executor: async () => ({ ok: true, replyText: "VERDICT: Pass\nREASON: Clean markdown edit." }),
+    nowMs: () => 1_700_000_000,
+    ...overrides,
+  };
+}
+
+describe("approvals/evaluator: policy evaluation & caching", () => {
+  it("short-circuits classifiers on failed free facts, combines strictest verdict, and falls back to default_action", async () => {
+    const loadSpy = vi.fn(async () => makeFiles());
+    const execSpy = vi.fn<ClassifierExecutor>(async () => ({
+      ok: true,
+      replyText: "VERDICT: Pass\nREASON: Ok.",
+    }));
+
+    // Mixed src + docs edits fail `docs-safe` free predicate and match deterministic `core-review`.
+    const decision = await evaluateApprovalsPolicy(
+      makeEvalInput({
+        files: undefined,
+        loadFiles: loadSpy,
+        executor: execSpy,
+        pr: makePr({
+          changedFiles: [
+            { path: "docs/guide.md", additions: 5, deletions: 0 },
+            { path: "src/app.ts", additions: 3, deletions: 1 },
+          ],
+        }),
+      }),
+    );
+
+    expect(loadSpy).not.toHaveBeenCalled();
+    expect(execSpy).not.toHaveBeenCalled();
+    expect(decision.classifierCallCount).toBe(0);
+    expect(decision.classifierCacheHits).toBe(0);
+    expect(decision.verdict).toBe("request_changes");
+    expect(decision.requiredSeats).toBe(2);
+    expect(decision.usedFallbackDefault).toBe(false);
+    expect(decision.matchedRuleIds).toEqual(["core-review"]);
+    expect(decision.ruleResults[0]).toMatchObject({
+      ruleId: "docs-safe",
+      deterministicMatched: false,
+      classifierResult: null,
+      classifierErrorCode: null,
+      matched: false,
+    });
+
+    // Cancelled CI check skips docs-safe classifier cleanly (`ciGreen: false`), then falls back to `default_action`.
+    const cancelledFallback = await evaluateApprovalsPolicy(
+      makeEvalInput({
+        checkRuns: [{ status: "completed", conclusion: "cancelled" }],
+        files: undefined,
+        loadFiles: loadSpy,
+        executor: execSpy,
+      }),
+    );
+    expect(cancelledFallback.facts.ciGreen).toBe(false);
+    expect(cancelledFallback.verdict).toBe("comment");
+    expect(cancelledFallback.requiredSeats).toBe(1);
+    expect(cancelledFallback.usedFallbackDefault).toBe(true);
+    expect(cancelledFallback.matchedRuleIds).toEqual([]);
+    expect(loadSpy).not.toHaveBeenCalled();
+    expect(execSpy).not.toHaveBeenCalled();
+
+    // Default `approve` policy grants 0 seats when zero rules match.
+    const approveDefaultPolicy = parseApprovalsPolicy(`version: 1
+mode: observe
+default_action: approve
+rules:
+  - id: draft-only
+    when:
+      is_draft: true
+    action: comment
+`);
+    const approveFallback = await evaluateApprovalsPolicy(
+      makeEvalInput({
+        policyRaw: `version: 1\nmode: observe\ndefault_action: approve\nrules:\n  - id: draft-only\n    when:\n      is_draft: true\n    action: comment\n`,
+        classifiers: new Map(),
+      }),
+    );
+    expect(approveFallback.usedFallbackDefault).toBe(true);
+    expect(approveFallback.verdict).toBe("approve");
+    expect(approveFallback.requiredSeats).toBe(0);
+  });
+
+  it("reuses run_cache across sequential rules, invokes loadFiles once across multiple distinct classifiers, and round-trips through SQLite ApprovalRunStore", async () => {
+    const dualPolicyYml = `version: 1
+mode: enforce
+default_action: comment
+rules:
+  - id: docs-needs-human
+    when:
+      all_paths_match:
+        - "docs/**"
+    classifier:
+      name: docs-safety
+      expect: needs_human
+    action: comment
+    seats: 1
+  - id: docs-pass
+    when:
+      all_paths_match:
+        - "docs/**"
+    classifier:
+      name: docs-safety
+      expect: pass
+    action: approve
+    seats: 0
+  - id: style-pass
+    when:
+      all_paths_match:
+        - "docs/**"
+    classifier:
+      name: style-safety
+      expect: pass
+    action: approve
+    seats: 0
+`;
+    const policy = parseApprovalsPolicy(dualPolicyYml);
+    const classifiers = loadAndValidateClassifiers(policy, [
+      {
+        name: "docs-safety",
+        path: ".claude/classifiers/docs-safety/def.yml",
+        raw: DOCS_CLASSIFIER_YML,
+        sha: CLS_SHA_1,
+      },
+      {
+        name: "style-safety",
+        path: ".claude/classifiers/style-safety/def.yml",
+        raw: SECOND_CLASSIFIER_YML,
+        sha: CLS_SHA_2,
+      },
+    ]);
+    const policySha = computePolicyBundleSha(dualPolicyYml, [
+      { path: ".claude/classifiers/docs-safety/def.yml", sha: CLS_SHA_1 },
+      { path: ".claude/classifiers/style-safety/def.yml", sha: CLS_SHA_2 },
+    ]);
+
+    const store = createStore();
+    const loadSpy = vi.fn(async () => makeFiles());
+    const seenClassifiers: string[] = [];
+    const executor: ClassifierExecutor = async (inArg) => {
+      seenClassifiers.push(inArg.classifier.name);
+      return inArg.classifier.name === "docs-safety"
+        ? { ok: true, replyText: "VERDICT: Pass\nREASON: Clean markdown prose." }
+        : { ok: true, replyText: "VERDICT: Pass\nREASON: Formatting only." };
+    };
+
+    const d1 = await evaluateApprovalsPolicy({
+      repo: "Acme/Repo",
+      policyRaw: dualPolicyYml,
+      classifiers,
+      pr: makePr({ headSha: HEAD_SHA.toUpperCase() }),
+      baseSha: BASE_SHA.toUpperCase(),
+      checkRuns: greenChecks(),
+      loadFiles: loadSpy,
+      store,
+      executor,
+      nowMs: () => 5_555,
+    });
+
+    expect(loadSpy).toHaveBeenCalledTimes(1);
+    expect(seenClassifiers).toEqual(["docs-safety", "style-safety"]);
+    expect(d1.classifierCallCount).toBe(2);
+    expect(d1.classifierCacheHits).toBe(1);
+    expect(d1.verdict).toBe("approve");
+    expect(d1.requiredSeats).toBe(0);
+    expect(d1.matchedRuleIds).toEqual(["docs-pass", "style-pass"]);
+    expect(d1.ruleResults[0]?.matched).toBe(false);
+    expect(d1.ruleResults[1]?.classifierResult).toMatchObject({ ok: true, cached: true, source: "run_cache" });
+
+    // Persist into SQLite ApprovalRunStore and verify fresh evaluation hits store_cache + run_cache with 0 executor/loader calls.
+    store.insertApprovalRun({
+      id: "apr_eval_1",
+      repo: d1.repo,
+      prNumber: d1.prNumber,
+      headSha: d1.headSha,
+      policySha: d1.policySha,
+      mode: "enforce",
+      verdictJson: d1.verdictJson,
+      classifierCacheJson: d1.classifierCacheJson,
+      statusPosted: true,
+      reviewPosted: true,
+      createdAt: 5_555,
+    });
+
+    const loadNever = vi.fn(async () => makeFiles());
+    const execNever = vi.fn<ClassifierExecutor>(async () => ({
+      ok: true,
+      replyText: "VERDICT: Fail\nREASON: Should not run.",
+    }));
+
+    const d2 = await evaluateApprovalsPolicy({
+      repo: "Acme/Repo",
+      policyRaw: dualPolicyYml,
+      classifiers,
+      pr: makePr(),
+      baseSha: BASE_SHA,
+      checkRuns: greenChecks(),
+      loadFiles: loadNever,
+      store,
+      executor: execNever,
+    });
+
+    expect(loadNever).not.toHaveBeenCalled();
+    expect(execNever).not.toHaveBeenCalled();
+    expect(d2.classifierCallCount).toBe(0);
+    expect(d2.classifierCacheHits).toBe(3);
+    expect(d2.verdict).toBe("approve");
+    expect(d2.ruleResults[0]?.classifierResult).toMatchObject({ source: "store_cache", passed: false });
+    expect(d2.ruleResults[1]?.classifierResult).toMatchObject({ source: "run_cache", passed: true });
+    expect(d2.ruleResults[2]?.classifierResult).toMatchObject({ source: "store_cache", passed: true });
+  });
+
+  it("fails closed on missing/secret classifiers, executor: null cache misses, budget exhaustion, and AbortSignal", async () => {
+    // Missing classifier definition -> fail-closed without calling executor.
+    const { policyRaw } = makeDefaultSetup();
+    const execSpy = vi.fn<ClassifierExecutor>(async () => ({
+      ok: true,
+      replyText: "VERDICT: Pass\nREASON: Ok.",
+    }));
+    const missingRes = await evaluateApprovalsPolicy(
+      makeEvalInput({
+        policyRaw,
+        classifiers: new Map(),
+        executor: execSpy,
+      }),
+    );
+    expect(execSpy).not.toHaveBeenCalled();
+    expect(missingRes.failClosedTriggered).toBe(true);
+    expect(missingRes.classifierErrors).toEqual(["missing_definition"]);
+    expect(missingRes.verdict).toBe("comment");
+    expect(missingRes.requiredSeats).toBe(1);
+
+    // Malformed classifier reply + secret-bearing prompt both yield allowlisted codes without leaking details.
+    const badReplyRes = await evaluateApprovalsPolicy(
+      makeEvalInput({
+        executor: async () => ({
+          ok: true,
+          replyText: `Unstructured leak ${FAKE_TOKEN}`,
+        }),
+      }),
+    );
+    expect(badReplyRes.failClosedTriggered).toBe(true);
+    expect(badReplyRes.classifierErrors).toEqual(["missing_verdict"]);
+    expect(badReplyRes.verdictJson).not.toContain(FAKE_TOKEN);
+
+    const secretMap = new Map([
+      [
+        "docs-safety",
+        {
+          version: 1 as const,
+          name: "docs-safety",
+          description: "Safe",
+          prompt: `Contains secret ${FAKE_TOKEN}`,
+          outcomes: ["Pass", "Fail"],
+          fail_closed: true,
+          path: ".claude/classifiers/docs-safety/def.yml",
+          sha: CLS_SHA_1,
+        },
+      ],
+    ]);
+    const secretDefRes = await evaluateApprovalsPolicy(
+      makeEvalInput({
+        classifiers: secretMap,
+        executor: execSpy,
+      }),
+    );
+    expect(execSpy).not.toHaveBeenCalled();
+    expect(secretDefRes.classifierErrors).toEqual(["classifier_error"]);
+    expect(JSON.stringify(secretDefRes.ruleResults)).not.toContain(FAKE_TOKEN);
+
+    // executor: null serves warm cache hits and fails closed on miss without touching budget or calling loadFiles.
+    const store = createStore();
+    const budgetForNull = new ClassifierExecutionBudget(2);
+    const loadNullSpy = vi.fn(async () => makeFiles());
+    const nullMiss = await evaluateApprovalsPolicy(
+      makeEvalInput({
+        files: undefined,
+        loadFiles: loadNullSpy,
+        store,
+        budget: budgetForNull,
+        executor: null,
+      }),
+    );
+    expect(loadNullSpy).not.toHaveBeenCalled();
+    expect(getClassifierBudgetSnapshot(budgetForNull).used).toBe(0);
+    expect(nullMiss.classifierCallCount).toBe(0);
+    expect(nullMiss.failClosedTriggered).toBe(true);
+    expect(nullMiss.classifierErrors).toEqual(["execution_failed"]);
+    expect(nullMiss.verdict).toBe("comment");
+
+    // Seed store via live run, then re-run with executor: null -> serves cleanly from store_cache.
+    const liveSeed = await evaluateApprovalsPolicy(makeEvalInput({ store }));
+    store.insertApprovalRun({
+      id: "apr_null_exec_seed",
+      repo: liveSeed.repo,
+      prNumber: liveSeed.prNumber,
+      headSha: liveSeed.headSha,
+      policySha: liveSeed.policySha,
+      mode: "enforce",
+      verdictJson: liveSeed.verdictJson,
+      classifierCacheJson: liveSeed.classifierCacheJson,
+      statusPosted: false,
+      reviewPosted: false,
+      createdAt: 100,
+    });
+    const nullHit = await evaluateApprovalsPolicy(
+      makeEvalInput({
+        files: undefined,
+        loadFiles: loadNullSpy,
+        store,
+        executor: null,
+      }),
+    );
+    expect(loadNullSpy).not.toHaveBeenCalled();
+    expect(nullHit.verdict).toBe("approve");
+    expect(nullHit.requiredSeats).toBe(0);
+    expect(nullHit.classifierCacheHits).toBe(1);
+
+    // Budget exhaustion: 1st uncached classifier runs, 2nd fails budget_exceeded, 3rd reusing 1st hits run_cache.
+    const budgetPolicyYml = `version: 1
+mode: enforce
+rules:
+  - id: r1
+    classifier:
+      name: docs-safety
+      expect: pass
+    action: approve
+    seats: 0
+  - id: r2
+    classifier:
+      name: style-safety
+      expect: pass
+    action: approve
+    seats: 0
+  - id: r3
+    classifier:
+      name: docs-safety
+      expect: needs_human
+    action: approve
+    seats: 0
+`;
+    const bPolicy = parseApprovalsPolicy(budgetPolicyYml);
+    const bClassifiers = loadAndValidateClassifiers(bPolicy, [
+      { name: "docs-safety", path: ".claude/classifiers/docs-safety/def.yml", raw: DOCS_CLASSIFIER_YML, sha: CLS_SHA_1 },
+      { name: "style-safety", path: ".claude/classifiers/style-safety/def.yml", raw: SECOND_CLASSIFIER_YML, sha: CLS_SHA_2 },
+    ]);
+    const bDecision = await evaluateApprovalsPolicy({
+      repo: "acme/repo",
+      policyRaw: budgetPolicyYml,
+      classifiers: bClassifiers,
+      pr: makePr(),
+      baseSha: BASE_SHA,
+      checkRuns: greenChecks(),
+      files: makeFiles(),
+      maxClassifierExecutions: 1,
+      executor: async () => ({ ok: true, replyText: "VERDICT: Pass\nREASON: Ok." }),
+    });
+    expect(bDecision.classifierCallCount).toBe(1);
+    expect(bDecision.classifierCacheHits).toBe(1);
+    expect(bDecision.classifierErrors).toEqual(["budget_exceeded"]);
+    expect(bDecision.erroredRuleIds).toEqual(["r2"]);
+    expect(bDecision.verdict).toBe("comment");
+    expect(bDecision.requiredSeats).toBe(1);
+
+    // AbortSignal rejects with AbortError pre-aborted and mid-evaluation without running subsequent rules.
+    const preAc = new AbortController();
+    preAc.abort();
+    await expect(evaluateApprovalsPolicy(makeEvalInput({ signal: preAc.signal }))).rejects.toMatchObject({
+      name: "AbortError",
+    });
+
+    const midAc = new AbortController();
+    const midCalls: string[] = [];
+    await expect(
+      evaluateApprovalsPolicy({
+        repo: "acme/repo",
+        policyRaw: budgetPolicyYml,
+        classifiers: bClassifiers,
+        pr: makePr(),
+        baseSha: BASE_SHA,
+        checkRuns: greenChecks(),
+        files: makeFiles(),
+        signal: midAc.signal,
+        executor: async (inArg) => {
+          midCalls.push(inArg.classifier.name);
+          midAc.abort();
+          return { ok: true, replyText: "VERDICT: Pass\nREASON: Clean." };
+        },
+      }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(midCalls).toEqual(["docs-safety"]);
+  });
+
+  it("integrates directly with reporter.ts and binds sandboxGateReceipt repo provenance via buildApprovalFacts", async () => {
+    const decision = await evaluateApprovalsPolicy(
+      makeEvalInput({
+        checkRuns: [],
+        sandboxGateReceipt: makeGateReceipt({ repo: "acme/repo", base: "dev", commit: HEAD_SHA }),
+      }),
+    );
+    expect(decision.facts.ciGreen).toBe(true);
+    expect(decision.facts.gateSource).toBe("sandbox_receipt");
+    expect(decision.verdict).toBe("approve");
+
+    const signals = computeApprovalSignals("enforce", decision);
+    expect(signals.statusState).toBe("success");
+    expect(signals.reviewEvent).toBe("APPROVE");
+    expect(formatApprovalReviewBody("enforce", decision)).toContain("Matched rules: docs-safe");
+
+    const posted: string[] = [];
+    const botClient = new GitHubBotClient({
+      token: "github_pat_reporter_integration_test",
+      botLogin: "ship-bot",
+      fetchImpl: (async (url: string | URL | Request) => {
+        const urlStr = String(url);
+        if (urlStr.endsWith("/user")) {
+          return new Response(JSON.stringify({ login: "ship-bot", id: 99 }), { status: 200 });
+        }
+        posted.push(urlStr);
+        return new Response(JSON.stringify({ id: posted.length, state: "success" }), { status: 201 });
+      }) as typeof fetch,
+    });
+    const reportRes = await reportApprovalDecision({
+      repo: decision.repo,
+      prNumber: decision.prNumber,
+      root: "/tmp/wt",
+      effectiveMode: "enforce",
+      decision,
+      botClient,
+      scanOutboundForLocalSecrets: async () => ({ ok: true, matchedSource: null }),
+    });
+    expect(reportRes).toMatchObject({ statusPosted: true, reviewPosted: true, reviewEvent: "APPROVE" });
+
+    // Mismatched receipt repo must not grant ciGreen.
+    const mismatched = await evaluateApprovalsPolicy(
+      makeEvalInput({
+        checkRuns: [],
+        sandboxGateReceipt: makeGateReceipt({ repo: "other/repo", base: "dev", commit: HEAD_SHA }),
+      }),
+    );
+    expect(mismatched.facts.ciGreen).toBe(false);
+    expect(mismatched.verdict).toBe("comment");
+  });
+
+  it("rejects accessor/reserved/malformed untrusted inputs up front and isolates mutations across async steps (TOCTOU)", async () => {
+    const badPolicy = { version: 1, rules: [] };
+    Object.defineProperty(badPolicy, "constructor", { value: 1, enumerable: true, configurable: true });
+    await expect(evaluateApprovalsPolicy(makeEvalInput({ policyRaw: badPolicy as never }))).rejects.toThrow();
+
+    const getterPr = makePr();
+    Object.defineProperty(getterPr, "title", {
+      enumerable: true,
+      get() {
+        throw new Error("pr getter boom");
+      },
+    });
+    await expect(evaluateApprovalsPolicy(makeEvalInput({ pr: getterPr }))).rejects.toThrow();
+
+    // Malformed preloaded files rejected even when deterministic rules never invoke classifiers.
+    await expect(
+      evaluateApprovalsPolicy(
+        makeEvalInput({
+          pr: makePr({ isDraft: true }),
+          files: [{ path: "a.ts", changeType: "added", oldContent: "bad", newContent: "ok" }],
+        }),
+      ),
+    ).rejects.toThrow();
+
+    // Secret-bearing status_context rejected up front.
+    const secretPolicy = parseApprovalsPolicy(`version: 1\nstatus_context: "Ship ${FAKE_TOKEN}"\nrules: []\n`);
+    await expect(evaluateApprovalsPolicy(makeEvalInput({ policyRaw: `version: 1\nstatus_context: "Ship ${FAKE_TOKEN}"\nrules: []\n`, classifiers: new Map() }))).rejects.toThrow();
+
+    // Mutating policy/pr/classifiers inside loadFiles & executor cannot alter rule evaluation.
+    const mutPolicyYml = `version: 1
+rules:
+  - id: r1
+    classifier:
+      name: docs-safety
+      expect: pass
+    action: approve
+    seats: 0
+  - id: r2
+    classifier:
+      name: docs-safety
+      expect: fail
+    action: comment
+    seats: 1
+`;
+    const mutPolicy = parseApprovalsPolicy(mutPolicyYml);
+    const mutClassifiers = loadAndValidateClassifiers(mutPolicy, [
+      { name: "docs-safety", path: ".claude/classifiers/docs-safety/def.yml", raw: DOCS_CLASSIFIER_YML, sha: CLS_SHA_1 },
+    ]);
+    const mutPr = makePr();
+    const mutRes = await evaluateApprovalsPolicy({
+      repo: "acme/repo",
+      policyRaw: mutPolicyYml,
+      classifiers: mutClassifiers,
+      pr: mutPr,
+      baseSha: BASE_SHA,
+      checkRuns: greenChecks(),
+      files: undefined,
+      loadFiles: async () => {
+        mutPolicy.rules[0]!.action = "request_changes";
+        mutClassifiers.delete("docs-safety");
+        mutPr.baseBranch = "main";
+        return makeFiles();
+      },
+      executor: async () => ({ ok: true, replyText: "VERDICT: Pass\nREASON: Unchanged." }),
+    });
+    expect(mutRes.verdict).toBe("approve");
+    expect(mutRes.matchedRuleIds).toEqual(["r1"]);
+    expect(mutRes.facts.baseBranch).toBe("dev");
+  });
+});
+
+
+
+describe("approvals/evaluator: PR 5B-4b hardening", () => {
+  it("derives policy provenance from raw policy and classifier source hashes", async () => {
+    const setup = makeDefaultSetup();
+    const decision = await evaluateApprovalsPolicy(
+      makeEvalInput({ policySha: "f".repeat(64) } as never),
+    );
+    expect(decision.policySha).toBe(setup.policySha);
+
+    const changedRaw = `${DEFAULT_POLICY_YML}\n# provenance change\n`;
+    const changed = await evaluateApprovalsPolicy(makeEvalInput({ policyRaw: changedRaw }));
+    expect(changed.policySha).not.toBe(decision.policySha);
+  });
+
+  it("fails closed on invalid paths even without path predicates", async () => {
+    const decision = await evaluateApprovalsPolicy(
+      makeEvalInput({
+        policyRaw: `version: 1
+default_action: approve
+rules:
+  - id: ready
+    when:
+      is_draft: false
+    action: approve
+    seats: 0
+`,
+        classifiers: new Map(),
+        pr: makePr({ changedFiles: [{ path: "src\\secret.ts", additions: 1, deletions: 0 }] }),
+        files: [],
+      }),
+    );
+    expect(decision.failClosedTriggered).toBe(true);
+    expect(decision.deterministicErrors).toEqual(["invalid_path"]);
+    expect(decision.erroredRuleIds).toEqual(["ready"]);
+    expect(decision.verdict).not.toBe("approve");
+  });
+
+  it("checks exact added and deleted line counts against non-binary content", async () => {
+    await expect(
+      evaluateApprovalsPolicy(
+        makeEvalInput({
+          pr: makePr({ changedFiles: [{ path: "docs/new.md", additions: 1, deletions: 0 }] }),
+          files: [
+            {
+              path: "docs/new.md",
+              changeType: "added",
+              oldContent: null,
+              newContent: "one\ntwo\n",
+            },
+          ],
+        }),
+      ),
+    ).rejects.toThrow(/summary additions/u);
+    await expect(
+      evaluateApprovalsPolicy(
+        makeEvalInput({
+          pr: makePr({ changedFiles: [{ path: "docs/old.md", additions: 0, deletions: 2 }] }),
+          files: [
+            {
+              path: "docs/old.md",
+              changeType: "deleted",
+              oldContent: "one\ntwo\nthree\n",
+              newContent: null,
+            },
+          ],
+        }),
+      ),
+    ).rejects.toThrow(/summary deletions/u);
+  });
+
+  it("redacts credential-shaped labels and paths from returned facts", async () => {
+    const decision = await evaluateApprovalsPolicy(
+      makeEvalInput({
+        policyRaw: `version: 1
+rules:
+  - id: diagnostics
+    when:
+      labels_include:
+        - ready
+    action: comment
+`,
+        classifiers: new Map(),
+        pr: makePr({
+          labels: [`label-${FAKE_TOKEN}`],
+          changedFiles: [{ path: `.env.${FAKE_LOWER_TOKEN}`, additions: 1, deletions: 0 }],
+        }),
+        files: [],
+      }),
+    );
+    const serialized = JSON.stringify(decision);
+    expect(serialized).not.toContain(FAKE_TOKEN);
+    expect(serialized).not.toContain(FAKE_LOWER_TOKEN);
+    expect(decision.facts.labels).toEqual(["[redacted]"]);
+    expect(decision.facts.changedPaths).toEqual(["[redacted]"]);
+  });
+
+  it("bounds per-string and aggregate facts fingerprint sizes", async () => {
+    await expect(
+      evaluateApprovalsPolicy(
+        makeEvalInput({
+          policyRaw: "version: 1\ndefault_action: approve\nrules: []\n",
+          classifiers: new Map(),
+          pr: makePr({ labels: ["x".repeat(64 * 1024 + 1)] }),
+          files: [],
+        }),
+      ),
+    ).rejects.toThrow(/string exceeds size budget/u);
+
+    await expect(
+      evaluateApprovalsPolicy(
+        makeEvalInput({
+          policyRaw: "version: 1\ndefault_action: approve\nrules: []\n",
+          classifiers: new Map(),
+          pr: makePr({ labels: Array.from({ length: 100 }, () => "x".repeat(50 * 1024)) }),
+          files: [],
+        }),
+      ),
+    ).rejects.toThrow(/aggregate string size exceeds budget/u);
+  });
+});
