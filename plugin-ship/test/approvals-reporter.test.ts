@@ -973,6 +973,31 @@ describe("approvals reporter & outbound guards (PR 5B-2)", () => {
       }
     }
 
+    let secretSetterCalls = 0;
+    Object.defineProperty(Array.prototype, "0", {
+      configurable: true,
+      set() {
+        secretSetterCalls += 1;
+      },
+    });
+    try {
+      expect(() =>
+        formatApprovalReviewBody(
+          "enforce",
+          makeDecision({ matchedRuleIds: ["sk-require-security-review"] }),
+        ),
+      ).toThrow(/Invalid approval rule id/u);
+      expect(() =>
+        formatApprovalReviewBody(
+          "enforce",
+          makeDecision({ erroredRuleIds: ["sk-require-security-review"] }),
+        ),
+      ).toThrow(/Invalid approval errored rule id/u);
+    } finally {
+      delete (Array.prototype as unknown as Record<string, unknown>)["0"];
+    }
+    expect(secretSetterCalls).toBe(0);
+
     let modeCoercions = 0;
     const invalidMode = {
       toString() {
