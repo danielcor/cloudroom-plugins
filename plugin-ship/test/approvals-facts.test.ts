@@ -594,23 +594,19 @@ describe("deterministic error precedence", () => {
   });
 
   it("preserves glob budget failure over later path errors", () => {
-    const manyGlobs = Array.from({ length: 100 }, (_, i) => `pkg-${i}/**/item-*-*.ts`);
+    const longPath = "a".repeat(1000);
     const facts = buildApprovalFacts(
       makePr({
         changedFiles: [
-          ...Array.from({ length: 999 }, (_, i) => ({
-            path: `src/dir/file-${i}-padding.ts`,
-            additions: 1,
-            deletions: 0,
-          })),
+          { path: longPath, additions: 1, deletions: 0 },
           { path: "src\\secret.ts", additions: 1, deletions: 0 },
-        ]
+        ],
       }),
       [],
     );
     expect(
       evaluateDeterministicWhenDetailed(
-        { all_paths_match: manyGlobs, any_path_matches: ["docs/**"] },
+        { all_paths_match: ["*".repeat(1000)], any_path_matches: ["docs/**"] },
         facts,
       ),
     ).toMatchObject({ indeterminate: true, indeterminateCode: "glob_budget_exceeded" });
