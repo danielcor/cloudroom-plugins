@@ -828,6 +828,29 @@ describe("approvals/evaluator: Round 1 security regressions", () => {
     expect(decision.failClosedTriggered).toBe(true);
     expect(decision.classifierErrors).toEqual(["classifier_error"]);
     expect(decision.verdict).not.toBe("approve");
+
+    const blocked = await evaluateApprovalsPolicy(
+      makeEvalInput({
+        policyRaw: `version: 1
+default_action: approve
+rules:
+  - id: must-fail
+    classifier:
+      name: docs-safety
+      expect: fail
+    action: request_changes
+    seats: 0
+`,
+        files: [],
+      }),
+    );
+    expect(blocked.verdict).toBe("request_changes");
+    expect(blocked.classifierErrors).toEqual(["classifier_error"]);
+
+    const truncated = await evaluateApprovalsPolicy(makeEvalInput({ maxDiffBytes: 1 }));
+    expect(truncated.failClosedTriggered).toBe(true);
+    expect(truncated.classifierCache).toEqual({});
+    expect(truncated.classifierCacheJson).toBe("{}");
   });
 
   it("redacts scalar PR metadata and rejects noncanonical classifier sources", async () => {
@@ -839,6 +862,8 @@ describe("approvals/evaluator: Round 1 security regressions", () => {
           baseBranch: `dev-${FAKE_TOKEN}`,
           authorLogin: `user-${FAKE_TOKEN}`,
           authorAssociation: `OWNER-${FAKE_TOKEN}`,
+          labels: ["steward:AKIAIOSFODNN7EXAMPLE"],
+          collisionLabels: ["steward:akiaiosfodnn7example"],
         }),
       }),
     );
@@ -846,6 +871,8 @@ describe("approvals/evaluator: Round 1 security regressions", () => {
     expect(decision.baseBranch).toBe("[redacted]");
     expect(decision.facts.authorLogin).toBe("[redacted]");
     expect(decision.facts.authorAssociation).toBe("[redacted]");
+    expect(decision.facts.collisionLabels).toEqual(["[redacted]"]);
+    expect(JSON.stringify(decision)).not.toContain("akiaiosfodnn7example");
 
     const setup = makeDefaultSetup();
     const classifier = setup.classifiers.get("docs-safety")!;

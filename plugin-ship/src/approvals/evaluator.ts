@@ -59,6 +59,7 @@ import {
   type DeterministicErrorCode,
   buildApprovalFacts,
   evaluateDeterministicWhenDetailed,
+  normalizeLabelForMatch,
 } from "./facts.js";
 import {
   type ApprovalAction,
@@ -815,6 +816,9 @@ function redactFactMetadata(values: readonly string[]): string[] {
 }
 
 function publicApprovalFacts(facts: ApprovalFacts): ApprovalFacts {
+  const unsafeCollisionLabels = new Set(
+    facts.labels.filter((label) => redactFactValue(label) === "[redacted]").map(normalizeLabelForMatch),
+  );
   return {
     ...facts,
     baseBranch: redactFactValue(facts.baseBranch),
@@ -822,7 +826,9 @@ function publicApprovalFacts(facts: ApprovalFacts): ApprovalFacts {
     authorAssociation: redactFactValue(facts.authorAssociation),
     changedPaths: redactFactMetadata(facts.changedPaths),
     labels: redactFactMetadata(facts.labels),
-    collisionLabels: redactFactMetadata(facts.collisionLabels),
+    collisionLabels: facts.collisionLabels.map((label) =>
+      unsafeCollisionLabels.has(label) ? "[redacted]" : redactFactValue(label),
+    ),
     touchedNeverEditPaths: redactFactMetadata(facts.touchedNeverEditPaths),
   };
 }
@@ -1154,12 +1160,12 @@ export async function evaluateApprovalsPolicy(
     }
 
     const clsOutcome: RunClassifierOutcome =
-      rawOutcome.ok && rawOutcome.source === "live" && rawOutcome.passed && !rawOutcome.cacheable
+      rawOutcome.ok && rawOutcome.source === "live" && !rawOutcome.cacheable
         ? {
             ok: false,
             name: rawOutcome.name,
             errorCode: "classifier_error",
-            error: "Classifier approved with incomplete diff evidence.",
+            error: "Classifier returned a result with incomplete diff evidence.",
             evaluatedAt: rawOutcome.evaluatedAt,
             cached: false,
             cacheable: false,

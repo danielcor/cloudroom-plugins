@@ -712,7 +712,6 @@ export async function runClassifierWithCache(input: RunClassifierWithCacheInput)
       resolvedFiles = loadStep.value;
     }
 
-    const cacheable = preloadedCacheable !== null ? preloadedCacheable : isClassifierEvidenceCompleteForCaching({ changedFiles: pr.changedFiles, files: resolvedFiles });
     const promptClassifier: ReadonlyClassifierPromptDef = Object.freeze({ name: classifier.name, description: classifier.description, outcomes: classifier.outcomes, prompt: classifier.prompt });
     let prompt: string;
     try {
@@ -722,6 +721,9 @@ export async function runClassifierWithCache(input: RunClassifierWithCacheInput)
       if (promptStatus !== null) return finishFail(promptStatus);
       throw err;
     }
+    const cacheable =
+      (preloadedCacheable !== null ? preloadedCacheable : isClassifierEvidenceCompleteForCaching({ changedFiles: pr.changedFiles, files: resolvedFiles })) &&
+      !prompt.includes("; TRUNCATED:");
 
     const execStep = await runCancellableStep(
       state,

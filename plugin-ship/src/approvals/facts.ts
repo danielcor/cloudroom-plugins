@@ -255,7 +255,7 @@ function bindProvenanceReceipt(
   return receipt;
 }
 
-function normalizeLabelForMatch(label: string): string {
+export function normalizeLabelForMatch(label: string): string {
   return stripInvisible(label).trim().toLowerCase();
 }
 
