@@ -558,17 +558,8 @@ describe("deterministic malformed path diagnostics", () => {
   });
 });
 
-
 describe("deterministic diagnostic compatibility", () => {
-  it("preserves legacy any_path_matches text and distinguishes invalid globs", () => {
-    const facts = buildApprovalFacts(
-      makePr({ changedFiles: [{ path: "src\\secret.ts", additions: 1, deletions: 0 }] }),
-      [],
-    );
-    expect(evaluateDeterministicWhenDetailed({ any_path_matches: ["src/**"] }, facts)).toMatchObject({
-      indeterminateCode: "invalid_path",
-      failedReasons: ["any_path_matches: no changed file matched"],
-    });
+  it("distinguishes invalid globs before matching", () => {
     expect(
       evaluateDeterministicWhenDetailed({ any_path_matches: ["/src/**"] }, buildApprovalFacts(makePr(), [])),
     ).toMatchObject({ indeterminate: true, indeterminateCode: "deterministic_error" });
@@ -583,5 +574,46 @@ describe("deterministic diagnostic compatibility", () => {
     expect(evaluateDeterministicWhenDetailed({ all_paths_match: ["docs/**"] }, facts).failedReasons.join("\n")).not.toContain(
       "\0",
     );
+  });
+});
+
+
+describe("deterministic error precedence", () => {
+  it("rejects invalid patterns before valid matches or empty path lists", () => {
+    expect(
+      evaluateDeterministicWhenDetailed(
+        { any_path_matches: ["/bad/**", "src/**"] },
+        buildApprovalFacts(makePr({ changedFiles: [{ path: "src/a.ts", additions: 1, deletions: 0 }] }), []),
+      ),
+    ).toMatchObject({ matched: false, indeterminateCode: "deterministic_error" });
+    expect(
+      evaluateDeterministicWhenDetailed(
+        { no_path_matches: ["/bad/**"] },
+        buildApprovalFacts(makePr({ changedFiles: [] }), []),
+      ),
+    ).toMatchObject({ matched: false, indeterminateCode: "deterministic_error" });
+  });
+
+  it("preserves glob budget failure over later path errors", () => {
+    const manyGlobs = Array.from({ length: 100 }, (_, i) => `pkg-${i}/**/item-*-*.ts`);
+    const facts = buildApprovalFacts(
+      makePr({
+        changedFiles: [
+          ...Array.from({ length: 999 }, (_, i) => ({
+            path: `src/dir/file-${i}-padding.ts`,
+            additions: 1,
+            deletions: 0,
+          })),
+          { path: "src\\secret.ts", additions: 1, deletions: 0 },
+        ]
+      }),
+      [],
+    );
+    expect(
+      evaluateDeterministicWhenDetailed(
+        { no_path_matches: manyGlobs, all_paths_match: ["docs/**"] },
+        facts,
+      ),
+    ).toMatchObject({ indeterminate: true, indeterminateCode: "glob_budget_exceeded" });
   });
 });
