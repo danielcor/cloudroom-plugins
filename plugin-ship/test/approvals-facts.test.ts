@@ -542,18 +542,16 @@ describe("deterministic path intake hardening", () => {
 });
 
 describe("deterministic malformed path diagnostics", () => {
-  it("returns invalid_path instead of throwing for non-string runtime paths", () => {
+  it("returns invalid_path with empty-path diagnostics for non-string runtime paths", () => {
+    const facts = buildApprovalFacts(
+      makePr({ changedFiles: [{ path: null as never, additions: 1, deletions: 0 }] }),
+      [],
+    );
+    expect(facts.changedPaths).toEqual([""]);
     for (const when of [{ all_paths_match: ["docs/**"] }, { no_path_matches: ["src/**"] }]) {
-      const facts = buildApprovalFacts(
-        makePr({ changedFiles: [{ path: null as never, additions: 1, deletions: 0 }] }),
-        [],
-      );
-      expect(() => evaluateDeterministicWhenDetailed(when, facts)).not.toThrow();
-      expect(evaluateDeterministicWhenDetailed(when, facts)).toMatchObject({
-        matched: false,
-        indeterminate: true,
-        indeterminateCode: "invalid_path",
-      });
+      const result = evaluateDeterministicWhenDetailed(when, facts);
+      expect(result).toMatchObject({ matched: false, indeterminate: true, indeterminateCode: "invalid_path" });
+      expect(result.failedReasons.join("\n")).not.toContain("\0");
     }
   });
 });
@@ -564,27 +562,30 @@ describe("deterministic diagnostic compatibility", () => {
       evaluateDeterministicWhenDetailed({ any_path_matches: ["/src/**"] }, buildApprovalFacts(makePr(), [])),
     ).toMatchObject({ indeterminate: true, indeterminateCode: "deterministic_error" });
   });
-
-  it("uses an empty-string sentinel for non-string current paths", () => {
-    const facts = buildApprovalFacts(
-      makePr({ changedFiles: [{ path: null as never, additions: 1, deletions: 0 }] }),
-      [],
-    );
-    expect(facts.changedPaths).toEqual([""]);
-    expect(evaluateDeterministicWhenDetailed({ all_paths_match: ["docs/**"] }, facts).failedReasons.join("\n")).not.toContain(
-      "\0",
-    );
-  });
 });
 
 describe("deterministic error precedence", () => {
   it("rejects invalid patterns before valid matches or empty path lists", () => {
     expect(
       evaluateDeterministicWhenDetailed(
-        { any_path_matches: ["/bad/**", "src/**"] },
+        { any_path_matches: ["src/**", "/bad/**"] },
         buildApprovalFacts(makePr({ changedFiles: [{ path: "src/a.ts", additions: 1, deletions: 0 }] }), []),
       ),
     ).toMatchObject({ matched: false, indeterminateCode: "deterministic_error" });
+    expect(
+      evaluateDeterministicWhenDetailed(
+        { any_path_matches: ["src/**"] },
+        buildApprovalFacts(
+          makePr({
+            changedFiles: [
+              { path: "src/a.ts", additions: 1, deletions: 0 },
+              { path: "src\\secret.ts", additions: 1, deletions: 0 },
+            ],
+          }),
+          [],
+        ),
+      ),
+    ).toMatchObject({ matched: false, indeterminateCode: "invalid_path" });
     expect(
       evaluateDeterministicWhenDetailed(
         { no_path_matches: ["/bad/**"] },
@@ -609,6 +610,13 @@ describe("deterministic error precedence", () => {
         { all_paths_match: ["*".repeat(1000)], any_path_matches: ["docs/**"] },
         facts,
       ),
-    ).toMatchObject({ indeterminate: true, indeterminateCode: "glob_budget_exceeded" });
+    ).toMatchObject({
+      indeterminate: true,
+      indeterminateCode: "glob_budget_exceeded",
+      failedReasons: [
+        "all_paths_match: glob evaluation work budget exceeded",
+        "any_path_matches: no changed file matched",
+      ],
+    });
   });
 });
