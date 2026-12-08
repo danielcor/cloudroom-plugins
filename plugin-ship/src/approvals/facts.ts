@@ -432,7 +432,7 @@ export function evaluateDeterministicWhenDetailed(
         if (!matchedFile) nonMatching.push(formatPathLabel(file));
       }
       if (budgetExceeded) {
-          indeterminateCode = "glob_budget_exceeded";
+        indeterminateCode = "glob_budget_exceeded";
         failedReasons.push("all_paths_match: glob evaluation work budget exceeded");
       } else if (nonMatching.length > 0) {
         failedReasons.push(`all_paths_match: ${nonMatching.slice(0, 3).join(", ")} outside allowed globs`);

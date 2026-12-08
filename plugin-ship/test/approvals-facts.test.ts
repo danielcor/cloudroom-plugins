@@ -548,10 +548,23 @@ describe("deterministic malformed path diagnostics", () => {
       [],
     );
     expect(facts.changedPaths).toEqual([""]);
-    for (const when of [{ all_paths_match: ["docs/**"] }, { no_path_matches: ["src/**"] }]) {
-      const result = evaluateDeterministicWhenDetailed(when, facts);
-      expect(result).toMatchObject({ matched: false, indeterminate: true, indeterminateCode: "invalid_path" });
-      expect(result.failedReasons.join("\n")).not.toContain("\0");
+    const cases = [
+      {
+        when: { all_paths_match: ["docs/**"] },
+        failedReasons: ["all_paths_match: (empty path) outside allowed globs"],
+      },
+      {
+        when: { no_path_matches: ["src/**"] },
+        failedReasons: ["no_path_matches: excluded or unsafe file(s) touched ((empty path))"],
+      },
+    ];
+    for (const { when, failedReasons } of cases) {
+      expect(evaluateDeterministicWhenDetailed(when, facts)).toEqual({
+        matched: false,
+        indeterminate: true,
+        indeterminateCode: "invalid_path",
+        failedReasons,
+      });
     }
   });
 });
