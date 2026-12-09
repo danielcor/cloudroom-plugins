@@ -164,33 +164,13 @@ export interface EvaluateApprovalsPolicyInput {
   readonly nowMs?: () => number;
 }
 
-const AUTHENTICATED_DECISIONS = new WeakMap<ApprovalDecision, string>();
+const AUTHENTICATED_DECISIONS = new WeakMap<ApprovalDecision, { fingerprint: string; mode: string }>();
 
 function computeFactsFingerprint(
   facts: ApprovalFacts,
   receipt: ParsedGateReceipt | null,
 ): string {
   return createHash("sha256").update(JSON.stringify({ ...facts, sandboxGateReceipt: receipt })).digest("hex");
-}
-
-function assertRawPrMetadataBudget(pr: ApprovalPrInfo): void {
-  let aggregateLength = 0;
-  const values = [
-    pr.title,
-    pr.headBranch,
-    pr.baseBranch,
-    pr.authorLogin,
-    pr.authorAssociation,
-    ...pr.labels,
-    ...(pr.collisionLabels ?? []),
-  ];
-  for (const value of values) {
-    if (value.length > 64 * 1024) throw new Error("Facts fingerprint string exceeds size budget.");
-    aggregateLength += value.length;
-    if (aggregateLength > 4 * 1024 * 1024) {
-      throw new Error("Facts fingerprint aggregate string size exceeds budget.");
-    }
-  }
 }
 
 function assertFactsFingerprintBudget(facts: ApprovalFacts): void {
@@ -429,6 +409,14 @@ function snapshotPrInfo(raw: unknown): {
   readonly headShaLower: string;
 } {
   const obj = assertCleanObject(raw, "pr", 24);
+  let metadataLength = 0;
+  const countMetadata = (value: string): void => {
+    if (value.length > 64 * 1024) throw new Error("Facts fingerprint string exceeds size budget.");
+    metadataLength += value.length;
+    if (metadataLength > 4 * 1024 * 1024) {
+      throw new Error("Facts fingerprint aggregate string size exceeds budget.");
+    }
+  };
   if (typeof obj.number !== "number" || !Number.isSafeInteger(obj.number) || obj.number <= 0) {
     throw new Error("pr.number must be a positive safe integer.");
   }
@@ -447,11 +435,15 @@ function snapshotPrInfo(raw: unknown): {
     throw new Error("pr metadata is invalid.");
   }
 
+  for (const value of [obj.title, obj.headBranch, obj.baseBranch, obj.authorLogin, obj.authorAssociation]) {
+    countMetadata(value);
+  }
   const headShaLower = obj.headSha.toLowerCase();
   const labels = snapshotDenseArray(
     obj.labels,
     (item, idx) => {
       if (typeof item !== "string") throw new Error(`pr.labels[${idx}] must be a string.`);
+      countMetadata(item);
       return item;
     },
     "pr.labels",
@@ -464,6 +456,7 @@ function snapshotPrInfo(raw: unknown): {
           obj.collisionLabels,
           (item, idx) => {
             if (typeof item !== "string") throw new Error(`pr.collisionLabels[${idx}] must be a string.`);
+            countMetadata(item);
             return item;
           },
           "pr.collisionLabels",
@@ -507,6 +500,8 @@ function snapshotPrInfo(raw: unknown): {
         additions: f.additions === 0 ? 0 : f.additions,
         deletions: f.deletions === 0 ? 0 : f.deletions,
       });
+      countMetadata(f.path);
+      if (typeof f.previousPath === "string") countMetadata(f.previousPath);
       promptFilesOut[idx] = normalizedFile;
       return normalizedFile;
     },
@@ -918,7 +913,6 @@ export async function evaluateApprovalsPolicy(
     throw new Error("Invalid approvals policy bundle.");
   }
 
-  assertRawPrMetadataBudget(input.pr);
   const { prSnapshot, promptPrSnapshot, headShaLower } = snapshotPrInfo(input.pr);
   const checkRunsSnapshot = snapshotCheckRuns(input.checkRuns);
   const receiptSnapshot = snapshotOptionalGateReceipt(input.sandboxGateReceipt);
@@ -1247,7 +1241,10 @@ export async function evaluateApprovalsPolicy(
     facts: publicApprovalFacts(facts, prSnapshot.labels, prSnapshot.collisionLabels ?? []),
   });
 
-  AUTHENTICATED_DECISIONS.set(decision, computeFactsFingerprint(facts, validatedFactReceipt));
+  AUTHENTICATED_DECISIONS.set(decision, {
+    fingerprint: computeFactsFingerprint(facts, validatedFactReceipt),
+    mode: policy.mode,
+  });
   return decision;
 }
 
@@ -1275,7 +1272,8 @@ export function evaluateDevAutoMergeGuard(input: DevAutoMergeGuardInput): boolea
     if (!isPlainRecord(input)) return false;
     assertCleanObject(input, "auto-merge guard input", 16);
     const { decision } = input;
-    if (!AUTHENTICATED_DECISIONS.has(decision)) return false;
+    const authenticated = AUTHENTICATED_DECISIONS.get(decision);
+    if (authenticated === undefined || authenticated.mode !== "enforce") return false;
     if (
       input.mode !== "enforce" ||
       decision.verdict !== "approve" ||
@@ -1291,19 +1289,19 @@ export function evaluateDevAutoMergeGuard(input: DevAutoMergeGuardInput): boolea
       input.policySha.toLowerCase() !== decision.policySha.toLowerCase()
     ) return false;
     const repoSlug = parsedRepo.slug;
-    const baseShaLower = parsedRepo ? input.baseSha.toLowerCase() : "";
-    assertRawPrMetadataBudget(input.pr);
-    if (input.pr.baseBranch !== "dev") return false;
+    const baseShaLower = input.baseSha.toLowerCase();
     const { prSnapshot, headShaLower } = snapshotPrInfo(input.pr);
+    if (prSnapshot.baseBranch !== "dev") return false;
+    const receiptSnapshot = snapshotOptionalGateReceipt(input.sandboxGateReceipt ?? null);
     const freshFacts = buildApprovalFacts(prSnapshot, snapshotCheckRuns(input.checkRuns), {
       repo: repoSlug,
-      sandboxGateReceipt: input.sandboxGateReceipt ?? null,
+      sandboxGateReceipt: receiptSnapshot,
       hasCloudroomBootstrap: input.hasCloudroomBootstrap === true,
     });
     assertFactsFingerprintBudget(freshFacts);
     if (!freshFacts.gateSatisfied) return false;
     const canonicalReceipt = snapshotOptionalGateReceipt(freshFacts.sandboxGateReceipt);
-    if (AUTHENTICATED_DECISIONS.get(decision) !== computeFactsFingerprint(freshFacts, canonicalReceipt)) return false;
+    if (authenticated.fingerprint !== computeFactsFingerprint(freshFacts, canonicalReceipt)) return false;
     return (
       decision.prNumber === prSnapshot.number &&
       decision.headSha === headShaLower &&

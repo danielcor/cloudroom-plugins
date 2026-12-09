@@ -1203,11 +1203,22 @@ describe("approvals/evaluator: dev auto-merge guard", () => {
   it("requires dev, enforce mode, current policy/base, and green fresh CI", async () => {
     const pr = makePr();
     const decision = await evaluateApprovalsPolicy(makeEvalInput({ pr }));
+    const nonDevPr = makePr({ baseBranch: "main" });
+    const nonDevDecision = await evaluateApprovalsPolicy(makeEvalInput({ pr: nonDevPr }));
     expect(evaluateDevAutoMergeGuard(guardInput({
-      pr: makePr({ baseBranch: "main" }), decision, checkRuns: greenChecks(),
+      pr: nonDevPr, decision: nonDevDecision, checkRuns: greenChecks(),
     }))).toBe(false);
     expect(evaluateDevAutoMergeGuard(guardInput({
-      pr, decision, checkRuns: greenChecks(), mode: "observe",
+      pr, decision, checkRuns: greenChecks(), repo: "acme/other",
+    }))).toBe(false);
+
+    const observeDecision = await evaluateApprovalsPolicy(makeEvalInput({
+      pr,
+      policyRaw: "version: 1\nmode: observe\ndefault_action: approve\nrules: []\n",
+      classifiers: new Map(),
+    }));
+    expect(evaluateDevAutoMergeGuard(guardInput({
+      pr, decision: observeDecision, checkRuns: greenChecks(),
     }))).toBe(false);
     expect(evaluateDevAutoMergeGuard(guardInput({
       pr, decision, checkRuns: greenChecks(), baseSha: "c".repeat(40),
@@ -1252,5 +1263,18 @@ describe("approvals/evaluator: dev auto-merge guard", () => {
     await expect(
       evaluateApprovalsPolicy(makeEvalInput({ pr: makePr({ title: "x".repeat(64 * 1024 + 1) }) })),
     ).rejects.toThrow(/string exceeds size budget/u);
+    await expect(
+      evaluateApprovalsPolicy(makeEvalInput({
+        pr: makePr({
+          changedFiles: Array.from({ length: 5_000 }, (_, index) => ({
+            path: `docs/${"x".repeat(1_000)}-${index}.md`,
+            additions: 0,
+            deletions: 0,
+          })),
+        }),
+        policyRaw: "version: 1\ndefault_action: comment\nrules: []\n",
+        classifiers: new Map(),
+      })),
+    ).rejects.toThrow(/aggregate string size exceeds budget/u);
   });
 });
