@@ -1146,45 +1146,50 @@ rules:
 });
 
 describe("approvals/evaluator: dev auto-merge guard", () => {
-  function guardInput(input: Partial<DevAutoMergeGuardInput> & Pick<DevAutoMergeGuardInput, "pr" | "decision" | "checkRuns">): DevAutoMergeGuardInput {
+  function guardInput(input: Omit<Partial<DevAutoMergeGuardInput>, "loadCheckRuns"> & Pick<DevAutoMergeGuardInput, "pr" | "decision"> & { checkRuns: readonly GateCheckRun[] }): DevAutoMergeGuardInput {
+    const { checkRuns, ...rest } = input;
     return {
       repo: "acme/repo",
       baseSha: BASE_SHA,
       policySha: input.decision.policySha,
       mode: "enforce",
       latestReviewRun: null,
-      ...input,
+      ...rest,
+      loadCheckRuns: async ({ repo, headSha }) => {
+        if (repo !== "acme/repo" || headSha !== input.pr.headSha) throw new Error("wrong check scope");
+        return checkRuns;
+      },
     };
   }
 
   it("allows a clean zero-seat approval only with fresh matching HEAD checks", async () => {
     const pr = makePr();
     const decision = await evaluateApprovalsPolicy(makeEvalInput({ pr }));
-    expect(evaluateDevAutoMergeGuard(guardInput({
+    expect(await evaluateDevAutoMergeGuard(guardInput({
       pr,
       decision,
       latestReviewRun: null,
       checkRuns: greenChecks(),
     }))).toBe(true);
-    expect(evaluateDevAutoMergeGuard(guardInput({
+    expect(await evaluateDevAutoMergeGuard(guardInput({
       pr,
       decision,
       latestReviewRun: null,
       checkRuns: [{ status: "completed", conclusion: "failure" }],
     }))).toBe(false);
-    expect(evaluateDevAutoMergeGuard(guardInput({
+    expect(await evaluateDevAutoMergeGuard(guardInput({
       pr,
       decision,
       latestReviewRun: null,
       checkRuns: [{ status: "in_progress", conclusion: null }],
     }))).toBe(false);
-    expect(evaluateDevAutoMergeGuard(guardInput({
+    expect(await evaluateDevAutoMergeGuard(guardInput({
       pr: makePr({ headSha: "c".repeat(40) }),
       decision,
       latestReviewRun: null,
       checkRuns: greenChecks(),
     }))).toBe(false);
-    expect(evaluateDevAutoMergeGuard(guardInput({
+    expect(await evaluateDevAutoMergeGuard(guardInput({
       pr,
       decision: { ...decision },
       latestReviewRun: null,
@@ -1195,7 +1200,7 @@ describe("approvals/evaluator: dev auto-merge guard", () => {
     const withReceipt = await evaluateApprovalsPolicy(makeEvalInput({ pr, sandboxGateReceipt: receipt }));
     expect(withReceipt.verdict).toBe("approve");
     const reorderedReceipt = Object.fromEntries(Object.entries(receipt).reverse()) as typeof receipt;
-    expect(evaluateDevAutoMergeGuard(guardInput({
+    expect(await evaluateDevAutoMergeGuard(guardInput({
       pr, decision: withReceipt, checkRuns: greenChecks(), sandboxGateReceipt: reorderedReceipt,
     }))).toBe(true);
   });
@@ -1205,10 +1210,10 @@ describe("approvals/evaluator: dev auto-merge guard", () => {
     const decision = await evaluateApprovalsPolicy(makeEvalInput({ pr }));
     const nonDevPr = makePr({ baseBranch: "main" });
     const nonDevDecision = await evaluateApprovalsPolicy(makeEvalInput({ pr: nonDevPr }));
-    expect(evaluateDevAutoMergeGuard(guardInput({
+    expect(await evaluateDevAutoMergeGuard(guardInput({
       pr: nonDevPr, decision: nonDevDecision, checkRuns: greenChecks(),
     }))).toBe(false);
-    expect(evaluateDevAutoMergeGuard(guardInput({
+    expect(await evaluateDevAutoMergeGuard(guardInput({
       pr, decision, checkRuns: greenChecks(), repo: "acme/other",
     }))).toBe(false);
 
@@ -1217,23 +1222,25 @@ describe("approvals/evaluator: dev auto-merge guard", () => {
       policyRaw: "version: 1\nmode: observe\ndefault_action: approve\nrules: []\n",
       classifiers: new Map(),
     }));
-    expect(evaluateDevAutoMergeGuard(guardInput({
+    expect(await evaluateDevAutoMergeGuard(guardInput({
       pr, decision: observeDecision, checkRuns: greenChecks(),
     }))).toBe(false);
-    expect(evaluateDevAutoMergeGuard(guardInput({
+    expect(await evaluateDevAutoMergeGuard(guardInput({
       pr, decision, checkRuns: greenChecks(), baseSha: "c".repeat(40),
     }))).toBe(false);
-    expect(evaluateDevAutoMergeGuard(guardInput({
+    expect(await evaluateDevAutoMergeGuard(guardInput({
       pr, decision, checkRuns: greenChecks(), policySha: "d".repeat(64),
     }))).toBe(false);
 
     const ciIndependent = await evaluateApprovalsPolicy(makeEvalInput({
       pr,
       checkRuns: [{ status: "completed", conclusion: "failure" }],
-      policyRaw: "version: 1\ndefault_action: approve\nrules: []\n",
+      policyRaw: "version: 1\nmode: enforce\ndefault_action: approve\nrules: []\n",
       classifiers: new Map(),
     }));
-    expect(evaluateDevAutoMergeGuard(guardInput({
+    expect(ciIndependent.verdict).toBe("approve");
+    expect(ciIndependent.requiredSeats).toBe(0);
+    expect(await evaluateDevAutoMergeGuard(guardInput({
       pr, decision: ciIndependent, checkRuns: [{ status: "completed", conclusion: "failure" }],
     }))).toBe(false);
   });
@@ -1249,9 +1256,9 @@ describe("approvals/evaluator: dev auto-merge guard", () => {
       policySha: decision.policySha,
       verdictJson: JSON.stringify({ verdict: "approve" }),
     };
-    expect(evaluateDevAutoMergeGuard(guardInput({ pr, decision, latestReviewRun: reviewRun, checkRuns: greenChecks() }))).toBe(false);
-    expect(evaluateDevAutoMergeGuard(guardInput({ pr, decision, latestReviewRun: null, checkRuns: greenChecks() }))).toBe(false);
-    expect(evaluateDevAutoMergeGuard(guardInput({
+    expect(await evaluateDevAutoMergeGuard(guardInput({ pr, decision, latestReviewRun: reviewRun, checkRuns: greenChecks() }))).toBe(false);
+    expect(await evaluateDevAutoMergeGuard(guardInput({ pr, decision, latestReviewRun: null, checkRuns: greenChecks() }))).toBe(false);
+    expect(await evaluateDevAutoMergeGuard(guardInput({
       pr,
       decision,
       latestReviewRun: { ...reviewRun, headSha: "c".repeat(40) },

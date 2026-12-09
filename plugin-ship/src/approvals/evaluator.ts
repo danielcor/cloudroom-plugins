@@ -1262,12 +1262,12 @@ export interface DevAutoMergeGuardInput {
     readonly policySha: string;
     readonly verdictJson: string;
   } | null;
-  readonly checkRuns: readonly GateCheckRun[];
+  readonly loadCheckRuns: (identity: { readonly repo: string; readonly headSha: string }) => Promise<readonly GateCheckRun[]>;
   readonly sandboxGateReceipt?: ParsedGateReceipt | null;
   readonly hasCloudroomBootstrap?: boolean;
 }
 
-export function evaluateDevAutoMergeGuard(input: DevAutoMergeGuardInput): boolean {
+export async function evaluateDevAutoMergeGuard(input: DevAutoMergeGuardInput): Promise<boolean> {
   try {
     if (!isPlainRecord(input)) return false;
     assertCleanObject(input, "auto-merge guard input", 16);
@@ -1281,8 +1281,12 @@ export function evaluateDevAutoMergeGuard(input: DevAutoMergeGuardInput): boolea
       decision.requiredSeats !== 0
     ) return false;
 
-    const parsedRepo = parseRepoSlug(input.repo);
+    const parsedRepo = typeof input.repo === "string" ? parseRepoSlug(input.repo) : null;
     if (
+      typeof input.baseSha !== "string" ||
+      !GIT_OR_SHA256_OID_RE.test(input.baseSha) ||
+      typeof input.policySha !== "string" ||
+      !/^[0-9a-f]{64}$/u.test(input.policySha) ||
       parsedRepo === null ||
       parsedRepo.slug.toLowerCase() !== decision.repo.toLowerCase() ||
       input.baseSha.toLowerCase() !== decision.baseSha.toLowerCase() ||
@@ -1293,7 +1297,8 @@ export function evaluateDevAutoMergeGuard(input: DevAutoMergeGuardInput): boolea
     const { prSnapshot, headShaLower } = snapshotPrInfo(input.pr);
     if (prSnapshot.baseBranch !== "dev") return false;
     const receiptSnapshot = snapshotOptionalGateReceipt(input.sandboxGateReceipt ?? null);
-    const freshFacts = buildApprovalFacts(prSnapshot, snapshotCheckRuns(input.checkRuns), {
+    const freshCheckRuns = snapshotCheckRuns(await input.loadCheckRuns({ repo: repoSlug, headSha: headShaLower }));
+    const freshFacts = buildApprovalFacts(prSnapshot, freshCheckRuns, {
       repo: repoSlug,
       sandboxGateReceipt: receiptSnapshot,
       hasCloudroomBootstrap: input.hasCloudroomBootstrap === true,
