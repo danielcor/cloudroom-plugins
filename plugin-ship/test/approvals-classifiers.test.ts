@@ -125,6 +125,22 @@ function makeInput(
 }
 
 describe("approvals/classifiers: live execution, sequential cache reuse, and budget", () => {
+  it("rejects contradictory binary evidence before a warm cache lookup", async () => {
+    const runCache = makeRunCache();
+    const pr = makePr({ changedFiles: [{ path: "README.md", additions: 1, deletions: 1 }] });
+    const executor = async () => ({ ok: true as const, replyText: "VERDICT: Pass\nREASON: Safe documentation edit." });
+    const warm = await runClassifierWithCache(makeInput({ pr, runCache, executor }));
+    expect(warm).toMatchObject({ ok: true, cached: false, cacheable: true });
+
+    const contradictory = await runClassifierWithCache(makeInput({
+      pr,
+      runCache,
+      executor,
+      files: [{ path: "README.md", changeType: "modified", oldContent: "old\0blob", newContent: null }],
+    }));
+    expect(contradictory).toMatchObject({ ok: false, errorCode: "classifier_error", cached: false });
+  });
+
   it("exports bounded timeout constants and reuses runCache sequentially while recomputing passed and keeping initiator passed verbatim", async () => {
     expect(DEFAULT_CLASSIFIER_TIMEOUT_MS).toBe(60_000);
     expect(MAX_CLASSIFIER_TIMEOUT_MS).toBe(600_000);
