@@ -984,6 +984,7 @@ export function validateCachedEntryForClassifier(
  */
 export function isClassifierEvidenceCompleteForCaching(
   input: ClassifierEvidenceCompletenessInput,
+  alreadyValidated = false,
 ): boolean {
   assertCleanRuntimePrototype();
 
@@ -1136,6 +1137,7 @@ export function isClassifierEvidenceCompleteForCaching(
   }
 
   if (!complete) return false;
+  if (alreadyValidated) return true;
   try {
     assertClassifierEvidenceConsistent(parsedChangedFiles, promptFilesSnap as readonly ClassifierPromptFileInput[]);
     return true;

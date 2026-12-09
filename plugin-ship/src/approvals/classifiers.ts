@@ -672,7 +672,7 @@ export async function runClassifierWithCache(input: RunClassifierWithCacheInput)
     const maxDiffBytes = input.maxDiffBytes ?? DEFAULT_MAX_CLASSIFIER_DIFF_BYTES;
     if (typeof maxDiffBytes !== "number" || !Number.isSafeInteger(maxDiffBytes) || maxDiffBytes <= 0) throw new Error("maxDiffBytes invalid.");
     const preloadedFiles = input.files === undefined ? null : snapshotPromptFiles(input.files);
-    const preloadedCacheable = preloadedFiles === null ? null : isClassifierEvidenceCompleteForCaching({ changedFiles: pr.changedFiles, files: preloadedFiles });
+    let preloadedCacheable: boolean | null = null;
     const hasContradictoryBinaryEvidence = (files: readonly ClassifierPromptFileInput[]): boolean =>
       files.some((file) => {
         if (!(file.isBinary === true || file.oldContent?.includes("\0") || file.newContent?.includes("\0"))) {
@@ -710,15 +710,21 @@ export async function runClassifierWithCache(input: RunClassifierWithCacheInput)
       return makeErrorOutcome(resolvedName, "missing_definition", `Classifier "${resolvedName}" definition is missing.`, state.readOutcomeTimestamp());
     }
 
-    const cachedOutcome = contradictoryBinaryEvidence ||
-      (preloadedFiles !== null && (() => {
-        try {
-          assertClassifierEvidenceConsistent(pr.changedFiles, preloadedFiles);
-          return false;
-        } catch {
-          return true;
-        }
-      })())
+    let invalidPreloadedEvidence = contradictoryBinaryEvidence;
+    if (preloadedFiles !== null && !invalidPreloadedEvidence) {
+      try {
+        assertClassifierEvidenceConsistent(pr.changedFiles, preloadedFiles);
+        preloadedCacheable = isClassifierEvidenceCompleteForCaching(
+          { changedFiles: pr.changedFiles, files: preloadedFiles },
+          true,
+        );
+      } catch {
+        invalidPreloadedEvidence = true;
+      }
+    }
+    const evidenceStatus = state.checkIntrinsicStatus();
+    if (evidenceStatus !== null) return finishFail(evidenceStatus);
+    const cachedOutcome = invalidPreloadedEvidence
       ? makeErrorOutcome(resolvedName, "classifier_error", "Classifier diff evidence is incomplete.", state.readOutcomeTimestamp(), comparisonKey)
       : tryLookupCachedOutcome(runCache, store, scope, classifier, comparisonKey, canonicalPassingOutcome, state);
     if (cachedOutcome !== null) return cachedOutcome;
