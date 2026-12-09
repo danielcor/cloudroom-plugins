@@ -742,12 +742,17 @@ export async function runClassifierWithCache(input: RunClassifierWithCacheInput)
       const postLoad = state.checkIntrinsicStatus();
       if (postLoad !== null) return finishFail(postLoad);
       resolvedFiles = loadStep.value;
-      if (hasContradictoryBinaryEvidence(resolvedFiles)) {
-        return makeErrorOutcome(classifier.name, "classifier_error", "Classifier diff evidence is incomplete.", state.readOutcomeTimestamp(), comparisonKey);
+      let invalidLoadedEvidence = hasContradictoryBinaryEvidence(resolvedFiles);
+      if (!invalidLoadedEvidence) {
+        try {
+          assertClassifierEvidenceConsistent(pr.changedFiles, resolvedFiles);
+        } catch {
+          invalidLoadedEvidence = true;
+        }
       }
-      try {
-        assertClassifierEvidenceConsistent(pr.changedFiles, resolvedFiles);
-      } catch {
+      const evidenceStatus = state.checkIntrinsicStatus();
+      if (evidenceStatus !== null) return finishFail(evidenceStatus);
+      if (invalidLoadedEvidence) {
         return makeErrorOutcome(classifier.name, "classifier_error", "Classifier diff evidence is incomplete.", state.readOutcomeTimestamp(), comparisonKey);
       }
     }
