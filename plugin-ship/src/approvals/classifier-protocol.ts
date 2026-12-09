@@ -5,6 +5,7 @@ import { isSecretFilename, normalizePathForCheck } from "../safety/never-edit.js
 import { findSecrets } from "../safety/secrets.js";
 import {
   BINARY_FILE_NOTICE,
+  MAX_FILE_CONTENT_BYTES,
   OMITTED_CONTENT_NOTICE,
   redactFileContent,
   WITHHELD_PEM_NOTICE,
@@ -1565,6 +1566,16 @@ export function buildClassifierPromptDetails(input: BuildClassifierPromptInput):
         (typeof newContent === "string" && newContent.includes("\0")))
     ) {
       isBinary = true;
+    }
+    for (const content of [oldContent, newContent]) {
+      if (
+        typeof content === "string" &&
+        !fileSnap.isBinary &&
+        !content.includes("\0") &&
+        Buffer.byteLength(content, "utf8") > MAX_FILE_CONTENT_BYTES
+      ) {
+        throw new Error(`Invalid prompt file content at index ${i}: exceeds per-file byte limit.`);
+      }
     }
     if (isBinary) {
       diffCollector.append(BINARY_FILE_NOTICE);

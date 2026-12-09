@@ -4,8 +4,10 @@ import {
   ClassifierExecutionBudget,
   ClassifierRunCache,
   getClassifierBudgetSnapshot,
+  isClassifierEvidenceCompleteForCaching,
 } from "../src/approvals/classifier-cache.js";
 import type { ClassifierPromptFileInput } from "../src/approvals/classifier-protocol.js";
+import { buildClassifierPromptDetails } from "../src/approvals/classifier-protocol.js";
 import type { ClassifierExecutor } from "../src/approvals/classifiers.js";
 import {
   evaluateApprovalsPolicy,
@@ -1099,6 +1101,31 @@ rules:
     );
     expect(decision.verdict).toBe("request_changes");
     expect(decision.usedFallbackDefault).toBe(true);
+  });
+
+  it("enforces binary cache and prompt limits consistently", async () => {
+    const files = [{ ...makeFiles()[0]!, oldContent: "old\0blob", newContent: null }];
+    expect(isClassifierEvidenceCompleteForCaching({
+      changedFiles: [{ path: "docs/guide.md", additions: 1, deletions: 1 }],
+      files,
+    })).toBe(false);
+    expect(isClassifierEvidenceCompleteForCaching({
+      changedFiles: [{ path: "docs/guide.md", additions: 0, deletions: 0 }],
+      files,
+    })).toBe(true);
+
+    const setup = makeDefaultSetup();
+    const classifier = setup.classifiers.get("docs-safety")!;
+    expect(() => buildClassifierPromptDetails({
+      classifier,
+      repo: "acme/repo",
+      pr: makePr({ changedFiles: [{ path: "docs/guide.md", additions: 0, deletions: 0 }] }),
+      files: [{
+        ...makeFiles()[0]!,
+        oldContent: "old\0blob",
+        newContent: "x".repeat(4 * 1024 * 1024 + 1),
+      }],
+    })).toThrow(/per-file byte limit/u);
   });
 
   it("counts only classifier calls made by each concurrent evaluation", async () => {

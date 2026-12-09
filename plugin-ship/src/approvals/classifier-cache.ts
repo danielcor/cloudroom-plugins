@@ -1121,6 +1121,7 @@ export function isClassifierEvidenceCompleteForCaching(
       isSecretFilename(path) ||
       (effectivePreviousPath !== null && isSecretFilename(effectivePreviousPath));
     if (isSecret || isBinary) {
+      if (isBinary && (summary.additions !== 0 || summary.deletions !== 0)) complete = false;
       continue;
     }
 
