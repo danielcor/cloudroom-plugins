@@ -955,6 +955,15 @@ rules:
     expect(largeBinary.verdict).toBe("approve");
     expect(largeBinary.failClosedTriggered).toBe(false);
 
+    const partialBinary = await evaluateApprovalsPolicy(
+      makeEvalInput({
+        pr: makePr({ changedFiles: [{ path: "docs/guide.md", additions: 0, deletions: 0 }] }),
+        files: [{ ...makeFiles()[0]!, oldContent: "old\0blob", newContent: null }],
+      }),
+    );
+    expect(partialBinary.verdict).toBe("approve");
+    expect(partialBinary.failClosedTriggered).toBe(false);
+
     const changedPr = makePr({ changedFiles: [{ path: "docs/guide.md", additions: 1, deletions: 1 }] });
     const files = [{ ...makeFiles()[0]!, oldContent: "old\0blob", newContent: "new\0blob" }];
     await expect(evaluateApprovalsPolicy(makeEvalInput({ pr: changedPr, files }))).rejects.toThrow(/binary/u);

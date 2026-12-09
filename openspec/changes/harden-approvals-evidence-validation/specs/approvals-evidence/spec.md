@@ -16,13 +16,13 @@ The evaluator SHALL validate modified and renamed text evidence against PR summa
 
 #### Scenario: Content exceeds the per-file byte limit
 
-- **GIVEN** old or new file content exceeds the configured per-file byte limit
+- **GIVEN** old or new file content on a non-NUL side of a file not flagged binary exceeds the configured per-file byte limit
 - **WHEN** the evaluator validates classifier evidence
 - **THEN** it rejects the evidence before splitting the content into line arrays
 
 #### Scenario: Cumulative content exceeds the aggregate byte limit
 
-- **GIVEN** multiple individually valid files exceed the cumulative raw-content byte limit
+- **GIVEN** multiple individually valid non-NUL sides of files not flagged binary exceed the cumulative raw-content byte limit
 - **WHEN** the evaluator validates classifier evidence
 - **THEN** it rejects the evidence before splitting their contents into line arrays
 

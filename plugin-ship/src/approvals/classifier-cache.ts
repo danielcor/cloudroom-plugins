@@ -1072,6 +1072,10 @@ export function isClassifierEvidenceCompleteForCaching(
     ) {
       throw new Error(`Invalid prompt file content at index ${i}: expected string or null.`);
     }
+    isBinary =
+      isBinary ||
+      (typeof oldContent === "string" && oldContent.includes("\0")) ||
+      (typeof newContent === "string" && newContent.includes("\0"));
     if (
       (changeType === "added" && (oldContent !== null || previousPath !== null)) ||
       (changeType === "deleted" && (newContent !== null || previousPath !== null)) ||
