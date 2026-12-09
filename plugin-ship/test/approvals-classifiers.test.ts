@@ -181,6 +181,31 @@ describe("approvals/classifiers: live execution, sequential cache reuse, and bud
     expect(coldCache.size).toBe(0);
     const largeWarm = await runClassifierWithCache(makeInput({ pr, runCache, executor, files: largeFiles }));
     expect(largeWarm).toMatchObject({ ok: false, errorCode: "classifier_error", cached: false });
+
+    const identical = await runClassifierWithCache(makeInput({
+      pr,
+      runCache,
+      executor,
+      files: [{ path: "README.md", changeType: "modified", oldContent: "same\n", newContent: "same\n" }],
+    }));
+    expect(identical).toMatchObject({ ok: false, errorCode: "classifier_error", cached: false });
+
+    const oversized = await runClassifierWithCache(makeInput({
+      pr,
+      runCache,
+      executor,
+      files: [{ path: "README.md", changeType: "modified", oldContent: "old\n", newContent: "x".repeat(4 * 1024 * 1024 + 1) }],
+    }));
+    expect(oversized).toMatchObject({ ok: false, errorCode: "classifier_error", cached: false });
+
+    const addedPr = makePr({ changedFiles: [{ path: "README.md", additions: 2, deletions: 0 }] });
+    const added = await runClassifierWithCache(makeInput({
+      pr: addedPr,
+      runCache: makeRunCache(),
+      executor,
+      files: [{ path: "README.md", changeType: "added", oldContent: null, newContent: "one\n" }],
+    }));
+    expect(added).toMatchObject({ ok: false, errorCode: "classifier_error", cached: false });
   });
 
   it("exports bounded timeout constants and reuses runCache sequentially while recomputing passed and keeping initiator passed verbatim", async () => {

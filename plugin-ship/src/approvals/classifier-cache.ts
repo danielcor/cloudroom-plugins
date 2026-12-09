@@ -4,6 +4,7 @@ import { parseRepoSlug } from "../github/repo-slug.js";
 import { stripInvisible } from "../safety/invisible.js";
 import { isSecretFilename, normalizePathForCheck } from "../safety/never-edit.js";
 import { findSecrets } from "../safety/secrets.js";
+import { assertClassifierEvidenceConsistent } from "./evidence.js";
 import type { CachedClassifierEntry } from "../store/approval-runs.js";
 import {
   DEFAULT_MAX_CLASSIFIER_DIFF_BYTES,
@@ -12,7 +13,6 @@ import {
   MAX_PROMPT_FILES_INPUT,
   type ClassifierPromptFileChangeType,
   type ClassifierPromptFileInput,
-  computeMinimumLineChanges,
   type ClassifierPromptPrInfo,
 } from "./classifier-protocol.js";
 
@@ -977,45 +977,6 @@ export function validateCachedEntryForClassifier(
   });
 }
 
-function countEvidenceLines(content: string): number {
-  if (content.length === 0) return 0;
-  let lines = 0;
-  for (let i = 0; i < content.length; i += 1) {
-    if (content.charCodeAt(i) === 0x0a) lines += 1;
-  }
-  return lines + (content.endsWith("\n") ? 0 : 1);
-}
-
-export function hasClassifierLineCountContradiction(input: ClassifierEvidenceCompletenessInput): boolean {
-  for (const file of input.files) {
-    if (file.changeType !== "modified" && file.changeType !== "renamed") continue;
-    const exact = input.changedFiles.find((changed) => changed.path === file.path);
-    const normalized = normalizePathForCheck(file.path, true);
-    const matches = input.changedFiles.filter(
-      (changed) => normalizePathForCheck(changed.path, true) === normalized,
-    );
-    const summary = exact ?? (matches.length === 1 ? matches[0] : undefined);
-    if (!summary) continue;
-    const isBinary =
-      file.isBinary === true || file.oldContent?.includes("\0") || file.newContent?.includes("\0");
-    if (isBinary) {
-      if (summary.additions !== 0 || summary.deletions !== 0) return true;
-      continue;
-    }
-    if (typeof file.newContent === "string" && summary.additions > countEvidenceLines(file.newContent)) return true;
-    if (typeof file.oldContent === "string" && summary.deletions > countEvidenceLines(file.oldContent)) return true;
-    if (typeof file.oldContent !== "string" || typeof file.newContent !== "string") continue;
-    const minimum = computeMinimumLineChanges(file.oldContent, file.newContent);
-    if (
-      summary.additions < minimum.additions ||
-      summary.deletions < minimum.deletions ||
-      countEvidenceLines(file.newContent) - countEvidenceLines(file.oldContent) !==
-        summary.additions - summary.deletions
-    ) return true;
-  }
-  return false;
-}
-
 /**
  * Verify that loaded PR diff evidence matches `changedFiles` in exact Git path and keyed order,
  * with consistent rename metadata and summary line counts and no omitted (`null`) non-binary
@@ -1174,8 +1135,11 @@ export function isClassifierEvidenceCompleteForCaching(
     }
   }
 
-  return complete && !hasClassifierLineCountContradiction({
-    changedFiles: parsedChangedFiles,
-    files: promptFilesSnap as readonly ClassifierPromptFileInput[],
-  });
+  if (!complete) return false;
+  try {
+    assertClassifierEvidenceConsistent(parsedChangedFiles, promptFilesSnap as readonly ClassifierPromptFileInput[]);
+    return true;
+  } catch {
+    return false;
+  }
 }

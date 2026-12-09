@@ -10,6 +10,7 @@
  */
 import { types } from "node:util";
 import { parseRepoSlug } from "../github/repo-slug.js";
+import { assertClassifierEvidenceConsistent } from "./evidence.js";
 import { normalizePathForCheck } from "../safety/never-edit.js";
 import { stripInvisible } from "../safety/invisible.js";
 import { findSecrets } from "../safety/secrets.js";
@@ -22,7 +23,6 @@ import {
   getClassifierBudgetSnapshot,
   getClassifierRunCacheEntry,
   getClassifierRunCacheScope,
-  hasClassifierLineCountContradiction,
   isClassifierEvidenceCompleteForCaching,
   isClassifierExecutionBudget,
   isClassifierRunCache,
@@ -711,7 +711,14 @@ export async function runClassifierWithCache(input: RunClassifierWithCacheInput)
     }
 
     const cachedOutcome = contradictoryBinaryEvidence ||
-      (preloadedFiles !== null && hasClassifierLineCountContradiction({ changedFiles: pr.changedFiles, files: preloadedFiles }))
+      (preloadedFiles !== null && (() => {
+        try {
+          assertClassifierEvidenceConsistent(pr.changedFiles, preloadedFiles);
+          return false;
+        } catch {
+          return true;
+        }
+      })())
       ? makeErrorOutcome(resolvedName, "classifier_error", "Classifier diff evidence is incomplete.", state.readOutcomeTimestamp(), comparisonKey)
       : tryLookupCachedOutcome(runCache, store, scope, classifier, comparisonKey, canonicalPassingOutcome, state);
     if (cachedOutcome !== null) return cachedOutcome;
@@ -729,10 +736,12 @@ export async function runClassifierWithCache(input: RunClassifierWithCacheInput)
       const postLoad = state.checkIntrinsicStatus();
       if (postLoad !== null) return finishFail(postLoad);
       resolvedFiles = loadStep.value;
-      if (
-        hasContradictoryBinaryEvidence(resolvedFiles) ||
-        hasClassifierLineCountContradiction({ changedFiles: pr.changedFiles, files: resolvedFiles })
-      ) {
+      if (hasContradictoryBinaryEvidence(resolvedFiles)) {
+        return makeErrorOutcome(classifier.name, "classifier_error", "Classifier diff evidence is incomplete.", state.readOutcomeTimestamp(), comparisonKey);
+      }
+      try {
+        assertClassifierEvidenceConsistent(pr.changedFiles, resolvedFiles);
+      } catch {
         return makeErrorOutcome(classifier.name, "classifier_error", "Classifier diff evidence is incomplete.", state.readOutcomeTimestamp(), comparisonKey);
       }
     }
