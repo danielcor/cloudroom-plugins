@@ -671,12 +671,14 @@ export async function runClassifierWithCache(input: RunClassifierWithCacheInput)
     if (typeof maxDiffBytes !== "number" || !Number.isSafeInteger(maxDiffBytes) || maxDiffBytes <= 0) throw new Error("maxDiffBytes invalid.");
     const preloadedFiles = input.files === undefined ? null : snapshotPromptFiles(input.files);
     const preloadedCacheable = preloadedFiles === null ? null : isClassifierEvidenceCompleteForCaching({ changedFiles: pr.changedFiles, files: preloadedFiles });
-    const contradictoryBinaryEvidence = preloadedFiles?.some((file) =>
-      (file.isBinary === true || file.oldContent?.includes("\0") || file.newContent?.includes("\0")) &&
-      pr.changedFiles.some((changed) =>
-        changed.path === file.path && (changed.additions !== 0 || changed.deletions !== 0)
-      )
-    ) === true;
+    const hasContradictoryBinaryEvidence = (files: readonly ClassifierPromptFileInput[]): boolean =>
+      files.some((file) =>
+        (file.isBinary === true || file.oldContent?.includes("\0") || file.newContent?.includes("\0")) &&
+        pr.changedFiles.some((changed) =>
+          changed.path === file.path && (changed.additions !== 0 || changed.deletions !== 0)
+        )
+      );
+    const contradictoryBinaryEvidence = preloadedFiles !== null && hasContradictoryBinaryEvidence(preloadedFiles);
 
     let classifier: SnapshotClassifierDef | null = null;
     let canonicalPassingOutcome: string | null = null;
@@ -718,6 +720,9 @@ export async function runClassifierWithCache(input: RunClassifierWithCacheInput)
       const postLoad = state.checkIntrinsicStatus();
       if (postLoad !== null) return finishFail(postLoad);
       resolvedFiles = loadStep.value;
+      if (hasContradictoryBinaryEvidence(resolvedFiles)) {
+        return makeErrorOutcome(classifier.name, "classifier_error", "Classifier diff evidence is incomplete.", state.readOutcomeTimestamp(), comparisonKey);
+      }
     }
 
     const promptClassifier: ReadonlyClassifierPromptDef = Object.freeze({ name: classifier.name, description: classifier.description, outcomes: classifier.outcomes, prompt: classifier.prompt });
