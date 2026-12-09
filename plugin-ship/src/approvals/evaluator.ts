@@ -35,6 +35,7 @@ import {
   DEFAULT_MAX_CLASSIFIER_DIFF_BYTES,
   MAX_CHANGED_FILES_INPUT,
   MAX_PROMPT_FILES_INPUT,
+  computeMinimumLineChanges,
 } from "./classifier-protocol.js";
 import {
   type ClassifierCacheStoreReader,
@@ -595,6 +596,13 @@ function assertFilesConsistentWithChangedFiles(
         typeof file.oldContent === "string" &&
         typeof file.newContent === "string"
       ) {
+        const minimumChanges = computeMinimumLineChanges(file.oldContent, file.newContent);
+        if (
+          minimumChanges !== null &&
+          (summary.additions < minimumChanges.additions || summary.deletions < minimumChanges.deletions)
+        ) {
+          throw new Error(`Prompt diff entry at index ${i} understates minimum line changes.`);
+        }
         if (
           countContentLines(file.newContent) - countContentLines(file.oldContent) !==
           summary.additions - summary.deletions

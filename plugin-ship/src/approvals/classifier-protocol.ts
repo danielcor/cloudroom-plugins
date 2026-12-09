@@ -889,6 +889,33 @@ function computeBoundedMyersRuns(
   return out;
 }
 
+export function computeMinimumLineChanges(
+  oldText: string,
+  newText: string,
+): { readonly additions: number; readonly deletions: number } | null {
+  const a = splitLinesWithTerminators(oldText);
+  const b = splitLinesWithTerminators(newText);
+  const minLen = Math.min(a.length, b.length);
+  let prefixLen = 0;
+  while (prefixLen < minLen && a[prefixLen] === b[prefixLen]) prefixLen += 1;
+  let suffixLen = 0;
+  while (
+    suffixLen < minLen - prefixLen &&
+    a[a.length - 1 - suffixLen] === b[b.length - 1 - suffixLen]
+  ) suffixLen += 1;
+  const n = a.length - prefixLen - suffixLen;
+  const m = b.length - prefixLen - suffixLen;
+  if (n + m > MAX_MYERS_D) return null;
+  const runs = computeBoundedMyersRuns(a, b, prefixLen, n, m);
+  let additions = 0;
+  let deletions = 0;
+  for (const run of runs) {
+    if (run.type === "insert") additions += run.count;
+    if (run.type === "delete") deletions += run.count;
+  }
+  return { additions, deletions };
+}
+
 function emitUnifiedLineDiff(
   collector: BoundedDiffCollector,
   oldText: string,

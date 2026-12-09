@@ -881,12 +881,26 @@ rules:
   it("rejects inconsistent net line growth in modified file evidence", async () => {
     const pr = makePr({ changedFiles: [{ path: "docs/guide.md", additions: 1, deletions: 1 }] });
     const files = [{ ...makeFiles()[0]!, newContent: "# Updated Guide\n\nExtra line\n" }];
-    await expect(evaluateApprovalsPolicy(makeEvalInput({ pr, files }))).rejects.toThrow(/net line/u);
+    await expect(evaluateApprovalsPolicy(makeEvalInput({ pr, files }))).rejects.toThrow(/line/u);
     const loaded = await evaluateApprovalsPolicy(
       makeEvalInput({ pr, files: undefined, loadFiles: async () => files }),
     );
     expect(loaded.failClosedTriggered).toBe(true);
     expect(loaded.classifierCache).toEqual({});
+
+    const replacementFiles = [{
+      ...makeFiles()[0]!,
+      oldContent: "old one\nold two\nold three\n",
+      newContent: "new one\nnew two\nnew three\n",
+    }];
+    await expect(
+      evaluateApprovalsPolicy(makeEvalInput({ pr, files: replacementFiles })),
+    ).rejects.toThrow(/minimum line changes/u);
+    const loadedReplacement = await evaluateApprovalsPolicy(
+      makeEvalInput({ pr, files: undefined, loadFiles: async () => replacementFiles }),
+    );
+    expect(loadedReplacement.failClosedTriggered).toBe(true);
+    expect(loadedReplacement.classifierCache).toEqual({});
   });
 
   it("accepts NUL-containing evidence using prompt binary detection", async () => {
