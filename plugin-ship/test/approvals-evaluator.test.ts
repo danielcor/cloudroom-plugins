@@ -854,6 +854,7 @@ rules:
 
     const literalMarker = await evaluateApprovalsPolicy(
       makeEvalInput({
+        pr: makePr({ changedFiles: [{ path: "docs/guide.md", additions: 3, deletions: 1 }] }),
         files: [{
           path: "docs/guide.md",
           changeType: "modified",
@@ -877,9 +878,32 @@ rules:
     expect(loaded.classifierCache).toEqual({});
   });
 
+  it("rejects inconsistent net line growth in modified file evidence", async () => {
+    const pr = makePr({ changedFiles: [{ path: "docs/guide.md", additions: 1, deletions: 1 }] });
+    const files = [{ ...makeFiles()[0]!, newContent: "# Updated Guide\n\nExtra line\n" }];
+    await expect(evaluateApprovalsPolicy(makeEvalInput({ pr, files }))).rejects.toThrow(/net line/u);
+    const loaded = await evaluateApprovalsPolicy(
+      makeEvalInput({ pr, files: undefined, loadFiles: async () => files }),
+    );
+    expect(loaded.failClosedTriggered).toBe(true);
+    expect(loaded.classifierCache).toEqual({});
+  });
+
+  it("accepts NUL-containing evidence using prompt binary detection", async () => {
+    const decision = await evaluateApprovalsPolicy(
+      makeEvalInput({
+        pr: makePr({ changedFiles: [{ path: "docs/guide.md", additions: 0, deletions: 0 }] }),
+        files: [{ ...makeFiles()[0]!, oldContent: "old\0blob", newContent: "new\0blob" }],
+      }),
+    );
+    expect(decision.verdict).toBe("approve");
+    expect(decision.failClosedTriggered).toBe(false);
+  });
+
   it("fails closed when malformed PEM content is withheld", async () => {
     const decision = await evaluateApprovalsPolicy(
       makeEvalInput({
+        pr: makePr({ changedFiles: [{ path: "docs/guide.md", additions: 2, deletions: 1 }] }),
         files: [{
           path: "docs/guide.md",
           changeType: "modified",

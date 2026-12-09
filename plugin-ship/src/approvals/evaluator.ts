@@ -576,7 +576,11 @@ function assertFilesConsistentWithChangedFiles(
       throw new Error(`Prompt diff entry at index ${i} marked deleted despite additions in PR summary.`);
     }
 
-    if (!file.isBinary) {
+    const isBinary =
+      file.isBinary === true ||
+      (typeof file.oldContent === "string" && file.oldContent.includes("\0")) ||
+      (typeof file.newContent === "string" && file.newContent.includes("\0"));
+    if (!isBinary) {
       if (typeof file.newContent === "string" && summary.additions > countContentLines(file.newContent)) {
         throw new Error(`Prompt diff entry at index ${i} has too few new lines for summary additions.`);
       }
@@ -588,6 +592,12 @@ function assertFilesConsistentWithChangedFiles(
         typeof file.oldContent === "string" &&
         typeof file.newContent === "string"
       ) {
+        if (
+          countContentLines(file.newContent) - countContentLines(file.oldContent) !==
+          summary.additions - summary.deletions
+        ) {
+          throw new Error(`Prompt diff entry at index ${i} has inconsistent net line growth.`);
+        }
         if (file.oldContent === file.newContent && (summary.additions > 0 || summary.deletions > 0)) {
           throw new Error(`Prompt diff entry at index ${i} has identical contents despite summary line changes.`);
         }
