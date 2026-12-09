@@ -10,6 +10,7 @@
  */
 import { types } from "node:util";
 import { parseRepoSlug } from "../github/repo-slug.js";
+import { normalizePathForCheck } from "../safety/never-edit.js";
 import { stripInvisible } from "../safety/invisible.js";
 import { findSecrets } from "../safety/secrets.js";
 import type { CachedClassifierEntry } from "../store/approval-runs.js";
@@ -672,12 +673,18 @@ export async function runClassifierWithCache(input: RunClassifierWithCacheInput)
     const preloadedFiles = input.files === undefined ? null : snapshotPromptFiles(input.files);
     const preloadedCacheable = preloadedFiles === null ? null : isClassifierEvidenceCompleteForCaching({ changedFiles: pr.changedFiles, files: preloadedFiles });
     const hasContradictoryBinaryEvidence = (files: readonly ClassifierPromptFileInput[]): boolean =>
-      files.some((file) =>
-        (file.isBinary === true || file.oldContent?.includes("\0") || file.newContent?.includes("\0")) &&
-        pr.changedFiles.some((changed) =>
-          changed.path === file.path && (changed.additions !== 0 || changed.deletions !== 0)
-        )
-      );
+      files.some((file) => {
+        if (!(file.isBinary === true || file.oldContent?.includes("\0") || file.newContent?.includes("\0"))) {
+          return false;
+        }
+        const exact = pr.changedFiles.find((changed) => changed.path === file.path);
+        const normalized = normalizePathForCheck(file.path, true);
+        const normalizedMatches = pr.changedFiles.filter(
+          (changed) => normalizePathForCheck(changed.path, true) === normalized,
+        );
+        const changed = exact ?? (normalizedMatches.length === 1 ? normalizedMatches[0] : undefined);
+        return changed !== undefined && (changed.additions !== 0 || changed.deletions !== 0);
+      });
     const contradictoryBinaryEvidence = preloadedFiles !== null && hasContradictoryBinaryEvidence(preloadedFiles);
 
     let classifier: SnapshotClassifierDef | null = null;

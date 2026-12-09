@@ -156,6 +156,18 @@ describe("approvals/classifiers: live execution, sequential cache reuse, and bud
       loadFiles: async () => [{ path: "README.md", changeType: "modified", oldContent: null, newContent: null, isBinary: true }],
     }));
     expect(loadedBinary).toMatchObject({ ok: false, errorCode: "classifier_error", cached: false });
+
+    const normalizedFiles = [{ path: "./README.md", changeType: "modified" as const, oldContent: null, newContent: null, isBinary: true }];
+    const normalizedPreloaded = await runClassifierWithCache(makeInput({ pr, runCache, executor, files: normalizedFiles }));
+    expect(normalizedPreloaded).toMatchObject({ ok: false, errorCode: "classifier_error", cached: false });
+    const normalizedLoaded = await runClassifierWithCache(makeInput({
+      pr,
+      runCache: makeRunCache(),
+      executor,
+      files: undefined,
+      loadFiles: async () => normalizedFiles,
+    }));
+    expect(normalizedLoaded).toMatchObject({ ok: false, errorCode: "classifier_error", cached: false });
   });
 
   it("exports bounded timeout constants and reuses runCache sequentially while recomputing passed and keeping initiator passed verbatim", async () => {

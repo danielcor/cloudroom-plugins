@@ -16,7 +16,7 @@ import {
 } from "./classifier-protocol.js";
 
 /** Domain separator versioned into every SHA-256 comparison key. */
-export const CLASSIFIER_COMPARISON_KEY_DOMAIN = "ship-approvals-classifier-comparison:v2";
+export const CLASSIFIER_COMPARISON_KEY_DOMAIN = "ship-approvals-classifier-comparison:v3";
 /** Default per-evaluation budget of live classifier runs allowed across rules. */
 export const DEFAULT_MAX_CLASSIFIERS_PER_EVAL = 5;
 /** Hard upper bound allowed for `ClassifierExecutionBudget`. */
