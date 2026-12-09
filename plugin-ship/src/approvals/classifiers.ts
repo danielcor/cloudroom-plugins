@@ -672,7 +672,7 @@ export async function runClassifierWithCache(input: RunClassifierWithCacheInput)
     const preloadedFiles = input.files === undefined ? null : snapshotPromptFiles(input.files);
     const preloadedCacheable = preloadedFiles === null ? null : isClassifierEvidenceCompleteForCaching({ changedFiles: pr.changedFiles, files: preloadedFiles });
     const contradictoryBinaryEvidence = preloadedFiles?.some((file) =>
-      (file.oldContent?.includes("\0") || file.newContent?.includes("\0")) &&
+      (file.isBinary === true || file.oldContent?.includes("\0") || file.newContent?.includes("\0")) &&
       pr.changedFiles.some((changed) =>
         changed.path === file.path && (changed.additions !== 0 || changed.deletions !== 0)
       )
