@@ -6,4 +6,4 @@
 - [x] Add focused regressions for early per-file and cumulative size rejection.
 - [x] Verify valid modified text and `+0/-0` binary evidence remain accepted.
 - [x] Run typecheck, focused approvals tests, `git diff --check`, and the full Ship suite once.
-- [ ] Commit the implementation and request a fresh Sol review of the exact head; do not push until zero-findings approval.
+- [x] Commit the implementation and request a fresh Sol review of the exact head; do not push until zero-findings approval.
