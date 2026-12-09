@@ -4,15 +4,21 @@
 
 ### Requirement: Classifier evidence SHALL be consistent and bounded
 
-The evaluator SHALL validate modified and renamed text evidence against PR summary line counts without accepting inconclusive diff results. It SHALL enforce content-size limits before allocating per-line representations.
+The evaluator SHALL validate modified and renamed text evidence against PR summary line counts using bounded minimum-edit counts or trimmed delete-all/insert-all upper bounds. It SHALL enforce content-size limits before allocating per-line representations.
 
-#### Scenario: Minimum-edit calculation exceeds its bound
+#### Scenario: Summary understates a large replacement
 
-- **GIVEN** a modified file whose old and new contents exceed the bounded Myers calculation cutoff
-- **AND** its PR summary reports fewer than the required changed lines
+- **GIVEN** a modified file whose old and new contents exceed the bounded Myers edit-distance cutoff
+- **AND** its PR summary reports fewer additions or deletions than the trimmed delete-all/insert-all upper bound
 - **WHEN** evidence is supplied directly or through the file loader
 - **THEN** evaluation fails closed
 - **AND** no live classifier result is approved or cached
+
+#### Scenario: Summary covers a large replacement
+
+- **GIVEN** the same large replacement with summary counts covering both upper bounds
+- **WHEN** all other evidence checks pass
+- **THEN** the evidence remains eligible for evaluation
 
 #### Scenario: Content exceeds the per-file byte limit
 

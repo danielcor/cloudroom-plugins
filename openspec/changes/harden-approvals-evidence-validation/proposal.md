@@ -6,7 +6,7 @@ PR 5B-4b2 still permits incomplete classifier evidence to influence approval whe
 
 ## What Changes
 
-- Fail closed when the minimum line-change calculation is inconclusive.
+- Fail closed when reported line counts fall below the minimum or trimmed delete-all/insert-all upper-bound edit calculation.
 - Enforce per-file and cumulative content-byte limits before splitting content into lines.
 - Add regressions above the diff cutoff for both preloaded and loader-supplied evidence.
 - Preserve valid text and `+0/-0` binary approvals and all existing fail-closed behavior.

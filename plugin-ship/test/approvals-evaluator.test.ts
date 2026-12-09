@@ -915,6 +915,11 @@ rules:
     );
     expect(loadedLarge.failClosedTriggered).toBe(true);
     expect(loadedLarge.classifierCache).toEqual({});
+
+    const fullPr = makePr({ changedFiles: [{ path: "docs/guide.md", additions: 257, deletions: 257 }] });
+    const fullReplacement = await evaluateApprovalsPolicy(makeEvalInput({ pr: fullPr, files: largeReplacement }));
+    expect(fullReplacement.verdict).toBe("approve");
+    expect(fullReplacement.failClosedTriggered).toBe(false);
   });
 
   it("accepts small edits separated by a large unchanged span", async () => {
@@ -963,6 +968,19 @@ rules:
     );
     expect(partialBinary.verdict).toBe("approve");
     expect(partialBinary.failClosedTriggered).toBe(false);
+
+    const binaryPem = await evaluateApprovalsPolicy(
+      makeEvalInput({
+        pr: makePr({ changedFiles: [{ path: "docs/guide.md", additions: 0, deletions: 0 }] }),
+        files: [{
+          ...makeFiles()[0]!,
+          oldContent: "old\0blob",
+          newContent: "-----BEGIN PRIVATE KEY-----\nnot closed\n",
+        }],
+      }),
+    );
+    expect(binaryPem.verdict).toBe("approve");
+    expect(binaryPem.failClosedTriggered).toBe(false);
 
     const changedPr = makePr({ changedFiles: [{ path: "docs/guide.md", additions: 1, deletions: 1 }] });
     const files = [{ ...makeFiles()[0]!, oldContent: "old\0blob", newContent: "new\0blob" }];

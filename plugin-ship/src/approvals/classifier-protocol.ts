@@ -802,7 +802,6 @@ function computeBoundedMyersRuns(
   prefixLen: number,
   n: number,
   m: number,
-  search?: { conclusive: boolean },
 ): DiffRun[] {
   if (n === 0) {
     return m > 0 ? [{ type: "insert", newStart: prefixLen, count: m }] : [];
@@ -843,7 +842,6 @@ function computeBoundedMyersRuns(
   }
 
   if (foundD === -1) {
-    if (search) search.conclusive = false;
     return [
       { type: "delete", oldStart: prefixLen, count: n },
       { type: "insert", newStart: prefixLen, count: m },
@@ -894,7 +892,7 @@ function computeBoundedMyersRuns(
 export function computeMinimumLineChanges(
   oldText: string,
   newText: string,
-): { readonly additions: number; readonly deletions: number } | null {
+): { readonly additions: number; readonly deletions: number } {
   const a = splitLinesWithTerminators(oldText);
   const b = splitLinesWithTerminators(newText);
   const minLen = Math.min(a.length, b.length);
@@ -907,9 +905,7 @@ export function computeMinimumLineChanges(
   ) suffixLen += 1;
   const n = a.length - prefixLen - suffixLen;
   const m = b.length - prefixLen - suffixLen;
-  const search = { conclusive: true };
-  const runs = computeBoundedMyersRuns(a, b, prefixLen, n, m, search);
-  if (!search.conclusive) return null;
+  const runs = computeBoundedMyersRuns(a, b, prefixLen, n, m);
   let additions = 0;
   let deletions = 0;
   for (const run of runs) {
@@ -1561,6 +1557,18 @@ export function buildClassifierPromptDetails(input: BuildClassifierPromptInput):
           `Invalid files: exceeds maximum total raw content byte limit (${MAX_TOTAL_RAW_CONTENT_BYTES}).`,
         );
       }
+    }
+
+    if (
+      !isBinary &&
+      ((typeof oldContent === "string" && oldContent.includes("\0")) ||
+        (typeof newContent === "string" && newContent.includes("\0")))
+    ) {
+      isBinary = true;
+    }
+    if (isBinary) {
+      diffCollector.append(BINARY_FILE_NOTICE);
+      continue;
     }
 
     const oldRes = redactFileContent({

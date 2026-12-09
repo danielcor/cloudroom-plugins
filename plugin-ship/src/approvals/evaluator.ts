@@ -618,7 +618,6 @@ function assertFilesConsistentWithChangedFiles(
       ) {
         const minimumChanges = computeMinimumLineChanges(file.oldContent, file.newContent);
         if (
-          minimumChanges === null ||
           summary.additions < minimumChanges.additions ||
           summary.deletions < minimumChanges.deletions
         ) {
