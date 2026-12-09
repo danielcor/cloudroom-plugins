@@ -35,8 +35,10 @@ import {
   DEFAULT_MAX_CLASSIFIER_DIFF_BYTES,
   MAX_CHANGED_FILES_INPUT,
   MAX_PROMPT_FILES_INPUT,
+  MAX_TOTAL_RAW_CONTENT_BYTES,
   computeMinimumLineChanges,
 } from "./classifier-protocol.js";
+import { MAX_FILE_CONTENT_BYTES } from "./content-redactor.js";
 import {
   type ClassifierCacheStoreReader,
   type ClassifierExecutor,
@@ -547,6 +549,24 @@ function assertFilesConsistentWithChangedFiles(
     summaryByExactPath.set(cf.path, summaryByExactPath.has(cf.path) ? null : cf);
   }
 
+  let totalScannedBytes = 0;
+  for (let i = 0; i < files.length; i += 1) {
+    const file = files[i]!;
+    let isBinary = file.isBinary === true;
+    for (const content of [file.oldContent, file.newContent]) {
+      if (typeof content !== "string") continue;
+      const bytes = Buffer.byteLength(content, "utf8");
+      if (bytes > MAX_FILE_CONTENT_BYTES) {
+        throw new Error(`Prompt diff entry at index ${i} exceeds the per-file content byte limit.`);
+      }
+      if (content.includes("\0")) isBinary = true;
+      if (!file.isBinary && !content.includes("\0") && content.length > 0) totalScannedBytes += bytes;
+    }
+  }
+  if (totalScannedBytes > MAX_TOTAL_RAW_CONTENT_BYTES) {
+    throw new Error("Prompt diff entries exceed the cumulative content byte limit.");
+  }
+
   const seenFilePaths = new Set<string>();
   for (let i = 0; i < files.length; i += 1) {
     const file = files[i]!;
@@ -598,8 +618,9 @@ function assertFilesConsistentWithChangedFiles(
       ) {
         const minimumChanges = computeMinimumLineChanges(file.oldContent, file.newContent);
         if (
-          minimumChanges !== null &&
-          (summary.additions < minimumChanges.additions || summary.deletions < minimumChanges.deletions)
+          minimumChanges === null ||
+          summary.additions < minimumChanges.additions ||
+          summary.deletions < minimumChanges.deletions
         ) {
           throw new Error(`Prompt diff entry at index ${i} understates minimum line changes.`);
         }

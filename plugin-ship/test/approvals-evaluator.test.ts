@@ -901,6 +901,20 @@ rules:
     );
     expect(loadedReplacement.failClosedTriggered).toBe(true);
     expect(loadedReplacement.classifierCache).toEqual({});
+
+    const largeReplacement = [{
+      ...makeFiles()[0]!,
+      oldContent: Array.from({ length: 257 }, (_, i) => `old ${i}`).join("\n") + "\n",
+      newContent: Array.from({ length: 257 }, (_, i) => `new ${i}`).join("\n") + "\n",
+    }];
+    await expect(
+      evaluateApprovalsPolicy(makeEvalInput({ pr, files: largeReplacement })),
+    ).rejects.toThrow(/minimum line changes/u);
+    const loadedLarge = await evaluateApprovalsPolicy(
+      makeEvalInput({ pr, files: undefined, loadFiles: async () => largeReplacement }),
+    );
+    expect(loadedLarge.failClosedTriggered).toBe(true);
+    expect(loadedLarge.classifierCache).toEqual({});
   });
 
   it("accepts NUL-containing evidence using prompt binary detection", async () => {
@@ -921,6 +935,30 @@ rules:
     );
     expect(loaded.failClosedTriggered).toBe(true);
     expect(loaded.classifierCache).toEqual({});
+  });
+
+  it("enforces content byte limits before line-based validation", async () => {
+    const oversized = "x".repeat(4 * 1024 * 1024 + 1);
+    await expect(
+      evaluateApprovalsPolicy(
+        makeEvalInput({ files: [{ ...makeFiles()[0]!, newContent: oversized }] }),
+      ),
+    ).rejects.toThrow(/per-file content byte limit/u);
+
+    const changedFiles = [0, 1, 2].map((index) => ({
+      path: `docs/file-${index}.md`,
+      additions: 0,
+      deletions: 0,
+    }));
+    const files = changedFiles.map((file) => ({
+      path: file.path,
+      changeType: "modified" as const,
+      oldContent: "x".repeat(3 * 1024 * 1024),
+      newContent: "y".repeat(3 * 1024 * 1024),
+    }));
+    await expect(
+      evaluateApprovalsPolicy(makeEvalInput({ pr: makePr({ changedFiles }), files })),
+    ).rejects.toThrow(/cumulative content byte limit/u);
   });
 
   it("fails closed when malformed PEM content is withheld", async () => {
