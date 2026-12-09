@@ -1153,7 +1153,6 @@ describe("approvals/evaluator: dev auto-merge guard", () => {
       baseSha: BASE_SHA,
       policySha: input.decision.policySha,
       mode: "enforce",
-      latestReviewRun: null,
       ...rest,
       loadCheckRuns: async ({ repo, headSha }) => {
         if (repo !== "acme/repo" || headSha !== input.pr.headSha) throw new Error("wrong check scope");
@@ -1168,31 +1167,26 @@ describe("approvals/evaluator: dev auto-merge guard", () => {
     expect(await evaluateDevAutoMergeGuard(guardInput({
       pr,
       decision,
-      latestReviewRun: null,
       checkRuns: greenChecks(),
     }))).toBe(true);
     expect(await evaluateDevAutoMergeGuard(guardInput({
       pr,
       decision,
-      latestReviewRun: null,
       checkRuns: [{ status: "completed", conclusion: "failure" }],
     }))).toBe(false);
     expect(await evaluateDevAutoMergeGuard(guardInput({
       pr,
       decision,
-      latestReviewRun: null,
       checkRuns: [{ status: "in_progress", conclusion: null }],
     }))).toBe(false);
     expect(await evaluateDevAutoMergeGuard(guardInput({
       pr: makePr({ headSha: "c".repeat(40) }),
       decision,
-      latestReviewRun: null,
       checkRuns: greenChecks(),
     }))).toBe(false);
     expect(await evaluateDevAutoMergeGuard(guardInput({
       pr,
       decision: { ...decision },
-      latestReviewRun: null,
       checkRuns: greenChecks(),
     }))).toBe(false);
 
@@ -1245,25 +1239,25 @@ describe("approvals/evaluator: dev auto-merge guard", () => {
     }))).toBe(false);
   });
 
-  it("rejects nonzero-seat decisions without proof of completed review seats", async () => {
+  it("snapshots bootstrap state before loading fresh checks", async () => {
+    const pr = makePr();
+    const decision = await evaluateApprovalsPolicy(makeEvalInput({ pr, hasCloudroomBootstrap: true }));
+    const input = {
+      ...guardInput({ pr, decision, checkRuns: greenChecks(), hasCloudroomBootstrap: false }),
+    };
+    const pending = evaluateDevAutoMergeGuard(input);
+    input.hasCloudroomBootstrap = true;
+    expect(await pending).toBe(false);
+    expect(await evaluateDevAutoMergeGuard(input)).toBe(true);
+  });
+
+  it("rejects nonzero-seat approvals", async () => {
     const policyRaw = DEFAULT_POLICY_YML.replace("seats: 0", "seats: 1");
     const pr = makePr();
     const decision = await evaluateApprovalsPolicy(makeEvalInput({ policyRaw, pr }));
-    const reviewRun = {
-      repo: "acme/repo",
-      prNumber: 42,
-      headSha: HEAD_SHA,
-      policySha: decision.policySha,
-      verdictJson: JSON.stringify({ verdict: "approve" }),
-    };
-    expect(await evaluateDevAutoMergeGuard(guardInput({ pr, decision, latestReviewRun: reviewRun, checkRuns: greenChecks() }))).toBe(false);
-    expect(await evaluateDevAutoMergeGuard(guardInput({ pr, decision, latestReviewRun: null, checkRuns: greenChecks() }))).toBe(false);
-    expect(await evaluateDevAutoMergeGuard(guardInput({
-      pr,
-      decision,
-      latestReviewRun: { ...reviewRun, headSha: "c".repeat(40) },
-      checkRuns: greenChecks(),
-    }))).toBe(false);
+    expect(decision.verdict).toBe("approve");
+    expect(decision.requiredSeats).toBe(1);
+    expect(await evaluateDevAutoMergeGuard(guardInput({ pr, decision, checkRuns: greenChecks() }))).toBe(false);
   });
 
   it("bounds metadata before classifier work and guard authentication", async () => {

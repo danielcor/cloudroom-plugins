@@ -3,10 +3,10 @@
  *
  * Trust boundary (Option A, matching `classifiers.ts` and `approval-runs.ts`):
  * - Trusted in-process boundary: Node/V8 runtime globals and host-supplied adapters
- *   (`loadFiles`, `executor`, `store`, `nowMs`, `signal`).
+ *   (`loadFiles`, `loadCheckRuns`, `executor`, `store`, `nowMs`, `signal`).
  * - Untrusted external data boundary (strictly validated & fail-closed): policy YAML/objects,
  *   classifier definitions, PR metadata/changedFiles/checkRuns/diffs/gate receipts, and
- *   auto-merge guard inputs (`pr`, `facts`, `decision`, `latestReviewRun`).
+ *   auto-merge guard inputs.
  */
 import { createHash } from "node:crypto";
 import { types } from "node:util";
@@ -173,26 +173,6 @@ function computeFactsFingerprint(
   return createHash("sha256").update(JSON.stringify({ ...facts, sandboxGateReceipt: receipt })).digest("hex");
 }
 
-function assertFactsFingerprintBudget(facts: ApprovalFacts): void {
-  let aggregateLength = 0;
-  const values = [
-    facts.baseBranch,
-    facts.authorLogin,
-    facts.authorAssociation,
-    facts.gateSource,
-    ...facts.changedPaths,
-    ...facts.labels,
-    ...facts.collisionLabels,
-    ...facts.touchedNeverEditPaths,
-  ];
-  for (const value of values) {
-    if (value.length > 64 * 1024) throw new Error("Facts fingerprint string exceeds size budget.");
-    aggregateLength += value.length;
-    if (aggregateLength > 4 * 1024 * 1024) {
-      throw new Error("Facts fingerprint aggregate string size exceeds budget.");
-    }
-  }
-}
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value) || types.isProxy(value)) return false;
   const proto = Object.getPrototypeOf(value);
@@ -983,7 +963,6 @@ export async function evaluateApprovalsPolicy(
   ) {
     throw new Error("Invalid changed file path.");
   }
-  assertFactsFingerprintBudget(facts);
   const validatedFactReceipt = snapshotOptionalGateReceipt(facts.sandboxGateReceipt);
   const deterministicEvaluations = new Array<{
     readonly rule: ApprovalsPolicy["rules"][number];
@@ -1255,13 +1234,6 @@ export interface DevAutoMergeGuardInput {
   readonly mode: "enforce" | "observe";
   readonly pr: ApprovalPrInfo;
   readonly decision: ApprovalDecision;
-  readonly latestReviewRun: {
-    readonly repo: string;
-    readonly prNumber: number;
-    readonly headSha: string;
-    readonly policySha: string;
-    readonly verdictJson: string;
-  } | null;
   readonly loadCheckRuns: (identity: { readonly repo: string; readonly headSha: string }) => Promise<readonly GateCheckRun[]>;
   readonly sandboxGateReceipt?: ParsedGateReceipt | null;
   readonly hasCloudroomBootstrap?: boolean;
@@ -1297,13 +1269,13 @@ export async function evaluateDevAutoMergeGuard(input: DevAutoMergeGuardInput): 
     const { prSnapshot, headShaLower } = snapshotPrInfo(input.pr);
     if (prSnapshot.baseBranch !== "dev") return false;
     const receiptSnapshot = snapshotOptionalGateReceipt(input.sandboxGateReceipt ?? null);
+    const hasCloudroomBootstrap = input.hasCloudroomBootstrap === true;
     const freshCheckRuns = snapshotCheckRuns(await input.loadCheckRuns({ repo: repoSlug, headSha: headShaLower }));
     const freshFacts = buildApprovalFacts(prSnapshot, freshCheckRuns, {
       repo: repoSlug,
       sandboxGateReceipt: receiptSnapshot,
-      hasCloudroomBootstrap: input.hasCloudroomBootstrap === true,
+      hasCloudroomBootstrap,
     });
-    assertFactsFingerprintBudget(freshFacts);
     if (!freshFacts.gateSatisfied) return false;
     const canonicalReceipt = snapshotOptionalGateReceipt(freshFacts.sandboxGateReceipt);
     if (authenticated.fingerprint !== computeFactsFingerprint(freshFacts, canonicalReceipt)) return false;
@@ -1315,12 +1287,7 @@ export async function evaluateDevAutoMergeGuard(input: DevAutoMergeGuardInput): 
         pr: prSnapshot,
         baseSha: baseShaLower,
         maxDiffBytes: decision.maxDiffBytes,
-      }) &&
-      JSON.stringify(decision.facts) === JSON.stringify(publicApprovalFacts(
-        freshFacts,
-        prSnapshot.labels,
-        prSnapshot.collisionLabels ?? [],
-      ))
+      })
     );
   } catch {
     return false;
