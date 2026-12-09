@@ -71,7 +71,7 @@ function makePr(overrides: Partial<ClassifierPromptPrInfo> = {}): ClassifierProm
     headBranch: "feat/docs",
     headSha: HEAD_SHA,
     baseBranch: "main",
-    changedFiles: [{ path: "README.md", additions: 4, deletions: 1 }],
+    changedFiles: [{ path: "README.md", additions: 1, deletions: 1 }],
     ...overrides,
   };
 }
@@ -168,6 +168,19 @@ describe("approvals/classifiers: live execution, sequential cache reuse, and bud
       loadFiles: async () => normalizedFiles,
     }));
     expect(normalizedLoaded).toMatchObject({ ok: false, errorCode: "classifier_error", cached: false });
+
+    const largeFiles = [{
+      path: "README.md",
+      changeType: "modified" as const,
+      oldContent: Array.from({ length: 257 }, (_, i) => `old ${i}`).join("\n"),
+      newContent: Array.from({ length: 257 }, (_, i) => `new ${i}`).join("\n"),
+    }];
+    const coldCache = makeRunCache();
+    const largeCold = await runClassifierWithCache(makeInput({ pr, runCache: coldCache, executor, files: largeFiles }));
+    expect(largeCold).toMatchObject({ ok: false, errorCode: "classifier_error", cached: false });
+    expect(coldCache.size).toBe(0);
+    const largeWarm = await runClassifierWithCache(makeInput({ pr, runCache, executor, files: largeFiles }));
+    expect(largeWarm).toMatchObject({ ok: false, errorCode: "classifier_error", cached: false });
   });
 
   it("exports bounded timeout constants and reuses runCache sequentially while recomputing passed and keeping initiator passed verbatim", async () => {
@@ -411,7 +424,7 @@ describe("approvals/classifiers: live execution, sequential cache reuse, and bud
             { path: "src/app.ts", additions: 5, deletions: 0 },
           ],
         }),
-        files: makeFiles(),
+        files: [{ ...makeFiles()[0]!, oldContent: null }],
         executor: async () => ({ ok: true, replyText: "VERDICT: Fail\nREASON: Partial evidence failed." }),
       }),
     );

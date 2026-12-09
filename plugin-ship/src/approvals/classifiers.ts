@@ -22,6 +22,7 @@ import {
   getClassifierBudgetSnapshot,
   getClassifierRunCacheEntry,
   getClassifierRunCacheScope,
+  hasClassifierLineCountContradiction,
   isClassifierEvidenceCompleteForCaching,
   isClassifierExecutionBudget,
   isClassifierRunCache,
@@ -709,7 +710,8 @@ export async function runClassifierWithCache(input: RunClassifierWithCacheInput)
       return makeErrorOutcome(resolvedName, "missing_definition", `Classifier "${resolvedName}" definition is missing.`, state.readOutcomeTimestamp());
     }
 
-    const cachedOutcome = contradictoryBinaryEvidence
+    const cachedOutcome = contradictoryBinaryEvidence ||
+      (preloadedFiles !== null && hasClassifierLineCountContradiction({ changedFiles: pr.changedFiles, files: preloadedFiles }))
       ? makeErrorOutcome(resolvedName, "classifier_error", "Classifier diff evidence is incomplete.", state.readOutcomeTimestamp(), comparisonKey)
       : tryLookupCachedOutcome(runCache, store, scope, classifier, comparisonKey, canonicalPassingOutcome, state);
     if (cachedOutcome !== null) return cachedOutcome;
@@ -727,7 +729,10 @@ export async function runClassifierWithCache(input: RunClassifierWithCacheInput)
       const postLoad = state.checkIntrinsicStatus();
       if (postLoad !== null) return finishFail(postLoad);
       resolvedFiles = loadStep.value;
-      if (hasContradictoryBinaryEvidence(resolvedFiles)) {
+      if (
+        hasContradictoryBinaryEvidence(resolvedFiles) ||
+        hasClassifierLineCountContradiction({ changedFiles: pr.changedFiles, files: resolvedFiles })
+      ) {
         return makeErrorOutcome(classifier.name, "classifier_error", "Classifier diff evidence is incomplete.", state.readOutcomeTimestamp(), comparisonKey);
       }
     }
