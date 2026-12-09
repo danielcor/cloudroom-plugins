@@ -715,10 +715,12 @@ export async function runClassifierWithCache(input: RunClassifierWithCacheInput)
     const promptClassifier: ReadonlyClassifierPromptDef = Object.freeze({ name: classifier.name, description: classifier.description, outcomes: classifier.outcomes, prompt: classifier.prompt });
     let prompt: string;
     let promptTruncated: boolean;
+    let promptIncomplete: boolean;
     try {
       const built = buildClassifierPromptDetails({ classifier: { name: classifier.name, description: classifier.description, outcomes: [...classifier.outcomes], prompt: classifier.prompt }, repo, pr, files: resolvedFiles, maxDiffBytes });
       prompt = built.prompt;
       promptTruncated = built.truncated;
+      promptIncomplete = built.incompleteEvidence;
     } catch (err) {
       const promptStatus = state.checkStatus();
       if (promptStatus !== null) return finishFail(promptStatus);
@@ -726,7 +728,8 @@ export async function runClassifierWithCache(input: RunClassifierWithCacheInput)
     }
     const cacheable =
       (preloadedCacheable !== null ? preloadedCacheable : isClassifierEvidenceCompleteForCaching({ changedFiles: pr.changedFiles, files: resolvedFiles })) &&
-      !promptTruncated;
+      !promptTruncated &&
+      !promptIncomplete;
 
     const execStep = await runCancellableStep(
       state,

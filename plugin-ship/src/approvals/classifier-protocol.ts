@@ -1312,6 +1312,7 @@ export function buildClassifierPrompt(input: BuildClassifierPromptInput): string
 export function buildClassifierPromptDetails(input: BuildClassifierPromptInput): {
   readonly prompt: string;
   readonly truncated: boolean;
+  readonly incompleteEvidence: boolean;
 } {
   assertCleanRuntimePrototype();
 
@@ -1444,6 +1445,7 @@ export function buildClassifierPromptDetails(input: BuildClassifierPromptInput):
   let totalScannedBytes = 0;
   let redactedFiles = 0;
   let withheldFiles = 0;
+  let incompleteEvidence = false;
 
   for (let i = 0; i < promptFilesSnap.length; i++) {
     const fileSnap = snapshotPlainObject(
@@ -1549,6 +1551,7 @@ export function buildClassifierPromptDetails(input: BuildClassifierPromptInput):
       diffCollector.append(WITHHELD_SECRET_FILE_NOTICE);
     } else if (oldRes.status === "withheld_incomplete_pem" || newRes.status === "withheld_incomplete_pem") {
       withheldFiles += 1;
+      incompleteEvidence = true;
       diffCollector.append(WITHHELD_PEM_NOTICE);
     } else if (oldRes.status === "binary" || newRes.status === "binary") {
       diffCollector.append(BINARY_FILE_NOTICE);
@@ -1687,5 +1690,5 @@ export function buildClassifierPromptDetails(input: BuildClassifierPromptInput):
   promptLines[promptLines.length] = fencedDiffBody;
   promptLines[promptLines.length] = fence;
 
-  return Object.freeze({ prompt: promptLines.join("\n"), truncated: diffCollector.isTruncated });
+  return Object.freeze({ prompt: promptLines.join("\n"), truncated: diffCollector.isTruncated, incompleteEvidence });
 }

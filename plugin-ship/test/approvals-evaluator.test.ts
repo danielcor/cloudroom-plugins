@@ -112,7 +112,7 @@ function makePr(overrides: Partial<ApprovalPrInfo> = {}): ApprovalPrInfo {
     labels: [],
     collisionLabels: [],
     isDraft: false,
-    changedFiles: [{ path: "docs/guide.md", additions: 8, deletions: 2 }],
+    changedFiles: [{ path: "docs/guide.md", additions: 1, deletions: 1 }],
     ...overrides,
   };
 }
@@ -864,6 +864,33 @@ rules:
     );
     expect(literalMarker.verdict).toBe("approve");
     expect(literalMarker.failClosedTriggered).toBe(false);
+  });
+
+  it("rejects file contents that cannot contain the reported line changes", async () => {
+    const pr = makePr({ changedFiles: [{ path: "docs/guide.md", additions: 8, deletions: 2 }] });
+    await expect(evaluateApprovalsPolicy(makeEvalInput({ pr }))).rejects.toThrow(/additions/u);
+    const loaded = await evaluateApprovalsPolicy(
+      makeEvalInput({ pr, files: undefined, loadFiles: async () => makeFiles() }),
+    );
+    expect(loaded.failClosedTriggered).toBe(true);
+    expect(loaded.classifierErrors).toEqual(["classifier_error"]);
+    expect(loaded.classifierCache).toEqual({});
+  });
+
+  it("fails closed when malformed PEM content is withheld", async () => {
+    const decision = await evaluateApprovalsPolicy(
+      makeEvalInput({
+        files: [{
+          path: "docs/guide.md",
+          changeType: "modified",
+          oldContent: "# Old Guide\n",
+          newContent: "-----BEGIN PRIVATE KEY-----\nnot closed\n",
+        }],
+      }),
+    );
+    expect(decision.failClosedTriggered).toBe(true);
+    expect(decision.classifierErrors).toEqual(["classifier_error"]);
+    expect(decision.classifierCache).toEqual({});
   });
 
   it("redacts scalar PR metadata and rejects noncanonical classifier sources", async () => {

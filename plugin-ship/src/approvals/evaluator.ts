@@ -577,6 +577,12 @@ function assertFilesConsistentWithChangedFiles(
     }
 
     if (!file.isBinary) {
+      if (typeof file.newContent === "string" && summary.additions > countContentLines(file.newContent)) {
+        throw new Error(`Prompt diff entry at index ${i} has too few new lines for summary additions.`);
+      }
+      if (typeof file.oldContent === "string" && summary.deletions > countContentLines(file.oldContent)) {
+        throw new Error(`Prompt diff entry at index ${i} has too few old lines for summary deletions.`);
+      }
       if (
         (file.changeType === "modified" || file.changeType === "renamed") &&
         typeof file.oldContent === "string" &&
