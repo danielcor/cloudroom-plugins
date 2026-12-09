@@ -166,8 +166,31 @@ export interface EvaluateApprovalsPolicyInput {
 
 const AUTHENTICATED_DECISIONS = new WeakMap<ApprovalDecision, string>();
 
-function computeFactsFingerprint(facts: ApprovalFacts): string {
-  return createHash("sha256").update(JSON.stringify(facts)).digest("hex");
+function computeFactsFingerprint(
+  facts: ApprovalFacts,
+  receipt: ParsedGateReceipt | null,
+): string {
+  return createHash("sha256").update(JSON.stringify({ ...facts, sandboxGateReceipt: receipt })).digest("hex");
+}
+
+function assertRawPrMetadataBudget(pr: ApprovalPrInfo): void {
+  let aggregateLength = 0;
+  const values = [
+    pr.title,
+    pr.headBranch,
+    pr.baseBranch,
+    pr.authorLogin,
+    pr.authorAssociation,
+    ...pr.labels,
+    ...(pr.collisionLabels ?? []),
+  ];
+  for (const value of values) {
+    if (value.length > 64 * 1024) throw new Error("Facts fingerprint string exceeds size budget.");
+    aggregateLength += value.length;
+    if (aggregateLength > 4 * 1024 * 1024) {
+      throw new Error("Facts fingerprint aggregate string size exceeds budget.");
+    }
+  }
 }
 
 function assertFactsFingerprintBudget(facts: ApprovalFacts): void {
@@ -785,6 +808,7 @@ function publicApprovalFacts(
       unsafeCollisionLabels.has(label) ? "[redacted]" : redactFactValue(label),
     ),
     touchedNeverEditPaths: redactFactMetadata(facts.touchedNeverEditPaths),
+    sandboxGateReceipt: snapshotOptionalGateReceipt(facts.sandboxGateReceipt),
   };
 }
 
@@ -894,6 +918,7 @@ export async function evaluateApprovalsPolicy(
     throw new Error("Invalid approvals policy bundle.");
   }
 
+  assertRawPrMetadataBudget(input.pr);
   const { prSnapshot, promptPrSnapshot, headShaLower } = snapshotPrInfo(input.pr);
   const checkRunsSnapshot = snapshotCheckRuns(input.checkRuns);
   const receiptSnapshot = snapshotOptionalGateReceipt(input.sandboxGateReceipt);
@@ -1222,11 +1247,15 @@ export async function evaluateApprovalsPolicy(
     facts: publicApprovalFacts(facts, prSnapshot.labels, prSnapshot.collisionLabels ?? []),
   });
 
-  AUTHENTICATED_DECISIONS.set(decision, computeFactsFingerprint(facts));
+  AUTHENTICATED_DECISIONS.set(decision, computeFactsFingerprint(facts, validatedFactReceipt));
   return decision;
 }
 
 export interface DevAutoMergeGuardInput {
+  readonly repo: string;
+  readonly baseSha: string;
+  readonly policySha: string;
+  readonly mode: "enforce" | "observe";
   readonly pr: ApprovalPrInfo;
   readonly decision: ApprovalDecision;
   readonly latestReviewRun: {
@@ -1245,48 +1274,51 @@ export function evaluateDevAutoMergeGuard(input: DevAutoMergeGuardInput): boolea
   try {
     if (!isPlainRecord(input)) return false;
     assertCleanObject(input, "auto-merge guard input", 16);
-    const { decision, latestReviewRun } = input;
+    const { decision } = input;
     if (!AUTHENTICATED_DECISIONS.has(decision)) return false;
-    if (decision.verdict !== "approve" || decision.failClosedTriggered) return false;
+    if (
+      input.mode !== "enforce" ||
+      decision.verdict !== "approve" ||
+      decision.failClosedTriggered ||
+      decision.requiredSeats !== 0
+    ) return false;
 
-    const { prSnapshot, headShaLower } = snapshotPrInfo(input.pr);
-    const parsedRepo = parseRepoSlug(decision.repo);
-    if (parsedRepo === null) return false;
+    const parsedRepo = parseRepoSlug(input.repo);
+    if (
+      parsedRepo === null ||
+      parsedRepo.slug.toLowerCase() !== decision.repo.toLowerCase() ||
+      input.baseSha.toLowerCase() !== decision.baseSha.toLowerCase() ||
+      input.policySha.toLowerCase() !== decision.policySha.toLowerCase()
+    ) return false;
     const repoSlug = parsedRepo.slug;
-    const baseShaLower = decision.baseSha.toLowerCase();
+    const baseShaLower = parsedRepo ? input.baseSha.toLowerCase() : "";
+    assertRawPrMetadataBudget(input.pr);
+    if (input.pr.baseBranch !== "dev") return false;
+    const { prSnapshot, headShaLower } = snapshotPrInfo(input.pr);
     const freshFacts = buildApprovalFacts(prSnapshot, snapshotCheckRuns(input.checkRuns), {
       repo: repoSlug,
       sandboxGateReceipt: input.sandboxGateReceipt ?? null,
       hasCloudroomBootstrap: input.hasCloudroomBootstrap === true,
     });
     assertFactsFingerprintBudget(freshFacts);
-    if (AUTHENTICATED_DECISIONS.get(decision) !== computeFactsFingerprint(freshFacts)) return false;
-    if (
-      decision.prNumber !== prSnapshot.number ||
-      decision.headSha !== headShaLower ||
-      decision.baseBranch !== redactFactValue(prSnapshot.baseBranch) ||
-      decision.comparisonKey !== computeClassifierComparisonKey({
+    if (!freshFacts.gateSatisfied) return false;
+    const canonicalReceipt = snapshotOptionalGateReceipt(freshFacts.sandboxGateReceipt);
+    if (AUTHENTICATED_DECISIONS.get(decision) !== computeFactsFingerprint(freshFacts, canonicalReceipt)) return false;
+    return (
+      decision.prNumber === prSnapshot.number &&
+      decision.headSha === headShaLower &&
+      decision.comparisonKey === computeClassifierComparisonKey({
         repo: repoSlug,
         pr: prSnapshot,
         baseSha: baseShaLower,
         maxDiffBytes: decision.maxDiffBytes,
-      }) ||
-      JSON.stringify(decision.facts) !== JSON.stringify(publicApprovalFacts(
+      }) &&
+      JSON.stringify(decision.facts) === JSON.stringify(publicApprovalFacts(
         freshFacts,
         prSnapshot.labels,
         prSnapshot.collisionLabels ?? [],
       ))
-    ) return false;
-    if (decision.requiredSeats === 0) return true;
-    if (latestReviewRun === null) return false;
-    if (
-      latestReviewRun.repo.toLowerCase() !== repoSlug.toLowerCase() ||
-      latestReviewRun.prNumber !== prSnapshot.number ||
-      latestReviewRun.headSha.toLowerCase() !== headShaLower ||
-      latestReviewRun.policySha.toLowerCase() !== decision.policySha.toLowerCase()
-    ) return false;
-    const verdict = JSON.parse(latestReviewRun.verdictJson) as { verdict?: unknown };
-    return isPlainRecord(verdict) && verdict.verdict === "approve";
+    );
   } catch {
     return false;
   }
