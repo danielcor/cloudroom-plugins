@@ -580,6 +580,9 @@ function assertFilesConsistentWithChangedFiles(
       file.isBinary === true ||
       (typeof file.oldContent === "string" && file.oldContent.includes("\0")) ||
       (typeof file.newContent === "string" && file.newContent.includes("\0"));
+    if (isBinary && (summary.additions !== 0 || summary.deletions !== 0)) {
+      throw new Error(`Prompt diff entry at index ${i} is binary despite summary line changes.`);
+    }
     if (!isBinary) {
       if (typeof file.newContent === "string" && summary.additions > countContentLines(file.newContent)) {
         throw new Error(`Prompt diff entry at index ${i} has too few new lines for summary additions.`);

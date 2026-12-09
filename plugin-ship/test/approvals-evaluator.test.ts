@@ -898,6 +898,15 @@ rules:
     );
     expect(decision.verdict).toBe("approve");
     expect(decision.failClosedTriggered).toBe(false);
+
+    const changedPr = makePr({ changedFiles: [{ path: "docs/guide.md", additions: 1, deletions: 1 }] });
+    const files = [{ ...makeFiles()[0]!, oldContent: "old\0blob", newContent: "new\0blob" }];
+    await expect(evaluateApprovalsPolicy(makeEvalInput({ pr: changedPr, files }))).rejects.toThrow(/binary/u);
+    const loaded = await evaluateApprovalsPolicy(
+      makeEvalInput({ pr: changedPr, files: undefined, loadFiles: async () => files }),
+    );
+    expect(loaded.failClosedTriggered).toBe(true);
+    expect(loaded.classifierCache).toEqual({});
   });
 
   it("fails closed when malformed PEM content is withheld", async () => {
