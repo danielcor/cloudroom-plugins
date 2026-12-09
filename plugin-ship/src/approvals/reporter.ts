@@ -1,9 +1,15 @@
+import { types } from "node:util";
 import type { ApprovalsMode } from "../contract.js";
 import type { CommitStatusState, GitHubBotClient, ReviewEvent } from "../github/bot.js";
 import { parseRepoSlug } from "../github/repo-slug.js";
 import { stripInvisible } from "../safety/invisible.js";
 import { SHIP_MARKER_PREFIX, validateCommentText } from "../safety/outbound-text.js";
 import { findSecrets } from "../safety/secrets.js";
+import {
+  DETERMINISTIC_ERROR_CODES,
+  isValidApprovalRuleId,
+  type DeterministicErrorCode,
+} from "./facts.js";
 import type { ApprovalAction } from "./parser.js";
 
 /** Fixed allowlist of classifier failure codes safe to surface in PR review comments. */
@@ -30,6 +36,8 @@ export interface ApprovalDecisionForReport {
   usedFallbackDefault: boolean;
   matchedRuleIds: readonly string[];
   classifierErrors: readonly string[];
+  deterministicErrors?: readonly string[];
+  erroredRuleIds?: readonly string[];
 }
 
 /** Narrow GitHub bot client surface required by `reportApprovalDecision`. */
@@ -49,10 +57,10 @@ export interface ApprovalReportResult {
 }
 
 const GIT_OID_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/iu;
-const RULE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
 const VALID_MODES = new Set<ApprovalsMode>(["off", "observe", "enforce"]);
 const VALID_VERDICTS = new Set<ApprovalAction>(["approve", "comment", "request_changes"]);
 const CLASSIFIER_ERROR_CODE_SET = new Set<string>(CLASSIFIER_ERROR_CODES);
+const DETERMINISTIC_ERROR_CODE_SET = new Set<string>(DETERMINISTIC_ERROR_CODES);
 const CONTROL_OR_IGN_TEST_RE =
   /[\x00-\x1f\x7f-\x9f\u2028\u2029\p{Default_Ignorable_Code_Point}\p{Cf}\p{Cc}]/u;
 
@@ -87,6 +95,26 @@ export function classifyErrorCode(raw: string): ClassifierErrorCode {
   return "classifier_error";
 }
 
+export function classifyDeterministicErrorCode(raw: string): DeterministicErrorCode {
+  if (typeof raw !== "string") {
+    throw new Error("Invalid deterministic error entry: expected string.");
+  }
+  const norm = raw.trim().toLowerCase();
+  if (DETERMINISTIC_ERROR_CODE_SET.has(norm)) {
+    return norm as DeterministicErrorCode;
+  }
+  return "deterministic_error";
+}
+
+function ownDataDescriptor(value: unknown): PropertyDescriptor {
+  return Object.assign(Object.create(null) as PropertyDescriptor, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
 function formatRuleBoundedDescription(
   prefix: string,
   ruleIds: readonly string[],
@@ -112,7 +140,7 @@ function formatRuleBoundedDescription(
     const moreSuffix = remaining > 0 ? `,+${remaining}` : "";
     const sepLen = chosen.length > 0 ? 1 : 0;
     if (used + sepLen + id.length + moreSuffix.length <= budget) {
-      chosen.push(id);
+      Object.defineProperty(chosen, chosen.length, ownDataDescriptor(id));
       used += sepLen + id.length;
     } else {
       break;
@@ -131,23 +159,24 @@ function formatRuleBoundedDescription(
 
 function validateDecisionCore(decision: ApprovalDecisionForReport): void {
   if (!VALID_VERDICTS.has(decision.verdict)) {
-    throw new Error(`Invalid approval decision verdict "${String(decision.verdict)}".`);
+    throw new Error("Invalid approval decision verdict.");
   }
   if (
     typeof decision.requiredSeats !== "number" ||
     !Number.isSafeInteger(decision.requiredSeats) ||
     decision.requiredSeats < 0
   ) {
-    throw new Error(
-      `Invalid approval requiredSeats "${String(decision.requiredSeats)}": expected non-negative safe integer.`,
-    );
+    throw new Error("Invalid approval requiredSeats: expected non-negative safe integer.");
+  }
+  if (typeof decision.usedFallbackDefault !== "boolean") {
+    throw new Error("Invalid approval usedFallbackDefault: expected boolean.");
   }
   if (!Array.isArray(decision.matchedRuleIds)) {
     throw new Error("Invalid approval matchedRuleIds: expected array.");
   }
   for (const ruleId of decision.matchedRuleIds) {
-    if (typeof ruleId !== "string" || !RULE_ID_RE.test(ruleId)) {
-      throw new Error(`Invalid approval rule id "${String(ruleId)}".`);
+    if (!isValidApprovalRuleId(ruleId)) {
+      throw new Error("Invalid approval rule id.");
     }
   }
   if (!Array.isArray(decision.classifierErrors)) {
@@ -156,6 +185,26 @@ function validateDecisionCore(decision: ApprovalDecisionForReport): void {
   for (const entry of decision.classifierErrors) {
     if (typeof entry !== "string") {
       throw new Error("Invalid approval classifierErrors entry: expected string.");
+    }
+  }
+  if (decision.deterministicErrors !== undefined) {
+    if (!Array.isArray(decision.deterministicErrors)) {
+      throw new Error("Invalid approval deterministicErrors: expected array.");
+    }
+    for (const entry of decision.deterministicErrors) {
+      if (typeof entry !== "string") {
+        throw new Error("Invalid approval deterministicErrors entry: expected string.");
+      }
+    }
+  }
+  if (decision.erroredRuleIds !== undefined) {
+    if (!Array.isArray(decision.erroredRuleIds)) {
+      throw new Error("Invalid approval erroredRuleIds: expected array.");
+    }
+    for (const ruleId of decision.erroredRuleIds) {
+      if (!isValidApprovalRuleId(ruleId)) {
+        throw new Error("Invalid approval errored rule id.");
+      }
     }
   }
 }
@@ -185,14 +234,102 @@ function validateStatusField(name: string, value: unknown): string | null {
   return null;
 }
 
+function readDataProperty<T>(value: object, key: PropertyKey): T | undefined {
+  for (let current: object | null = value; current !== null; current = Object.getPrototypeOf(current)) {
+    if (types.isProxy(current)) {
+      throw new Error("Approval decision Proxy inputs are not allowed.");
+    }
+  }
+
+  const descriptor = Object.getOwnPropertyDescriptor(value, key);
+  if (descriptor !== undefined) {
+    if (!Object.hasOwn(descriptor, "value")) {
+      throw new Error(`Approval decision accessor property "${String(key)}" is not allowed.`);
+    }
+    return descriptor.value as T;
+  }
+
+  for (let current = Object.getPrototypeOf(value) as object | null; current !== null; current = Object.getPrototypeOf(current)) {
+    if (Object.hasOwn(current, key)) {
+      throw new Error(`Approval decision inherited property "${String(key)}" is not allowed.`);
+    }
+  }
+  return undefined;
+}
+
+function copyArrayByIndex<T>(value: readonly T[]): readonly T[] {
+  if (!Array.isArray(value)) return value;
+  const length = readDataProperty<number>(value, "length")!;
+  const copy = new Array<T>(length);
+  for (let i = 0; i < length; i += 1) {
+    if (!Object.hasOwn(value, i)) {
+      throw new Error("Approval decision sparse arrays are not allowed.");
+    }
+    Object.defineProperty(copy, i, ownDataDescriptor(readDataProperty<T>(value, i)));
+  }
+  return copy;
+}
+
+function appendReviewLine(lines: string[], value: string): void {
+  Object.defineProperty(lines, lines.length, ownDataDescriptor(value));
+}
+
+function snapshotDecisionForReport(
+  rawDecision: ApprovalDecisionForReport,
+  include: { headSha: boolean; policySha: boolean; statusContext: boolean },
+): ApprovalDecisionForReport {
+  const statusContext = include.statusContext
+    ? readDataProperty<string>(rawDecision, "statusContext")!
+    : "";
+  const headSha = include.headSha ? readDataProperty<string>(rawDecision, "headSha")! : "";
+  const policySha = include.policySha
+    ? readDataProperty<string>(rawDecision, "policySha")!
+    : "";
+  const verdict = readDataProperty<ApprovalAction>(rawDecision, "verdict")!;
+  const rawDeterministicErrors = readDataProperty<readonly string[]>(
+    rawDecision,
+    "deterministicErrors",
+  );
+  const deterministicErrors =
+    rawDeterministicErrors === undefined ? undefined : copyArrayByIndex(rawDeterministicErrors);
+  const rawErroredRuleIds = readDataProperty<readonly string[]>(rawDecision, "erroredRuleIds");
+  const erroredRuleIds =
+    rawErroredRuleIds === undefined ? undefined : copyArrayByIndex(rawErroredRuleIds);
+  const requiredSeats = readDataProperty<number>(rawDecision, "requiredSeats")!;
+  const usedFallbackDefault = readDataProperty<boolean>(rawDecision, "usedFallbackDefault")!;
+  const matchedRuleIds = copyArrayByIndex(
+    readDataProperty<readonly string[]>(rawDecision, "matchedRuleIds")!,
+  );
+  const classifierErrors = copyArrayByIndex(
+    readDataProperty<readonly string[]>(rawDecision, "classifierErrors")!,
+  );
+  return {
+    headSha,
+    policySha,
+    statusContext,
+    verdict,
+    requiredSeats,
+    usedFallbackDefault,
+    matchedRuleIds,
+    classifierErrors,
+    deterministicErrors,
+    erroredRuleIds,
+  };
+}
+
 /**
  * Format a safe, marked bot PR review comment summarizing an approval policy decision
- * using validated rule IDs and allowlisted classifier failure codes only.
+ * using validated rule IDs and allowlisted classifier and deterministic failure codes only.
  */
 export function formatApprovalReviewBody(mode: ApprovalsMode, decision: ApprovalDecisionForReport): string {
   if (!VALID_MODES.has(mode)) {
-    throw new Error(`Invalid approvals mode "${String(mode)}".`);
+    throw new Error("Invalid approvals mode.");
   }
+  decision = snapshotDecisionForReport(decision, {
+    headSha: true,
+    policySha: true,
+    statusContext: false,
+  });
   const headSha = parseGitOid(decision.headSha, "headSha");
   const policySha = parseGitOid(decision.policySha, "policySha");
   validateDecisionCore(decision);
@@ -215,7 +352,29 @@ export function formatApprovalReviewBody(mode: ApprovalsMode, decision: Approval
 
   if (decision.classifierErrors.length > 0) {
     const uniqueCodes = [...new Set(decision.classifierErrors.map(classifyErrorCode))];
-    lines.push(`Classifier failures (${decision.classifierErrors.length}): ${uniqueCodes.join(", ")}`);
+    appendReviewLine(
+      lines,
+      `Classifier failures (${decision.classifierErrors.length}): ${uniqueCodes.join(", ")}`,
+    );
+  }
+
+  if (decision.deterministicErrors && decision.deterministicErrors.length > 0) {
+    const uniqueCodes = [
+      ...new Set(decision.deterministicErrors.map(classifyDeterministicErrorCode)),
+    ];
+    appendReviewLine(
+      lines,
+      `Deterministic failures (${decision.deterministicErrors.length}): ${uniqueCodes.join(", ")}`,
+    );
+  }
+
+  if (decision.erroredRuleIds && decision.erroredRuleIds.length > 0) {
+    const shown = decision.erroredRuleIds.slice(0, 20).join(", ");
+    const suffix =
+      decision.erroredRuleIds.length > 20
+        ? ` (+${decision.erroredRuleIds.length - 20} more)`
+        : "";
+    appendReviewLine(lines, `Errored rules: ${shown}${suffix}`);
   }
 
   return lines.join("\n");
@@ -233,8 +392,13 @@ export function computeApprovalSignals(
   reviewEvent: ReviewEvent;
 } {
   if (mode !== "observe" && mode !== "enforce") {
-    throw new Error(`Invalid non-off approvals mode "${String(mode)}".`);
+    throw new Error("Invalid non-off approvals mode.");
   }
+  decision = snapshotDecisionForReport(decision, {
+    headSha: false,
+    policySha: false,
+    statusContext: false,
+  });
   validateDecisionCore(decision);
 
   if (mode === "observe") {
@@ -249,10 +413,21 @@ export function computeApprovalSignals(
     };
   }
 
-  if (decision.classifierErrors.length > 0) {
+  const classifierCount = decision.classifierErrors.length;
+  const deterministicCount = decision.deterministicErrors?.length ?? 0;
+  if (classifierCount > 0 || deterministicCount > 0 || (decision.erroredRuleIds?.length ?? 0) > 0) {
+    const errorCount = classifierCount + deterministicCount;
+    const statusDescription =
+      errorCount === 0
+        ? "Approvals fail-closed: rule evaluation error"
+        : classifierCount > 0 && deterministicCount === 0
+          ? `Approvals fail-closed: classifier error (${classifierCount})`
+          : deterministicCount > 0 && classifierCount === 0
+            ? `Approvals fail-closed: deterministic error (${deterministicCount})`
+            : `Approvals fail-closed: evaluation error (${errorCount})`;
     return {
       statusState: "failure",
-      statusDescription: `Approvals fail-closed: classifier error (${decision.classifierErrors.length})`,
+      statusDescription,
       reviewEvent: decision.verdict === "request_changes" ? "REQUEST_CHANGES" : "COMMENT",
     };
   }
@@ -296,9 +471,9 @@ export async function reportApprovalDecision(input: {
     matchedSource: string | null;
   }>;
 }): Promise<ApprovalReportResult> {
-  const { repo, prNumber, root, effectiveMode, botClient, scanOutboundForLocalSecrets } = input;
+  const effectiveMode = readDataProperty<ApprovalsMode>(input, "effectiveMode")!;
   if (!VALID_MODES.has(effectiveMode)) {
-    throw new Error(`Invalid approvals mode "${String(effectiveMode)}".`);
+    throw new Error("Invalid approvals mode.");
   }
 
   if (effectiveMode === "off") {
@@ -315,26 +490,24 @@ export async function reportApprovalDecision(input: {
     };
   }
 
-  const rawDecision = input.decision;
+  const repo = readDataProperty<string>(input, "repo")!;
+  const prNumber = readDataProperty<number>(input, "prNumber")!;
+  const root = readDataProperty<string>(input, "root")!;
+  const botClient = readDataProperty<ApprovalReportBotClient | null>(input, "botClient")!;
+  const scanOutboundForLocalSecrets = readDataProperty<
+    (arg: { root: string; text: string }) => Promise<{ ok: boolean; matchedSource: string | null }>
+  >(input, "scanOutboundForLocalSecrets")!;
+  const rawDecision = readDataProperty<ApprovalDecisionForReport>(input, "decision");
   if (!rawDecision || typeof rawDecision !== "object") {
     throw new Error("Invalid approval decision: expected object.");
   }
 
-  const statusContext = rawDecision.statusContext;
-  const snapshot: ApprovalDecisionForReport = {
-    headSha: rawDecision.headSha,
-    policySha: rawDecision.policySha,
-    statusContext,
-    verdict: rawDecision.verdict,
-    requiredSeats: rawDecision.requiredSeats,
-    usedFallbackDefault: Boolean(rawDecision.usedFallbackDefault),
-    matchedRuleIds: Array.isArray(rawDecision.matchedRuleIds)
-      ? [...rawDecision.matchedRuleIds]
-      : (rawDecision.matchedRuleIds as unknown as readonly string[]),
-    classifierErrors: Array.isArray(rawDecision.classifierErrors)
-      ? [...rawDecision.classifierErrors]
-      : (rawDecision.classifierErrors as unknown as readonly string[]),
-  };
+  const snapshot = snapshotDecisionForReport(rawDecision, {
+    headSha: true,
+    policySha: true,
+    statusContext: true,
+  });
+  const statusContext = snapshot.statusContext;
 
   const headSha = parseGitOid(snapshot.headSha, "headSha");
   const signals = computeApprovalSignals(effectiveMode, snapshot);

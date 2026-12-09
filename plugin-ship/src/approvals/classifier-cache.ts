@@ -2,8 +2,9 @@ import { createHash } from "node:crypto";
 import { types } from "node:util";
 import { parseRepoSlug } from "../github/repo-slug.js";
 import { stripInvisible } from "../safety/invisible.js";
-import { isSecretFilename } from "../safety/never-edit.js";
+import { isSecretFilename, normalizePathForCheck } from "../safety/never-edit.js";
 import { findSecrets } from "../safety/secrets.js";
+import { assertClassifierEvidenceConsistent } from "./evidence.js";
 import type { CachedClassifierEntry } from "../store/approval-runs.js";
 import {
   DEFAULT_MAX_CLASSIFIER_DIFF_BYTES,
@@ -16,7 +17,7 @@ import {
 } from "./classifier-protocol.js";
 
 /** Domain separator versioned into every SHA-256 comparison key. */
-export const CLASSIFIER_COMPARISON_KEY_DOMAIN = "ship-approvals-classifier-comparison:v2";
+export const CLASSIFIER_COMPARISON_KEY_DOMAIN = "ship-approvals-classifier-comparison:v3";
 /** Default per-evaluation budget of live classifier runs allowed across rules. */
 export const DEFAULT_MAX_CLASSIFIERS_PER_EVAL = 5;
 /** Hard upper bound allowed for `ClassifierExecutionBudget`. */
@@ -983,6 +984,7 @@ export function validateCachedEntryForClassifier(
  */
 export function isClassifierEvidenceCompleteForCaching(
   input: ClassifierEvidenceCompletenessInput,
+  alreadyValidated = false,
 ): boolean {
   assertCleanRuntimePrototype();
 
@@ -1072,6 +1074,10 @@ export function isClassifierEvidenceCompleteForCaching(
     ) {
       throw new Error(`Invalid prompt file content at index ${i}: expected string or null.`);
     }
+    isBinary =
+      isBinary ||
+      (typeof oldContent === "string" && oldContent.includes("\0")) ||
+      (typeof newContent === "string" && newContent.includes("\0"));
     if (
       (changeType === "added" && (oldContent !== null || previousPath !== null)) ||
       (changeType === "deleted" && (newContent !== null || previousPath !== null)) ||
@@ -1117,6 +1123,7 @@ export function isClassifierEvidenceCompleteForCaching(
       isSecretFilename(path) ||
       (effectivePreviousPath !== null && isSecretFilename(effectivePreviousPath));
     if (isSecret || isBinary) {
+      if (isBinary && (summary.additions !== 0 || summary.deletions !== 0)) complete = false;
       continue;
     }
 
@@ -1129,5 +1136,12 @@ export function isClassifierEvidenceCompleteForCaching(
     }
   }
 
-  return complete;
+  if (!complete) return false;
+  if (alreadyValidated) return true;
+  try {
+    assertClassifierEvidenceConsistent(parsedChangedFiles, promptFilesSnap as readonly ClassifierPromptFileInput[]);
+    return true;
+  } catch {
+    return false;
+  }
 }

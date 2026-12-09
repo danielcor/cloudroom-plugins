@@ -495,7 +495,21 @@ function scanKeyValues(lines: readonly string[], rawLines: readonly string[], en
 export function findSecrets(text: string): SecretFinding[] {
   const rawLines = text.split(/\r\n?|\n|\u2028|\u2029/gu), lines = rawLines.map(stripInvisible);
   const findings: SecretFinding[] = [], seen = new Set<string>();
-  const add = (kind: string, line: number) => { const key = `${line}\0${kind}`; if (!seen.has(key)) { seen.add(key); findings.push({ kind, line }); } };
+  const add = (kind: string, line: number) => {
+    const key = `${line}\0${kind}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    Object.defineProperty(
+      findings,
+      findings.length,
+      Object.assign(Object.create(null) as PropertyDescriptor, {
+        value: { kind, line },
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      }),
+    );
+  };
   scanPatternsAndJwts(lines, add); scanUrls(lines, rawLines, add); scanKeyValues(lines, rawLines, text.endsWith("\n") || text.endsWith("\r"), add);
   return findings.sort((a, b) => a.line - b.line);
 }

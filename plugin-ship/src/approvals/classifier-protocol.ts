@@ -5,6 +5,7 @@ import { isSecretFilename, normalizePathForCheck } from "../safety/never-edit.js
 import { findSecrets } from "../safety/secrets.js";
 import {
   BINARY_FILE_NOTICE,
+  MAX_FILE_CONTENT_BYTES,
   OMITTED_CONTENT_NOTICE,
   redactFileContent,
   WITHHELD_PEM_NOTICE,
@@ -889,6 +890,32 @@ function computeBoundedMyersRuns(
   return out;
 }
 
+export function computeMinimumLineChanges(
+  oldText: string,
+  newText: string,
+): { readonly additions: number; readonly deletions: number } {
+  const a = splitLinesWithTerminators(oldText);
+  const b = splitLinesWithTerminators(newText);
+  const minLen = Math.min(a.length, b.length);
+  let prefixLen = 0;
+  while (prefixLen < minLen && a[prefixLen] === b[prefixLen]) prefixLen += 1;
+  let suffixLen = 0;
+  while (
+    suffixLen < minLen - prefixLen &&
+    a[a.length - 1 - suffixLen] === b[b.length - 1 - suffixLen]
+  ) suffixLen += 1;
+  const n = a.length - prefixLen - suffixLen;
+  const m = b.length - prefixLen - suffixLen;
+  const runs = computeBoundedMyersRuns(a, b, prefixLen, n, m);
+  let additions = 0;
+  let deletions = 0;
+  for (const run of runs) {
+    if (run.type === "insert") additions += run.count;
+    if (run.type === "delete") deletions += run.count;
+  }
+  return { additions, deletions };
+}
+
 function emitUnifiedLineDiff(
   collector: BoundedDiffCollector,
   oldText: string,
@@ -1306,6 +1333,14 @@ function reconcileFileWithSummary(
  * escaping and trailing-newline fidelity, and wraps diffs in dynamic backtick fences.
  */
 export function buildClassifierPrompt(input: BuildClassifierPromptInput): string {
+  return buildClassifierPromptDetails(input).prompt;
+}
+
+export function buildClassifierPromptDetails(input: BuildClassifierPromptInput): {
+  readonly prompt: string;
+  readonly truncated: boolean;
+  readonly incompleteEvidence: boolean;
+} {
   assertCleanRuntimePrototype();
 
   const inputSnap = snapshotPlainObject(
@@ -1437,6 +1472,7 @@ export function buildClassifierPrompt(input: BuildClassifierPromptInput): string
   let totalScannedBytes = 0;
   let redactedFiles = 0;
   let withheldFiles = 0;
+  let incompleteEvidence = false;
 
   for (let i = 0; i < promptFilesSnap.length; i++) {
     const fileSnap = snapshotPlainObject(
@@ -1524,6 +1560,28 @@ export function buildClassifierPrompt(input: BuildClassifierPromptInput): string
       }
     }
 
+    if (
+      !isBinary &&
+      ((typeof oldContent === "string" && oldContent.includes("\0")) ||
+        (typeof newContent === "string" && newContent.includes("\0")))
+    ) {
+      isBinary = true;
+    }
+    for (const content of [oldContent, newContent]) {
+      if (
+        typeof content === "string" &&
+        !fileSnap.isBinary &&
+        !content.includes("\0") &&
+        Buffer.byteLength(content, "utf8") > MAX_FILE_CONTENT_BYTES
+      ) {
+        throw new Error(`Invalid prompt file content at index ${i}: exceeds per-file byte limit.`);
+      }
+    }
+    if (isBinary) {
+      diffCollector.append(BINARY_FILE_NOTICE);
+      continue;
+    }
+
     const oldRes = redactFileContent({
       path,
       previousPath: effectivePreviousPath,
@@ -1542,6 +1600,7 @@ export function buildClassifierPrompt(input: BuildClassifierPromptInput): string
       diffCollector.append(WITHHELD_SECRET_FILE_NOTICE);
     } else if (oldRes.status === "withheld_incomplete_pem" || newRes.status === "withheld_incomplete_pem") {
       withheldFiles += 1;
+      incompleteEvidence = true;
       diffCollector.append(WITHHELD_PEM_NOTICE);
     } else if (oldRes.status === "binary" || newRes.status === "binary") {
       diffCollector.append(BINARY_FILE_NOTICE);
@@ -1680,5 +1739,5 @@ export function buildClassifierPrompt(input: BuildClassifierPromptInput): string
   promptLines[promptLines.length] = fencedDiffBody;
   promptLines[promptLines.length] = fence;
 
-  return promptLines.join("\n");
+  return Object.freeze({ prompt: promptLines.join("\n"), truncated: diffCollector.isTruncated, incompleteEvidence });
 }

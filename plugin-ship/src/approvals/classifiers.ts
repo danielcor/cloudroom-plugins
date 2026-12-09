@@ -10,6 +10,8 @@
  */
 import { types } from "node:util";
 import { parseRepoSlug } from "../github/repo-slug.js";
+import { assertClassifierEvidenceConsistent } from "./evidence.js";
+import { normalizePathForCheck } from "../safety/never-edit.js";
 import { stripInvisible } from "../safety/invisible.js";
 import { findSecrets } from "../safety/secrets.js";
 import type { CachedClassifierEntry } from "../store/approval-runs.js";
@@ -35,7 +37,7 @@ import {
   DEFAULT_MAX_CLASSIFIER_DIFF_BYTES,
   MAX_CHANGED_FILES_INPUT,
   MAX_PROMPT_FILES_INPUT,
-  buildClassifierPrompt,
+  buildClassifierPromptDetails,
   parseClassifierReply,
 } from "./classifier-protocol.js";
 import { APPROVAL_CLASSIFIER_ERROR_CODES, type ApprovalClassifierErrorCode, type EvaluatedClassifierInput } from "./combiner.js";
@@ -670,7 +672,21 @@ export async function runClassifierWithCache(input: RunClassifierWithCacheInput)
     const maxDiffBytes = input.maxDiffBytes ?? DEFAULT_MAX_CLASSIFIER_DIFF_BYTES;
     if (typeof maxDiffBytes !== "number" || !Number.isSafeInteger(maxDiffBytes) || maxDiffBytes <= 0) throw new Error("maxDiffBytes invalid.");
     const preloadedFiles = input.files === undefined ? null : snapshotPromptFiles(input.files);
-    const preloadedCacheable = preloadedFiles === null ? null : isClassifierEvidenceCompleteForCaching({ changedFiles: pr.changedFiles, files: preloadedFiles });
+    let preloadedCacheable: boolean | null = null;
+    const hasContradictoryBinaryEvidence = (files: readonly ClassifierPromptFileInput[]): boolean =>
+      files.some((file) => {
+        if (!(file.isBinary === true || file.oldContent?.includes("\0") || file.newContent?.includes("\0"))) {
+          return false;
+        }
+        const exact = pr.changedFiles.find((changed) => changed.path === file.path);
+        const normalized = normalizePathForCheck(file.path, true);
+        const normalizedMatches = pr.changedFiles.filter(
+          (changed) => normalizePathForCheck(changed.path, true) === normalized,
+        );
+        const changed = exact ?? (normalizedMatches.length === 1 ? normalizedMatches[0] : undefined);
+        return changed !== undefined && (changed.additions !== 0 || changed.deletions !== 0);
+      });
+    const contradictoryBinaryEvidence = preloadedFiles !== null && hasContradictoryBinaryEvidence(preloadedFiles);
 
     let classifier: SnapshotClassifierDef | null = null;
     let canonicalPassingOutcome: string | null = null;
@@ -694,7 +710,23 @@ export async function runClassifierWithCache(input: RunClassifierWithCacheInput)
       return makeErrorOutcome(resolvedName, "missing_definition", `Classifier "${resolvedName}" definition is missing.`, state.readOutcomeTimestamp());
     }
 
-    const cachedOutcome = tryLookupCachedOutcome(runCache, store, scope, classifier, comparisonKey, canonicalPassingOutcome, state);
+    let invalidPreloadedEvidence = contradictoryBinaryEvidence;
+    if (preloadedFiles !== null && !invalidPreloadedEvidence) {
+      try {
+        assertClassifierEvidenceConsistent(pr.changedFiles, preloadedFiles);
+        preloadedCacheable = isClassifierEvidenceCompleteForCaching(
+          { changedFiles: pr.changedFiles, files: preloadedFiles },
+          true,
+        );
+      } catch {
+        invalidPreloadedEvidence = true;
+      }
+    }
+    const evidenceStatus = state.checkIntrinsicStatus();
+    if (evidenceStatus !== null) return finishFail(evidenceStatus);
+    const cachedOutcome = invalidPreloadedEvidence
+      ? makeErrorOutcome(resolvedName, "classifier_error", "Classifier diff evidence is incomplete.", state.readOutcomeTimestamp(), comparisonKey)
+      : tryLookupCachedOutcome(runCache, store, scope, classifier, comparisonKey, canonicalPassingOutcome, state);
     if (cachedOutcome !== null) return cachedOutcome;
 
     const budgetSnapshot = getClassifierBudgetSnapshot(budget);
@@ -710,18 +742,39 @@ export async function runClassifierWithCache(input: RunClassifierWithCacheInput)
       const postLoad = state.checkIntrinsicStatus();
       if (postLoad !== null) return finishFail(postLoad);
       resolvedFiles = loadStep.value;
+      let invalidLoadedEvidence = hasContradictoryBinaryEvidence(resolvedFiles);
+      if (!invalidLoadedEvidence) {
+        try {
+          assertClassifierEvidenceConsistent(pr.changedFiles, resolvedFiles);
+        } catch {
+          invalidLoadedEvidence = true;
+        }
+      }
+      const evidenceStatus = state.checkIntrinsicStatus();
+      if (evidenceStatus !== null) return finishFail(evidenceStatus);
+      if (invalidLoadedEvidence) {
+        return makeErrorOutcome(classifier.name, "classifier_error", "Classifier diff evidence is incomplete.", state.readOutcomeTimestamp(), comparisonKey);
+      }
     }
 
-    const cacheable = preloadedCacheable !== null ? preloadedCacheable : isClassifierEvidenceCompleteForCaching({ changedFiles: pr.changedFiles, files: resolvedFiles });
     const promptClassifier: ReadonlyClassifierPromptDef = Object.freeze({ name: classifier.name, description: classifier.description, outcomes: classifier.outcomes, prompt: classifier.prompt });
     let prompt: string;
+    let promptTruncated: boolean;
+    let promptIncomplete: boolean;
     try {
-      prompt = buildClassifierPrompt({ classifier: { name: classifier.name, description: classifier.description, outcomes: [...classifier.outcomes], prompt: classifier.prompt }, repo, pr, files: resolvedFiles, maxDiffBytes });
+      const built = buildClassifierPromptDetails({ classifier: { name: classifier.name, description: classifier.description, outcomes: [...classifier.outcomes], prompt: classifier.prompt }, repo, pr, files: resolvedFiles, maxDiffBytes });
+      prompt = built.prompt;
+      promptTruncated = built.truncated;
+      promptIncomplete = built.incompleteEvidence;
     } catch (err) {
       const promptStatus = state.checkStatus();
       if (promptStatus !== null) return finishFail(promptStatus);
       throw err;
     }
+    const cacheable =
+      (preloadedCacheable !== null ? preloadedCacheable : isClassifierEvidenceCompleteForCaching({ changedFiles: pr.changedFiles, files: resolvedFiles })) &&
+      !promptTruncated &&
+      !promptIncomplete;
 
     const execStep = await runCancellableStep(
       state,

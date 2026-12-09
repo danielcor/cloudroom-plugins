@@ -101,7 +101,7 @@ function makeValidEntry(
 
 describe("classifier-cache: comparison key", () => {
   it("computes deterministic 64-hex keys normalized on OID case, default maxDiffBytes, and empty previousPath", () => {
-    expect(CLASSIFIER_COMPARISON_KEY_DOMAIN).toBe("ship-approvals-classifier-comparison:v2");
+    expect(CLASSIFIER_COMPARISON_KEY_DOMAIN).toBe("ship-approvals-classifier-comparison:v3");
 
     const k1 = computeClassifierComparisonKey(makeComparisonInput());
     expect(k1).toMatch(/^[0-9a-f]{64}$/u);

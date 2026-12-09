@@ -71,7 +71,7 @@ function makePr(overrides: Partial<ClassifierPromptPrInfo> = {}): ClassifierProm
     headBranch: "feat/docs",
     headSha: HEAD_SHA,
     baseBranch: "main",
-    changedFiles: [{ path: "README.md", additions: 4, deletions: 1 }],
+    changedFiles: [{ path: "README.md", additions: 1, deletions: 1 }],
     ...overrides,
   };
 }
@@ -125,6 +125,89 @@ function makeInput(
 }
 
 describe("approvals/classifiers: live execution, sequential cache reuse, and budget", () => {
+  it("rejects contradictory binary evidence before a warm cache lookup", async () => {
+    const runCache = makeRunCache();
+    const pr = makePr({ changedFiles: [{ path: "README.md", additions: 1, deletions: 1 }] });
+    const executor = async () => ({ ok: true as const, replyText: "VERDICT: Pass\nREASON: Safe documentation edit." });
+    const warm = await runClassifierWithCache(makeInput({ pr, runCache, executor }));
+    expect(warm).toMatchObject({ ok: true, cached: false, cacheable: true });
+
+    const contradictory = await runClassifierWithCache(makeInput({
+      pr,
+      runCache,
+      executor,
+      files: [{ path: "README.md", changeType: "modified", oldContent: "old\0blob", newContent: null }],
+    }));
+    expect(contradictory).toMatchObject({ ok: false, errorCode: "classifier_error", cached: false });
+
+    const explicitBinary = await runClassifierWithCache(makeInput({
+      pr,
+      runCache,
+      executor,
+      files: [{ path: "README.md", changeType: "modified", oldContent: null, newContent: null, isBinary: true }],
+    }));
+    expect(explicitBinary).toMatchObject({ ok: false, errorCode: "classifier_error", cached: false });
+
+    const loadedBinary = await runClassifierWithCache(makeInput({
+      pr,
+      runCache: makeRunCache(),
+      executor,
+      files: undefined,
+      loadFiles: async () => [{ path: "README.md", changeType: "modified", oldContent: null, newContent: null, isBinary: true }],
+    }));
+    expect(loadedBinary).toMatchObject({ ok: false, errorCode: "classifier_error", cached: false });
+
+    const normalizedFiles = [{ path: "./README.md", changeType: "modified" as const, oldContent: null, newContent: null, isBinary: true }];
+    const normalizedPreloaded = await runClassifierWithCache(makeInput({ pr, runCache, executor, files: normalizedFiles }));
+    expect(normalizedPreloaded).toMatchObject({ ok: false, errorCode: "classifier_error", cached: false });
+    const normalizedLoaded = await runClassifierWithCache(makeInput({
+      pr,
+      runCache: makeRunCache(),
+      executor,
+      files: undefined,
+      loadFiles: async () => normalizedFiles,
+    }));
+    expect(normalizedLoaded).toMatchObject({ ok: false, errorCode: "classifier_error", cached: false });
+
+    const largeFiles = [{
+      path: "README.md",
+      changeType: "modified" as const,
+      oldContent: Array.from({ length: 257 }, (_, i) => `old ${i}`).join("\n"),
+      newContent: Array.from({ length: 257 }, (_, i) => `new ${i}`).join("\n"),
+    }];
+    const coldCache = makeRunCache();
+    const largeCold = await runClassifierWithCache(makeInput({ pr, runCache: coldCache, executor, files: largeFiles }));
+    expect(largeCold).toMatchObject({ ok: false, errorCode: "classifier_error", cached: false });
+    expect(coldCache.size).toBe(0);
+    const largeWarm = await runClassifierWithCache(makeInput({ pr, runCache, executor, files: largeFiles }));
+    expect(largeWarm).toMatchObject({ ok: false, errorCode: "classifier_error", cached: false });
+
+    const identical = await runClassifierWithCache(makeInput({
+      pr,
+      runCache,
+      executor,
+      files: [{ path: "README.md", changeType: "modified", oldContent: "same\n", newContent: "same\n" }],
+    }));
+    expect(identical).toMatchObject({ ok: false, errorCode: "classifier_error", cached: false });
+
+    const oversized = await runClassifierWithCache(makeInput({
+      pr,
+      runCache,
+      executor,
+      files: [{ path: "README.md", changeType: "modified", oldContent: "old\n", newContent: "x".repeat(4 * 1024 * 1024 + 1) }],
+    }));
+    expect(oversized).toMatchObject({ ok: false, errorCode: "classifier_error", cached: false });
+
+    const addedPr = makePr({ changedFiles: [{ path: "README.md", additions: 2, deletions: 0 }] });
+    const added = await runClassifierWithCache(makeInput({
+      pr: addedPr,
+      runCache: makeRunCache(),
+      executor,
+      files: [{ path: "README.md", changeType: "added", oldContent: null, newContent: "one\n" }],
+    }));
+    expect(added).toMatchObject({ ok: false, errorCode: "classifier_error", cached: false });
+  });
+
   it("exports bounded timeout constants and reuses runCache sequentially while recomputing passed and keeping initiator passed verbatim", async () => {
     expect(DEFAULT_CLASSIFIER_TIMEOUT_MS).toBe(60_000);
     expect(MAX_CLASSIFIER_TIMEOUT_MS).toBe(600_000);
@@ -366,7 +449,7 @@ describe("approvals/classifiers: live execution, sequential cache reuse, and bud
             { path: "src/app.ts", additions: 5, deletions: 0 },
           ],
         }),
-        files: makeFiles(),
+        files: [{ ...makeFiles()[0]!, oldContent: null }],
         executor: async () => ({ ok: true, replyText: "VERDICT: Fail\nREASON: Partial evidence failed." }),
       }),
     );

@@ -5,6 +5,7 @@ import {
 } from "../gates/container-gates.js";
 import { stripInvisible } from "../safety/invisible.js";
 import { isNeverEditPath, isSecretFilename } from "../safety/never-edit.js";
+import { findSecrets } from "../safety/secrets.js";
 import { findCollisionLabels } from "../steward/state-machine.js";
 import type { ApprovalWhen } from "./parser.js";
 
@@ -254,7 +255,7 @@ function bindProvenanceReceipt(
   return receipt;
 }
 
-function normalizeLabelForMatch(label: string): string {
+export function normalizeLabelForMatch(label: string): string {
   return stripInvisible(label).trim().toLowerCase();
 }
 
@@ -277,7 +278,7 @@ export function buildApprovalFacts(
 ): ApprovalFacts {
   const changedPathsSet = new Set<string>();
   for (const file of pr.changedFiles) {
-    changedPathsSet.add(file.path);
+    changedPathsSet.add(typeof file.path === "string" ? file.path : "");
     if (file.previousPath !== undefined && file.previousPath !== null) {
       changedPathsSet.add(typeof file.previousPath === "string" ? file.previousPath : "");
     }
@@ -340,18 +341,73 @@ export function buildApprovalFacts(
 }
 
 function formatPathLabel(file: string): string {
+  if (typeof file !== "string") return "(invalid path)";
   return file.length > 0 ? file : "(empty path)";
 }
 
+export const DETERMINISTIC_ERROR_CODES = Object.freeze([
+  "glob_budget_exceeded",
+  "invalid_path",
+  "deterministic_error",
+] as const);
+
+export type DeterministicErrorCode = (typeof DETERMINISTIC_ERROR_CODES)[number];
+
+const APPROVAL_RULE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
+const RESERVED_APPROVAL_RULE_IDS = new Set(["__proto__", "constructor", "prototype"]);
+
+export function isValidApprovalRuleId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    !RESERVED_APPROVAL_RULE_IDS.has(value) &&
+    APPROVAL_RULE_ID_RE.test(value) &&
+    findSecrets(value).length === 0
+  );
+}
+
+export interface DeterministicWhenEvaluation {
+  readonly matched: boolean;
+  readonly indeterminate: boolean;
+  readonly indeterminateCode: DeterministicErrorCode | null;
+  readonly failedReasons: string[];
+}
+
 /**
- * Evaluate free deterministic `when` conditions; any unmet condition returns `matched: false`.
+ * Evaluate free deterministic `when` conditions, distinguishing ordinary predicate misses
+ * from fail-closed `indeterminate` results (such as shared glob work budget exhaustion or
+ * unsupported/invalid file paths).
  */
-export function evaluateDeterministicWhen(
+export function evaluateDeterministicWhenDetailed(
   when: ApprovalWhen,
   facts: ApprovalFacts,
-): { matched: boolean; failedReasons: string[] } {
+): DeterministicWhenEvaluation {
   const failedReasons: string[] = [];
   const globBudget = { remaining: MAX_RULE_GLOB_WORK_STEPS };
+  let indeterminateCode: DeterministicErrorCode | null = null;
+
+  for (const [name, patterns] of [
+    ["all_paths_match", when.all_paths_match],
+    ["any_path_matches", when.any_path_matches],
+    ["no_path_matches", when.no_path_matches],
+  ] as const) {
+    for (const pattern of patterns ?? []) {
+      if (normalizeSafeRelativePosixPath(pattern) === null) {
+        return {
+          matched: false,
+          indeterminate: true,
+          indeterminateCode: "deterministic_error",
+          failedReasons: [`${name}: invalid glob pattern`],
+        };
+      }
+    }
+  }
+
+  for (const file of facts.changedPaths) {
+    if (normalizeSafeRelativePosixPath(file) === null) {
+      indeterminateCode = "invalid_path";
+      break;
+    }
+  }
 
   if (when.all_paths_match) {
     if (facts.changedPaths.length === 0) {
@@ -373,11 +429,10 @@ export function evaluateDeterministicWhen(
           }
         }
         if (budgetExceeded) break;
-        if (!matchedFile) {
-          nonMatching.push(formatPathLabel(file));
-        }
+        if (!matchedFile) nonMatching.push(formatPathLabel(file));
       }
       if (budgetExceeded) {
+        indeterminateCode = "glob_budget_exceeded";
         failedReasons.push("all_paths_match: glob evaluation work budget exceeded");
       } else if (nonMatching.length > 0) {
         failedReasons.push(`all_paths_match: ${nonMatching.slice(0, 3).join(", ")} outside allowed globs`);
@@ -403,6 +458,7 @@ export function evaluateDeterministicWhen(
       if (budgetExceeded || anyHit) break;
     }
     if (budgetExceeded) {
+      indeterminateCode = "glob_budget_exceeded";
       failedReasons.push("any_path_matches: glob evaluation work budget exceeded");
     } else if (!anyHit) {
       failedReasons.push("any_path_matches: no changed file matched");
@@ -423,7 +479,7 @@ export function evaluateDeterministicWhen(
           budgetExceeded = true;
           break;
         }
-        if (res === "match" || res === "invalid") {
+        if (res === "match") {
           blockedOrUnsafe.push(formatPathLabel(file));
           break;
         }
@@ -431,6 +487,7 @@ export function evaluateDeterministicWhen(
       if (budgetExceeded) break;
     }
     if (budgetExceeded) {
+      indeterminateCode = "glob_budget_exceeded";
       failedReasons.push("no_path_matches: glob evaluation work budget exceeded");
     } else if (blockedOrUnsafe.length > 0) {
       failedReasons.push(
@@ -535,8 +592,28 @@ export function evaluateDeterministicWhen(
     }
   }
 
+  if (indeterminateCode === "invalid_path" && failedReasons.length === 0) {
+    failedReasons.push("changed_paths: unsupported or invalid changed file path");
+  }
+
   return {
-    matched: failedReasons.length === 0,
+    matched: indeterminateCode === null && failedReasons.length === 0,
+    indeterminate: indeterminateCode !== null,
+    indeterminateCode,
     failedReasons,
+  };
+}
+
+/**
+ * Evaluate free deterministic `when` conditions; any unmet condition returns `matched: false`.
+ */
+export function evaluateDeterministicWhen(
+  when: ApprovalWhen,
+  facts: ApprovalFacts,
+): { matched: boolean; failedReasons: string[] } {
+  const res = evaluateDeterministicWhenDetailed(when, facts);
+  return {
+    matched: res.matched,
+    failedReasons: res.failedReasons,
   };
 }

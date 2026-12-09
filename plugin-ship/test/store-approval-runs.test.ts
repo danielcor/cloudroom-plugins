@@ -1143,4 +1143,70 @@ describe("ApprovalRunStore", () => {
       ).toThrow(/comparisonKey/);
     }
   });
+
+  it("enforces deterministic error contracts at the persistence boundary", () => {
+    const db = createDb();
+    const store = new ApprovalRunStore(db);
+    const valid = store.insertApprovalRun(
+      makeRunInput({
+        id: "apr_det_valid",
+        verdictJson: `{
+          "deterministicErrors": ["deterministic_error", "invalid_path", "glob_budget_exceeded"],
+          "classifierErrors": [], "matchedRuleIds": ["path-guard"],
+          "requiredSeats": 2, "verdict": "request_changes"
+        }`,
+      }),
+    );
+    const canonical =
+      '{"verdict":"request_changes","requiredSeats":2,"matchedRuleIds":["path-guard"],"classifierErrors":[],"deterministicErrors":["deterministic_error","invalid_path","glob_budget_exceeded"]}';
+    expect(valid.verdictJson).toBe(canonical);
+    expect(store.getApprovalRun("apr_det_valid")?.verdictJson).toBe(canonical);
+    expect(
+      db.prepare("SELECT verdict_json FROM approval_runs WHERE id = ?").get("apr_det_valid"),
+    ).toEqual({ verdict_json: canonical });
+
+    const invalidVerdicts = [
+      { verdict: "approve", deterministicErrors: ["glob_budget_exceeded"] },
+      { verdict: "comment", deterministicErrors: ["arbitrary leaked text"] },
+      { verdict: "comment", deterministicErrors: [" invalid_path "] },
+      { verdict: "comment", deterministicErrors: ["INVALID_PATH"] },
+    ];
+    for (const [index, verdict] of invalidVerdicts.entries()) {
+      expect(() =>
+        store.insertApprovalRun(
+          makeRunInput({ id: `apr_det_invalid_${index}`, verdictJson: JSON.stringify(verdict) }),
+        ),
+      ).toThrow(/Invalid approval run verdictJson/u);
+    }
+  });
+
+  it("enforces shared rule IDs and fail-closed errored-rule persistence", () => {
+    const store = new ApprovalRunStore(createDb());
+    const valid = store.insertApprovalRun(
+      makeRunInput({
+        id: "apr_errored_rule_valid",
+        verdictJson:
+          '{"erroredRuleIds":["path-guard"],"verdict":"request_changes","matchedRuleIds":["path-guard"]}',
+      }),
+    );
+    expect(valid.verdictJson).toBe(
+      '{"verdict":"request_changes","matchedRuleIds":["path-guard"],"erroredRuleIds":["path-guard"]}',
+    );
+
+    const invalidVerdicts = [
+      { verdict: "approve", deterministicErrors: [], erroredRuleIds: ["r1"] },
+      { verdict: "comment", erroredRuleIds: ["not valid"] },
+      { verdict: "comment", erroredRuleIds: ["constructor"] },
+      { verdict: "comment", erroredRuleIds: ["ghp_0123456789abcdef0123456789abcdef0123"] },
+      { verdict: "comment", matchedRuleIds: ["not valid"] },
+      { verdict: "comment", matchedRuleIds: ["ghp_0123456789abcdef0123456789abcdef0123"] },
+    ];
+    for (const [index, verdict] of invalidVerdicts.entries()) {
+      expect(() =>
+        store.insertApprovalRun(
+          makeRunInput({ id: `apr_rule_invalid_${index}`, verdictJson: JSON.stringify(verdict) }),
+        ),
+      ).toThrow(/Invalid approval run verdictJson/u);
+    }
+  });
 });

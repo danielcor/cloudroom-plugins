@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
+import { DETERMINISTIC_ERROR_CODES } from "../src/approvals/facts.js";
 import {
   CLASSIFIER_ERROR_CODES,
+  classifyDeterministicErrorCode,
   classifyErrorCode,
   computeApprovalSignals,
   formatApprovalReviewBody,
@@ -535,5 +537,527 @@ describe("approvals reporter & outbound guards (PR 5B-2)", () => {
         scanOutboundForLocalSecrets: scannerOk,
       }),
     ).rejects.toThrow(/Invalid approvals mode/u);
+  });
+
+  it("fails closed on deterministic errors through the public reporter", async () => {
+    for (const code of DETERMINISTIC_ERROR_CODES) {
+      expect(classifyDeterministicErrorCode(code)).toBe(code);
+    }
+    expect(classifyDeterministicErrorCode("raw secret https://evil.test")).toBe(
+      "deterministic_error",
+    );
+    expect(
+      computeApprovalSignals(
+        "enforce",
+        makeDecision({
+          verdict: "comment",
+          requiredSeats: 1,
+          deterministicErrors: ["glob_budget_exceeded"],
+        }),
+      ),
+    ).toEqual({
+      statusState: "failure",
+      statusDescription: "Approvals fail-closed: deterministic error (1)",
+      reviewEvent: "COMMENT",
+    });
+
+    const statusSpy = vi.fn(async () => ({ id: 801, state: "failure" }));
+    const reviewSpy = vi.fn(async () => ({ id: 802, state: "COMMENTED" }));
+    const result = await reportApprovalDecision({
+      repo: "acme/demo",
+      prNumber: 42,
+      root: "/tmp/wt",
+      effectiveMode: "enforce",
+      decision: makeDecision({ deterministicErrors: ["invalid_path"] }),
+      botClient: { postCommitStatus: statusSpy, submitReview: reviewSpy },
+      scanOutboundForLocalSecrets: async () => ({ ok: true, matchedSource: null }),
+    });
+    expect(result).toMatchObject({ statusState: "failure", reviewEvent: "COMMENT", error: null });
+    expect(statusSpy).toHaveBeenCalledWith("acme/demo", HEAD_SHA, {
+      state: "failure",
+      context: "ship/approvals",
+      description: "Approvals fail-closed: deterministic error (1)",
+    });
+    expect(reviewSpy).toHaveBeenCalledWith("acme/demo", 42, {
+      commitId: HEAD_SHA,
+      event: "COMMENT",
+      body: expect.stringContaining("Deterministic failures (1): invalid_path"),
+    });
+    expect(reviewSpy).toHaveBeenCalledWith("acme/demo", 42, {
+      commitId: HEAD_SHA,
+      event: "COMMENT",
+      body: expect.stringContaining(`policy=${POLICY_SHA.slice(0, 12)}`),
+    });
+
+    let errorReads = 0;
+    const changingDecision = makeDecision();
+    Object.defineProperty(changingDecision, "deterministicErrors", {
+      enumerable: true,
+      get() {
+        errorReads += 1;
+        return ["invalid_path"];
+      },
+    });
+    expect(() => computeApprovalSignals("enforce", changingDecision)).toThrow(
+      /accessor property/u,
+    );
+    expect(() => formatApprovalReviewBody("enforce", changingDecision)).toThrow(
+      /accessor property/u,
+    );
+    await expect(
+      reportApprovalDecision({
+        repo: "acme/demo",
+        prNumber: 42,
+        root: "/tmp/wt",
+        effectiveMode: "enforce",
+        decision: changingDecision,
+        botClient: { postCommitStatus: statusSpy, submitReview: reviewSpy },
+        scanOutboundForLocalSecrets: async () => ({ ok: true, matchedSource: null }),
+      }),
+    ).rejects.toThrow(/accessor property/u);
+    expect(errorReads).toBe(0);
+
+    const body = formatApprovalReviewBody(
+      "enforce",
+      makeDecision({ deterministicErrors: ["glob_budget_exceeded", "arbitrary leaked text"] }),
+    );
+    expect(body).toContain(
+      "Deterministic failures (2): glob_budget_exceeded, deterministic_error",
+    );
+    expect(body).not.toContain("arbitrary leaked text");
+    expect(validateCommentText(body)).toEqual({ ok: true });
+  });
+
+  it("fails closed on errored rules and preserves one-read snapshots at every reporter boundary", async () => {
+    for (const erroredRuleIds of [["constructor"], ["not valid"], ["ghp_0123456789abcdef0123456789abcdef0123"]]) {
+      expect(() =>
+        formatApprovalReviewBody("enforce", makeDecision({ erroredRuleIds })),
+      ).toThrow(/Invalid approval errored rule id/u);
+    }
+
+    const statusSpy = vi.fn(async () => ({ id: 801, state: "failure" }));
+    const reviewSpy = vi.fn(async () => ({ id: 802, state: "COMMENTED" }));
+    const botClient = { postCommitStatus: statusSpy, submitReview: reviewSpy };
+    const scanOutboundForLocalSecrets = async () => ({ ok: true, matchedSource: null });
+    const erroredResult = await reportApprovalDecision({
+      repo: "acme/demo",
+      prNumber: 42,
+      root: "/tmp/wt",
+      effectiveMode: "enforce",
+      decision: makeDecision({ deterministicErrors: [], erroredRuleIds: ["r1"] }),
+      botClient,
+      scanOutboundForLocalSecrets,
+    });
+    expect(erroredResult).toMatchObject({ statusState: "failure", reviewEvent: "COMMENT" });
+    expect(statusSpy).toHaveBeenCalledWith("acme/demo", HEAD_SHA, {
+      state: "failure",
+      context: "ship/approvals",
+      description: "Approvals fail-closed: rule evaluation error",
+    });
+    expect(reviewSpy).toHaveBeenCalledWith("acme/demo", 42, {
+      commitId: HEAD_SHA,
+      event: "COMMENT",
+      body: expect.stringContaining("Errored rules: r1"),
+    });
+    expect(reviewSpy).toHaveBeenCalledWith("acme/demo", 42, {
+      commitId: HEAD_SHA,
+      event: "COMMENT",
+      body: expect.stringContaining(`policy=${POLICY_SHA.slice(0, 12)}`),
+    });
+
+    const iteratorDecision = makeDecision();
+    const iteratorErrors = ["invalid_path"];
+    Object.defineProperty(iteratorErrors, Symbol.iterator, {
+      value: () => [][Symbol.iterator](),
+    });
+    iteratorDecision.deterministicErrors = iteratorErrors;
+    expect(computeApprovalSignals("enforce", iteratorDecision)).toMatchObject({
+      statusState: "failure",
+      reviewEvent: "COMMENT",
+    });
+    expect(formatApprovalReviewBody("enforce", iteratorDecision)).toContain(
+      "Deterministic failures (1): invalid_path",
+    );
+
+    const optionalGetterDecision = makeDecision({
+      requiredSeats: 2,
+      classifierErrors: ["timeout"],
+    });
+    Object.defineProperty(optionalGetterDecision, "deterministicErrors", {
+      get() {
+        optionalGetterDecision.requiredSeats = 0;
+        optionalGetterDecision.classifierErrors = [];
+        return undefined;
+      },
+    });
+    await expect(
+      reportApprovalDecision({
+        repo: "acme/demo",
+        prNumber: 42,
+        root: "/tmp/wt",
+        effectiveMode: "enforce",
+        decision: optionalGetterDecision,
+        botClient,
+        scanOutboundForLocalSecrets,
+      }),
+    ).rejects.toThrow(/accessor property "deterministicErrors"/u);
+    expect(optionalGetterDecision.requiredSeats).toBe(2);
+    expect(optionalGetterDecision.classifierErrors).toEqual(["timeout"]);
+
+    const appendedDecision = makeDecision();
+    const appendedErrors = ["invalid_path"];
+    Object.defineProperty(appendedErrors, "0", {
+      get() {
+        appendedErrors.push(undefined as unknown as string);
+        return "invalid_path";
+      },
+    });
+    appendedDecision.deterministicErrors = appendedErrors as string[];
+    expect(() => computeApprovalSignals("enforce", appendedDecision)).toThrow(
+      /accessor property "0"/u,
+    );
+
+    const originalErrors = ["invalid_path"];
+    const clearingDecision = makeDecision({ deterministicErrors: originalErrors });
+    Object.defineProperty(clearingDecision, "requiredSeats", {
+      get() {
+        originalErrors.length = 0;
+        return 0;
+      },
+    });
+    expect(() => computeApprovalSignals("enforce", clearingDecision)).toThrow(
+      /accessor property "requiredSeats"/u,
+    );
+    expect(originalErrors).toEqual(["invalid_path"]);
+
+    const reorderedDecision = makeDecision({ verdict: "request_changes", requiredSeats: 2 });
+    const reorderedRuleIds = ["docs-only"];
+    Object.defineProperty(reorderedRuleIds, "0", {
+      get() {
+        reorderedDecision.headSha = "c".repeat(40);
+        reorderedDecision.verdict = "approve";
+        reorderedDecision.requiredSeats = 0;
+        return "docs-only";
+      },
+    });
+    reorderedDecision.matchedRuleIds = reorderedRuleIds;
+    await expect(
+      reportApprovalDecision({
+        repo: "acme/demo",
+        prNumber: 42,
+        root: "/tmp/wt",
+        effectiveMode: "enforce",
+        decision: reorderedDecision,
+        botClient,
+        scanOutboundForLocalSecrets,
+      }),
+    ).rejects.toThrow(/accessor property "0"/u);
+    expect(reorderedDecision.headSha).toBe(HEAD_SHA);
+    expect(reorderedDecision.verdict).toBe("request_changes");
+
+    for (const field of ["deterministicErrors", "erroredRuleIds"] as const) {
+      const decision = makeDecision({ verdict: "request_changes", requiredSeats: 2 });
+      const values = [field === "deterministicErrors" ? "invalid_path" : "r1"];
+      Object.defineProperty(values, "0", {
+        get() {
+          decision.headSha = "c".repeat(40);
+          decision.policySha = "d".repeat(64);
+          decision.verdict = "approve";
+          return field === "deterministicErrors" ? "invalid_path" : "r1";
+        },
+      });
+      decision[field] = values;
+      await expect(
+        reportApprovalDecision({
+          repo: "acme/demo",
+          prNumber: 42,
+          root: "/tmp/wt",
+          effectiveMode: "enforce",
+          decision,
+          botClient,
+          scanOutboundForLocalSecrets,
+        }),
+      ).rejects.toThrow(/accessor property "0"/u);
+      expect(decision.headSha).toBe(HEAD_SHA);
+      expect(decision.policySha).toBe(POLICY_SHA);
+      expect(decision.verdict).toBe("request_changes");
+    }
+
+    const contextOrderDecision = makeDecision({ deterministicErrors: ["invalid_path"] });
+    Object.defineProperty(contextOrderDecision, "headSha", {
+      get() {
+        contextOrderDecision.statusContext = "changed/context";
+        return HEAD_SHA;
+      },
+    });
+    await expect(
+      reportApprovalDecision({
+        repo: "acme/demo",
+        prNumber: 42,
+        root: "/tmp/wt",
+        effectiveMode: "enforce",
+        decision: contextOrderDecision,
+        botClient,
+        scanOutboundForLocalSecrets,
+      }),
+    ).rejects.toThrow(/accessor property "headSha"/u);
+    expect(contextOrderDecision.statusContext).toBe("ship/approvals");
+
+    const signalOnlyDecision = makeDecision({ deterministicErrors: ["invalid_path"] });
+    for (const field of ["headSha", "policySha"] as const) {
+      Object.defineProperty(signalOnlyDecision, field, {
+        get() {
+          throw new Error(`computeApprovalSignals must not read ${field}`);
+        },
+      });
+    }
+    expect(computeApprovalSignals("enforce", signalOnlyDecision)).toMatchObject({
+      statusState: "failure",
+      reviewEvent: "COMMENT",
+    });
+
+    const unusedContextDecision = makeDecision({ deterministicErrors: ["invalid_path"] });
+    Object.defineProperty(unusedContextDecision, "statusContext", {
+      get() {
+        throw new Error("standalone helpers must not read statusContext");
+      },
+    });
+    expect(computeApprovalSignals("enforce", unusedContextDecision)).toMatchObject({
+      statusState: "failure",
+      reviewEvent: "COMMENT",
+    });
+    expect(formatApprovalReviewBody("enforce", unusedContextDecision)).toContain(
+      "Deterministic failures (1): invalid_path",
+    );
+
+    let contextReads = 0;
+    const contextDecision = makeDecision({ deterministicErrors: ["invalid_path"] });
+    Object.defineProperty(contextDecision, "statusContext", {
+      get() {
+        contextReads += 1;
+        if (contextReads > 1) throw new Error("statusContext reread");
+        return "ship/approvals";
+      },
+    });
+    await expect(
+      reportApprovalDecision({
+        repo: "acme/demo",
+        prNumber: 42,
+        root: "/tmp/wt",
+        effectiveMode: "enforce",
+        decision: contextDecision,
+        botClient,
+        scanOutboundForLocalSecrets,
+      }),
+    ).rejects.toThrow(/accessor property "statusContext"/u);
+    expect(contextReads).toBe(0);
+  });
+
+  it("rejects inherited, sparse, coercive, and setter-backed decision inputs", async () => {
+    const coerciveVerdict = makeDecision({ verdict: {} as never });
+    expect(() => computeApprovalSignals("enforce", coerciveVerdict)).toThrow(
+      /^Invalid approval decision verdict\.$/u,
+    );
+    const coerciveSeats = makeDecision({ requiredSeats: {} as never });
+    expect(() => computeApprovalSignals("enforce", coerciveSeats)).toThrow(
+      /^Invalid approval requiredSeats: expected non-negative safe integer\.$/u,
+    );
+    const missingFallback = makeDecision();
+    delete (missingFallback as Partial<ApprovalDecisionForReport>).usedFallbackDefault;
+    expect(() => computeApprovalSignals("enforce", missingFallback)).toThrow(
+      /usedFallbackDefault/u,
+    );
+
+    let inheritedReads = 0;
+    const prototype = {
+      get erroredRuleIds() {
+        inheritedReads += 1;
+        return ["r1"];
+      },
+    };
+    const inherited = Object.assign(Object.create(prototype), makeDecision()) as ApprovalDecisionForReport;
+    expect(() => computeApprovalSignals("enforce", inherited)).toThrow(
+      /inherited property "erroredRuleIds"/u,
+    );
+    expect(inheritedReads).toBe(0);
+
+    let proxyHasTraps = 0;
+    const proxyPrototype = new Proxy(
+      {},
+      {
+        has() {
+          proxyHasTraps += 1;
+          return false;
+        },
+      },
+    );
+    const proxyInherited = Object.assign(
+      Object.create(proxyPrototype),
+      makeDecision({ deterministicErrors: ["invalid_path"], erroredRuleIds: ["r1"] }),
+    ) as ApprovalDecisionForReport;
+    expect(() => computeApprovalSignals("enforce", proxyInherited)).toThrow(/Proxy inputs/u);
+    expect(proxyHasTraps).toBe(0);
+
+    const proxyArray = ["invalid_path"];
+    Object.setPrototypeOf(proxyArray, proxyPrototype);
+    const proxyArrayDecision = makeDecision({ deterministicErrors: proxyArray });
+    expect(() => computeApprovalSignals("enforce", proxyArrayDecision)).toThrow(/Proxy inputs/u);
+    expect(proxyHasTraps).toBe(0);
+
+    const sparse = makeDecision({ deterministicErrors: new Array<string>(1) });
+    expect(() => computeApprovalSignals("enforce", sparse)).toThrow(/sparse arrays/u);
+
+    const accessorDecision = makeDecision();
+    Object.defineProperty(accessorDecision, "deterministicErrors", {
+      get() {
+        return ["invalid_path"];
+      },
+    });
+    let inheritedValueReads = 0;
+    Object.defineProperty(Object.prototype, "value", {
+      configurable: true,
+      get() {
+        inheritedValueReads += 1;
+        return true;
+      },
+    });
+    let inheritedValueError: unknown;
+    try {
+      computeApprovalSignals("enforce", accessorDecision);
+    } catch (error) {
+      inheritedValueError = error;
+    } finally {
+      delete (Object.prototype as unknown as Record<string, unknown>)["value"];
+    }
+    expect(inheritedValueError).toEqual(
+      new Error('Approval decision accessor property "deterministicErrors" is not allowed.'),
+    );
+    expect(inheritedValueReads).toBe(0);
+
+    for (const key of ["0", "3"]) {
+      Object.defineProperty(Array.prototype, key, {
+        configurable: true,
+        set() {
+          throw new Error("inherited numeric setter invoked");
+        },
+      });
+    }
+    try {
+      const decision = makeDecision({ deterministicErrors: ["invalid_path"] });
+      expect(computeApprovalSignals("enforce", decision)).toMatchObject({
+        statusState: "failure",
+        reviewEvent: "COMMENT",
+      });
+      expect(formatApprovalReviewBody("enforce", decision)).toContain(
+        "Deterministic failures (1): invalid_path",
+      );
+
+      const observed = await reportApprovalDecision({
+        repo: "acme/demo",
+        prNumber: 42,
+        root: "/tmp/wt",
+        effectiveMode: "observe",
+        decision: makeDecision({
+          matchedRuleIds: ["a".repeat(64), "b".repeat(64), "c".repeat(64)],
+        }),
+        botClient: {
+          postCommitStatus: async () => ({ id: 1, state: "success" }),
+          submitReview: async () => ({ id: 2, state: "COMMENTED" }),
+        },
+        scanOutboundForLocalSecrets: async () => ({ ok: true, matchedSource: null }),
+      });
+      expect(observed).toMatchObject({ statusPosted: true, reviewPosted: true });
+    } finally {
+      for (const key of ["0", "3"]) {
+        delete (Array.prototype as unknown as Record<string, unknown>)[key];
+      }
+    }
+
+    let secretSetterCalls = 0;
+    Object.defineProperty(Array.prototype, "0", {
+      configurable: true,
+      set() {
+        secretSetterCalls += 1;
+      },
+    });
+    try {
+      expect(() =>
+        formatApprovalReviewBody(
+          "enforce",
+          makeDecision({ matchedRuleIds: ["sk-require-security-review"] }),
+        ),
+      ).toThrow(/Invalid approval rule id/u);
+      expect(() =>
+        formatApprovalReviewBody(
+          "enforce",
+          makeDecision({ erroredRuleIds: ["sk-require-security-review"] }),
+        ),
+      ).toThrow(/Invalid approval errored rule id/u);
+    } finally {
+      delete (Array.prototype as unknown as Record<string, unknown>)["0"];
+    }
+    expect(secretSetterCalls).toBe(0);
+
+    let modeCoercions = 0;
+    const invalidMode = {
+      toString() {
+        modeCoercions += 1;
+        return "arbitrary";
+      },
+    } as never;
+    expect(() => computeApprovalSignals(invalidMode, makeDecision())).toThrow(
+      /^Invalid non-off approvals mode\.$/u,
+    );
+    expect(() => formatApprovalReviewBody(invalidMode, makeDecision())).toThrow(
+      /^Invalid approvals mode\.$/u,
+    );
+    await expect(
+      reportApprovalDecision({
+        repo: "acme/demo",
+        prNumber: 42,
+        root: "/tmp/wt",
+        effectiveMode: invalidMode,
+        decision: makeDecision(),
+        botClient: null,
+        scanOutboundForLocalSecrets: async () => ({ ok: true, matchedSource: null }),
+      }),
+    ).rejects.toThrow(/^Invalid approvals mode\.$/u);
+    expect(modeCoercions).toBe(0);
+
+    const inheritedInput = Object.assign(Object.create({ decision: makeDecision() }), {
+      repo: "acme/demo",
+      prNumber: 42,
+      root: "/tmp/wt",
+      effectiveMode: "enforce",
+      botClient: null,
+      scanOutboundForLocalSecrets: async () => ({ ok: true, matchedSource: null }),
+    });
+    await expect(reportApprovalDecision(inheritedInput)).rejects.toThrow(
+      /inherited property "decision"/u,
+    );
+
+    let offRepoReads = 0;
+    const offInput = { effectiveMode: "off" as const };
+    Object.defineProperty(offInput, "repo", {
+      get() {
+        offRepoReads += 1;
+        return "acme/demo";
+      },
+    });
+    expect(await reportApprovalDecision(offInput as never)).toMatchObject({ effectiveMode: "off" });
+    expect(offRepoReads).toBe(0);
+
+    let proxyInputReads = 0;
+    const proxyInput = new Proxy(
+      { effectiveMode: "off" },
+      {
+        get() {
+          proxyInputReads += 1;
+          throw new Error("proxy input getter invoked");
+        },
+      },
+    );
+    await expect(reportApprovalDecision(proxyInput as never)).rejects.toThrow(/Proxy inputs/u);
+    expect(proxyInputReads).toBe(0);
   });
 });

@@ -1,4 +1,8 @@
 import type Database from "better-sqlite3";
+import {
+  DETERMINISTIC_ERROR_CODES,
+  isValidApprovalRuleId,
+} from "../approvals/facts.js";
 import { approvalActionSchema } from "../approvals/parser.js";
 import { approvalsModeSchema, type ApprovalsMode } from "../contract.js";
 import { normalizeRepoSlug } from "../db.js";
@@ -11,17 +15,20 @@ const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f]/u;
 const DISALLOWED_REASON_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u;
 const MAX_ID_LENGTH = 256;
 const MAX_SHORT_LABEL_LENGTH = 64;
-const MAX_RULE_OR_KEY_LENGTH = 128;
+const MAX_CACHE_KEY_LENGTH = 128;
 const DEFAULT_LIST_LIMIT = 50;
 const MAX_LIST_LIMIT = 200;
 const MAX_JSON_DEPTH = 8;
 
 const RESERVED_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const DETERMINISTIC_ERROR_CODE_SET = new Set<string>(DETERMINISTIC_ERROR_CODES);
 const ALLOWED_VERDICT_KEYS = new Set([
   "verdict",
   "requiredSeats",
   "matchedRuleIds",
   "classifierErrors",
+  "deterministicErrors",
+  "erroredRuleIds",
 ]);
 const REQUIRED_CACHE_ENTRY_KEYS = new Set([
   "name",
@@ -392,9 +399,7 @@ function parseStrictVerdictJson(raw: unknown): string | null {
   if (parsed.matchedRuleIds !== undefined) {
     if (!Array.isArray(parsed.matchedRuleIds)) return null;
     for (const ruleId of parsed.matchedRuleIds) {
-      if (!isValidTrimmedText(ruleId, MAX_RULE_OR_KEY_LENGTH)) {
-        return null;
-      }
+      if (!isValidApprovalRuleId(ruleId)) return null;
     }
     matchedRuleIds = [...parsed.matchedRuleIds];
   }
@@ -414,8 +419,32 @@ function parseStrictVerdictJson(raw: unknown): string | null {
     classifierErrors = [...parsed.classifierErrors];
   }
 
-  // Fail-closed invariant: persisted verdict JSON must never approve alongside classifier errors.
-  if (classifierErrors !== undefined && classifierErrors.length > 0 && verdictResult.data === "approve") {
+  let deterministicErrors: string[] | undefined;
+  if (parsed.deterministicErrors !== undefined) {
+    if (!Array.isArray(parsed.deterministicErrors)) return null;
+    for (const err of parsed.deterministicErrors) {
+      if (typeof err !== "string" || !DETERMINISTIC_ERROR_CODE_SET.has(err)) {
+        return null;
+      }
+    }
+    deterministicErrors = [...parsed.deterministicErrors];
+  }
+
+  let erroredRuleIds: string[] | undefined;
+  if (parsed.erroredRuleIds !== undefined) {
+    if (!Array.isArray(parsed.erroredRuleIds)) return null;
+    for (const ruleId of parsed.erroredRuleIds) {
+      if (!isValidApprovalRuleId(ruleId)) return null;
+    }
+    erroredRuleIds = [...parsed.erroredRuleIds];
+  }
+
+  if (
+    verdictResult.data === "approve" &&
+    ((classifierErrors?.length ?? 0) > 0 ||
+      (deterministicErrors?.length ?? 0) > 0 ||
+      (erroredRuleIds?.length ?? 0) > 0)
+  ) {
     return null;
   }
 
@@ -429,6 +458,12 @@ function parseStrictVerdictJson(raw: unknown): string | null {
   }
   if (classifierErrors !== undefined) {
     canonical.classifierErrors = classifierErrors;
+  }
+  if (deterministicErrors !== undefined) {
+    canonical.deterministicErrors = deterministicErrors;
+  }
+  if (erroredRuleIds !== undefined) {
+    canonical.erroredRuleIds = erroredRuleIds;
   }
   return JSON.stringify(canonical);
 }
@@ -517,7 +552,7 @@ function parseStrictClassifierCacheJson(
   const canonical: Record<string, CachedClassifierEntry> = Object.create(null);
 
   for (const key of Object.getOwnPropertyNames(parsed)) {
-    if (RESERVED_JSON_KEYS.has(key) || !isValidTrimmedText(key, MAX_RULE_OR_KEY_LENGTH)) {
+    if (RESERVED_JSON_KEYS.has(key) || !isValidTrimmedText(key, MAX_CACHE_KEY_LENGTH)) {
       return null;
     }
     const entry = parseCacheEntry(key, parsed[key], seenShas);
