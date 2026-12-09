@@ -8,6 +8,7 @@
  *   classifier definitions, PR metadata/changedFiles/checkRuns/diffs/gate receipts, and
  *   auto-merge guard inputs (`pr`, `facts`, `decision`, `latestReviewRun`).
  */
+import { createHash } from "node:crypto";
 import { types } from "node:util";
 import type { GateCheckRun, ParsedGateReceipt } from "../gates/container-gates.js";
 import { parseRepoSlug } from "../github/repo-slug.js";
@@ -163,6 +164,32 @@ export interface EvaluateApprovalsPolicyInput {
   readonly nowMs?: () => number;
 }
 
+const AUTHENTICATED_DECISIONS = new WeakMap<ApprovalDecision, string>();
+
+function computeFactsFingerprint(facts: ApprovalFacts): string {
+  return createHash("sha256").update(JSON.stringify(facts)).digest("hex");
+}
+
+function assertFactsFingerprintBudget(facts: ApprovalFacts): void {
+  let aggregateLength = 0;
+  const values = [
+    facts.baseBranch,
+    facts.authorLogin,
+    facts.authorAssociation,
+    facts.gateSource,
+    ...facts.changedPaths,
+    ...facts.labels,
+    ...facts.collisionLabels,
+    ...facts.touchedNeverEditPaths,
+  ];
+  for (const value of values) {
+    if (value.length > 64 * 1024) throw new Error("Facts fingerprint string exceeds size budget.");
+    aggregateLength += value.length;
+    if (aggregateLength > 4 * 1024 * 1024) {
+      throw new Error("Facts fingerprint aggregate string size exceeds budget.");
+    }
+  }
+}
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value) || types.isProxy(value)) return false;
   const proto = Object.getPrototypeOf(value);
@@ -937,6 +964,7 @@ export async function evaluateApprovalsPolicy(
   ) {
     throw new Error("Invalid changed file path.");
   }
+  assertFactsFingerprintBudget(facts);
   const validatedFactReceipt = snapshotOptionalGateReceipt(facts.sandboxGateReceipt);
   const deterministicEvaluations = new Array<{
     readonly rule: ApprovalsPolicy["rules"][number];
@@ -1194,5 +1222,72 @@ export async function evaluateApprovalsPolicy(
     facts: publicApprovalFacts(facts, prSnapshot.labels, prSnapshot.collisionLabels ?? []),
   });
 
+  AUTHENTICATED_DECISIONS.set(decision, computeFactsFingerprint(facts));
   return decision;
+}
+
+export interface DevAutoMergeGuardInput {
+  readonly pr: ApprovalPrInfo;
+  readonly decision: ApprovalDecision;
+  readonly latestReviewRun: {
+    readonly repo: string;
+    readonly prNumber: number;
+    readonly headSha: string;
+    readonly policySha: string;
+    readonly verdictJson: string;
+  } | null;
+  readonly checkRuns: readonly GateCheckRun[];
+  readonly sandboxGateReceipt?: ParsedGateReceipt | null;
+  readonly hasCloudroomBootstrap?: boolean;
+}
+
+export function evaluateDevAutoMergeGuard(input: DevAutoMergeGuardInput): boolean {
+  try {
+    if (!isPlainRecord(input)) return false;
+    assertCleanObject(input, "auto-merge guard input", 16);
+    const { decision, latestReviewRun } = input;
+    if (!AUTHENTICATED_DECISIONS.has(decision)) return false;
+    if (decision.verdict !== "approve" || decision.failClosedTriggered) return false;
+
+    const { prSnapshot, headShaLower } = snapshotPrInfo(input.pr);
+    const parsedRepo = parseRepoSlug(decision.repo);
+    if (parsedRepo === null) return false;
+    const repoSlug = parsedRepo.slug;
+    const baseShaLower = decision.baseSha.toLowerCase();
+    const freshFacts = buildApprovalFacts(prSnapshot, snapshotCheckRuns(input.checkRuns), {
+      repo: repoSlug,
+      sandboxGateReceipt: input.sandboxGateReceipt ?? null,
+      hasCloudroomBootstrap: input.hasCloudroomBootstrap === true,
+    });
+    assertFactsFingerprintBudget(freshFacts);
+    if (AUTHENTICATED_DECISIONS.get(decision) !== computeFactsFingerprint(freshFacts)) return false;
+    if (
+      decision.prNumber !== prSnapshot.number ||
+      decision.headSha !== headShaLower ||
+      decision.baseBranch !== redactFactValue(prSnapshot.baseBranch) ||
+      decision.comparisonKey !== computeClassifierComparisonKey({
+        repo: repoSlug,
+        pr: prSnapshot,
+        baseSha: baseShaLower,
+        maxDiffBytes: decision.maxDiffBytes,
+      }) ||
+      JSON.stringify(decision.facts) !== JSON.stringify(publicApprovalFacts(
+        freshFacts,
+        prSnapshot.labels,
+        prSnapshot.collisionLabels ?? [],
+      ))
+    ) return false;
+    if (decision.requiredSeats === 0) return true;
+    if (latestReviewRun === null) return false;
+    if (
+      latestReviewRun.repo.toLowerCase() !== repoSlug.toLowerCase() ||
+      latestReviewRun.prNumber !== prSnapshot.number ||
+      latestReviewRun.headSha.toLowerCase() !== headShaLower ||
+      latestReviewRun.policySha.toLowerCase() !== decision.policySha.toLowerCase()
+    ) return false;
+    const verdict = JSON.parse(latestReviewRun.verdictJson) as { verdict?: unknown };
+    return isPlainRecord(verdict) && verdict.verdict === "approve";
+  } catch {
+    return false;
+  }
 }

@@ -11,6 +11,7 @@ import { buildClassifierPromptDetails } from "../src/approvals/classifier-protoc
 import type { ClassifierExecutor } from "../src/approvals/classifiers.js";
 import {
   evaluateApprovalsPolicy,
+  evaluateDevAutoMergeGuard,
   type EvaluateApprovalsPolicyInput,
 } from "../src/approvals/evaluator.js";
 import { buildApprovalFacts, type ApprovalPrInfo } from "../src/approvals/facts.js";
@@ -1140,5 +1141,69 @@ rules:
     ]);
     expect(decisions.map((decision) => decision.classifierCallCount)).toEqual([1, 1]);
     expect(getClassifierBudgetSnapshot(budget).used).toBe(2);
+  });
+});
+
+describe("approvals/evaluator: dev auto-merge guard", () => {
+  it("allows a clean zero-seat approval only with fresh matching HEAD checks", async () => {
+    const pr = makePr();
+    const decision = await evaluateApprovalsPolicy(makeEvalInput({ pr }));
+    expect(evaluateDevAutoMergeGuard({
+      pr,
+      decision,
+      latestReviewRun: null,
+      checkRuns: greenChecks(),
+    })).toBe(true);
+    expect(evaluateDevAutoMergeGuard({
+      pr,
+      decision,
+      latestReviewRun: null,
+      checkRuns: [{ status: "completed", conclusion: "failure" }],
+    })).toBe(false);
+    expect(evaluateDevAutoMergeGuard({
+      pr,
+      decision,
+      latestReviewRun: null,
+      checkRuns: [{ status: "in_progress", conclusion: null }],
+    })).toBe(false);
+    expect(evaluateDevAutoMergeGuard({
+      pr: makePr({ headSha: "c".repeat(40) }),
+      decision,
+      latestReviewRun: null,
+      checkRuns: greenChecks(),
+    })).toBe(false);
+    expect(evaluateDevAutoMergeGuard({
+      pr,
+      decision: { ...decision },
+      latestReviewRun: null,
+      checkRuns: greenChecks(),
+    })).toBe(false);
+  });
+
+  it("binds nonzero-seat approval to the latest matching review run", async () => {
+    const policyRaw = DEFAULT_POLICY_YML.replace("seats: 0", "seats: 1");
+    const pr = makePr();
+    const decision = await evaluateApprovalsPolicy(makeEvalInput({ policyRaw, pr }));
+    const reviewRun = {
+      repo: "acme/repo",
+      prNumber: 42,
+      headSha: HEAD_SHA,
+      policySha: decision.policySha,
+      verdictJson: JSON.stringify({ verdict: "approve" }),
+    };
+    expect(evaluateDevAutoMergeGuard({ pr, decision, latestReviewRun: reviewRun, checkRuns: greenChecks() })).toBe(true);
+    expect(evaluateDevAutoMergeGuard({ pr, decision, latestReviewRun: null, checkRuns: greenChecks() })).toBe(false);
+    expect(evaluateDevAutoMergeGuard({
+      pr,
+      decision,
+      latestReviewRun: { ...reviewRun, headSha: "c".repeat(40) },
+      checkRuns: greenChecks(),
+    })).toBe(false);
+  });
+
+  it("bounds metadata before classifier work and guard authentication", async () => {
+    await expect(
+      evaluateApprovalsPolicy(makeEvalInput({ pr: makePr({ authorLogin: "x".repeat(64 * 1024 + 1) }) })),
+    ).rejects.toThrow(/string exceeds size budget/u);
   });
 });
