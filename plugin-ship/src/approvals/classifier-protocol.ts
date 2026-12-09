@@ -802,6 +802,7 @@ function computeBoundedMyersRuns(
   prefixLen: number,
   n: number,
   m: number,
+  search?: { conclusive: boolean },
 ): DiffRun[] {
   if (n === 0) {
     return m > 0 ? [{ type: "insert", newStart: prefixLen, count: m }] : [];
@@ -842,6 +843,7 @@ function computeBoundedMyersRuns(
   }
 
   if (foundD === -1) {
+    if (search) search.conclusive = false;
     return [
       { type: "delete", oldStart: prefixLen, count: n },
       { type: "insert", newStart: prefixLen, count: m },
@@ -905,8 +907,9 @@ export function computeMinimumLineChanges(
   ) suffixLen += 1;
   const n = a.length - prefixLen - suffixLen;
   const m = b.length - prefixLen - suffixLen;
-  if (n + m > MAX_MYERS_D) return null;
-  const runs = computeBoundedMyersRuns(a, b, prefixLen, n, m);
+  const search = { conclusive: true };
+  const runs = computeBoundedMyersRuns(a, b, prefixLen, n, m, search);
+  if (!search.conclusive) return null;
   let additions = 0;
   let deletions = 0;
   for (const run of runs) {

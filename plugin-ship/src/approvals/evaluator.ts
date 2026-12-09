@@ -552,15 +552,15 @@ function assertFilesConsistentWithChangedFiles(
   let totalScannedBytes = 0;
   for (let i = 0; i < files.length; i += 1) {
     const file = files[i]!;
-    let isBinary = file.isBinary === true;
     for (const content of [file.oldContent, file.newContent]) {
       if (typeof content !== "string") continue;
-      const bytes = Buffer.byteLength(content, "utf8");
-      if (bytes > MAX_FILE_CONTENT_BYTES) {
-        throw new Error(`Prompt diff entry at index ${i} exceeds the per-file content byte limit.`);
+      if (!file.isBinary && !content.includes("\0")) {
+        const bytes = Buffer.byteLength(content, "utf8");
+        if (bytes > MAX_FILE_CONTENT_BYTES) {
+          throw new Error(`Prompt diff entry at index ${i} exceeds the per-file content byte limit.`);
+        }
+        if (content.length > 0) totalScannedBytes += bytes;
       }
-      if (content.includes("\0")) isBinary = true;
-      if (!file.isBinary && !content.includes("\0") && content.length > 0) totalScannedBytes += bytes;
     }
   }
   if (totalScannedBytes > MAX_TOTAL_RAW_CONTENT_BYTES) {

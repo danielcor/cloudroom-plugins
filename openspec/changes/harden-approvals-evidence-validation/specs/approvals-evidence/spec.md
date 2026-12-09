@@ -1,6 +1,6 @@
 # Approvals evidence validation requirements
 
-## MODIFIED Requirements
+## ADDED Requirements
 
 ### Requirement: Classifier evidence SHALL be consistent and bounded
 

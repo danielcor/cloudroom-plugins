@@ -917,6 +917,21 @@ rules:
     expect(loadedLarge.classifierCache).toEqual({});
   });
 
+  it("accepts small edits separated by a large unchanged span", async () => {
+    const oldLines = Array.from({ length: 257 }, (_, i) => `line ${i}`);
+    const newLines = [...oldLines];
+    newLines[0] = "changed first";
+    newLines[256] = "changed last";
+    const decision = await evaluateApprovalsPolicy(
+      makeEvalInput({
+        pr: makePr({ changedFiles: [{ path: "docs/guide.md", additions: 2, deletions: 2 }] }),
+        files: [{ ...makeFiles()[0]!, oldContent: oldLines.join("\n"), newContent: newLines.join("\n") }],
+      }),
+    );
+    expect(decision.verdict).toBe("approve");
+    expect(decision.failClosedTriggered).toBe(false);
+  });
+
   it("accepts NUL-containing evidence using prompt binary detection", async () => {
     const decision = await evaluateApprovalsPolicy(
       makeEvalInput({
@@ -926,6 +941,19 @@ rules:
     );
     expect(decision.verdict).toBe("approve");
     expect(decision.failClosedTriggered).toBe(false);
+
+    const largeBinary = await evaluateApprovalsPolicy(
+      makeEvalInput({
+        pr: makePr({ changedFiles: [{ path: "docs/guide.md", additions: 0, deletions: 0 }] }),
+        files: [{
+          ...makeFiles()[0]!,
+          oldContent: "old\0" + "x".repeat(4 * 1024 * 1024 + 1),
+          newContent: "new\0blob",
+        }],
+      }),
+    );
+    expect(largeBinary.verdict).toBe("approve");
+    expect(largeBinary.failClosedTriggered).toBe(false);
 
     const changedPr = makePr({ changedFiles: [{ path: "docs/guide.md", additions: 1, deletions: 1 }] });
     const files = [{ ...makeFiles()[0]!, oldContent: "old\0blob", newContent: "new\0blob" }];
