@@ -66,6 +66,7 @@ export async function fetchPrCheckRunsAt(
   const ghExec = deps.ghExec ?? defaultGhExec;
   const res = await ghExec(input.root, [
     "api",
+    "--hostname=github.com",
     "--paginate",
     "--slurp",
     `repos/${input.repo}/commits/${input.headSha}/check-runs?per_page=100`,
@@ -117,7 +118,11 @@ async function fetchPrMetadata(
   prNumber: number,
   ghExec: (cwd: string, args: readonly string[], stdin?: string) => Promise<ExecResult>,
 ): Promise<Record<string, unknown>> {
-  const prRes = await ghExec(root, ["api", `repos/${repoSlug}/pulls/${prNumber}`]);
+  const prRes = await ghExec(root, [
+    "api",
+    "--hostname=github.com",
+    `repos/${repoSlug}/pulls/${prNumber}`,
+  ]);
   if (prRes.code !== 0) {
     throw new Error(`Failed to fetch PR #${prNumber} in ${repoSlug}: ${prRes.stderr.trim()}`);
   }
@@ -173,6 +178,7 @@ export async function inspectApprovalsContextAt(
   // reads are bound to that exact commit rather than a racy FETCH_HEAD.
   const branchRefRes = await ghExec(input.root, [
     "api",
+    "--hostname=github.com",
     `repos/${repoSlug}/git/ref/heads/${encodeURIComponent(defaultBranch)}`,
   ]);
   if (branchRefRes.code !== 0) {
@@ -247,6 +253,10 @@ export async function inspectApprovalsContextAt(
   if (!GIT_OID_RE.test(headSha)) {
     throw new Error(`PR #${input.prNumber} has invalid head SHA.`);
   }
+  const prBaseSha = typeof baseObj.sha === "string" ? baseObj.sha.toLowerCase() : "";
+  if (!GIT_OID_RE.test(prBaseSha)) {
+    throw new Error(`PR #${input.prNumber} has invalid base SHA.`);
+  }
   const title = typeof prJson.title === "string" ? prJson.title : "";
   const headBranch = typeof headObj.ref === "string" ? headObj.ref : "";
   const baseBranch = typeof baseObj.ref === "string" ? baseObj.ref : "";
@@ -254,10 +264,14 @@ export async function inspectApprovalsContextAt(
   const authorAssociation =
     typeof prJson.author_association === "string" ? prJson.author_association : "NONE";
   const isDraft = Boolean(prJson.draft);
-  const expectedChangedFiles =
-    typeof prJson.changed_files === "number" && Number.isInteger(prJson.changed_files) && prJson.changed_files >= 0
-      ? prJson.changed_files
-      : null;
+  if (
+    typeof prJson.changed_files !== "number" ||
+    !Number.isInteger(prJson.changed_files) ||
+    prJson.changed_files < 0
+  ) {
+    throw new Error(`PR #${input.prNumber} metadata is missing a valid changed_files count.`);
+  }
+  const expectedChangedFiles = prJson.changed_files;
   const labelsRaw = Array.isArray(prJson.labels) ? prJson.labels : [];
   const labels = labelsRaw
     .map((l) => (typeof l === "object" && l !== null && typeof (l as Record<string, unknown>).name === "string"
@@ -268,6 +282,7 @@ export async function inspectApprovalsContextAt(
   // Fetch all paginated PR changed files using --slurp so multi-page responses parse cleanly.
   const filesRes = await ghExec(input.root, [
     "api",
+    "--hostname=github.com",
     "--paginate",
     "--slurp",
     `repos/${repoSlug}/pulls/${input.prNumber}/files?per_page=100`,
@@ -280,30 +295,46 @@ export async function inspectApprovalsContextAt(
     throw new Error("Unexpected GitHub PR files response: expected paginated array.");
   }
   const changedFiles: Array<{ path: string; previousPath?: string; additions: number; deletions: number }> = [];
+  const seenFilenames = new Set<string>();
   for (const page of filePages) {
     if (!Array.isArray(page)) {
       throw new Error("Unexpected GitHub PR files page: expected array.");
     }
     for (const f of page) {
-      const rec = (typeof f === "object" && f !== null ? f : {}) as Record<string, unknown>;
+      if (typeof f !== "object" || f === null || Array.isArray(f)) {
+        throw new Error(`Malformed file entry in PR #${input.prNumber} files response.`);
+      }
+      const rec = f as Record<string, unknown>;
+      if (typeof rec.filename !== "string" || rec.filename.length === 0) {
+        throw new Error(`PR #${input.prNumber} file entry is missing a valid filename.`);
+      }
+      if (seenFilenames.has(rec.filename)) {
+        throw new Error(`Duplicate file entry "${rec.filename}" in PR #${input.prNumber} files response.`);
+      }
+      seenFilenames.add(rec.filename);
+      if (typeof rec.additions !== "number" || !Number.isInteger(rec.additions) || rec.additions < 0) {
+        throw new Error(`PR #${input.prNumber} file "${rec.filename}" has invalid additions count.`);
+      }
+      if (typeof rec.deletions !== "number" || !Number.isInteger(rec.deletions) || rec.deletions < 0) {
+        throw new Error(`PR #${input.prNumber} file "${rec.filename}" has invalid deletions count.`);
+      }
+      if (rec.previous_filename !== undefined && typeof rec.previous_filename !== "string") {
+        throw new Error(`PR #${input.prNumber} file "${rec.filename}" has invalid previous_filename.`);
+      }
       const previousPath =
         typeof rec.previous_filename === "string" && rec.previous_filename.length > 0
           ? rec.previous_filename
           : undefined;
       changedFiles.push({
-        path: typeof rec.filename === "string" ? rec.filename : "",
+        path: rec.filename,
         ...(previousPath !== undefined ? { previousPath } : {}),
-        additions: typeof rec.additions === "number" && Number.isInteger(rec.additions) && rec.additions >= 0
-          ? rec.additions
-          : 0,
-        deletions: typeof rec.deletions === "number" && Number.isInteger(rec.deletions) && rec.deletions >= 0
-          ? rec.deletions
-          : 0,
+        additions: rec.additions,
+        deletions: rec.deletions,
       });
     }
   }
 
-  if (expectedChangedFiles !== null && changedFiles.length !== expectedChangedFiles) {
+  if (changedFiles.length !== expectedChangedFiles) {
     throw new Error(
       `Incomplete PR #${input.prNumber} file list: received ${changedFiles.length} of ${expectedChangedFiles} changed files.`,
     );
@@ -311,17 +342,17 @@ export async function inspectApprovalsContextAt(
 
   const checkRuns = await fetchPrCheckRunsAt({ root: input.root, repo: repoSlug, headSha }, deps);
 
-  // Re-verify PR head and base did not mutate during evidence collection.
+  // Re-verify PR head SHA, base SHA, and base branch did not mutate during evidence collection.
   const prAfter = await fetchPrMetadata(input.root, repoSlug, input.prNumber, ghExec);
   const headAfter = typeof (prAfter.head as Record<string, unknown> | undefined)?.sha === "string"
     ? ((prAfter.head as Record<string, unknown>).sha as string).toLowerCase()
     : "";
-  const baseAfter = typeof (prAfter.base as Record<string, unknown> | undefined)?.ref === "string"
-    ? ((prAfter.base as Record<string, unknown>).ref as string)
-    : "";
-  if (headAfter !== headSha || baseAfter !== baseBranch) {
+  const baseAfterObj = (prAfter.base ?? {}) as Record<string, unknown>;
+  const baseShaAfter = typeof baseAfterObj.sha === "string" ? baseAfterObj.sha.toLowerCase() : "";
+  const baseAfter = typeof baseAfterObj.ref === "string" ? baseAfterObj.ref : "";
+  if (headAfter !== headSha || baseShaAfter !== prBaseSha || baseAfter !== baseBranch) {
     throw new Error(
-      `PR #${input.prNumber} mutated during evidence collection (head or base branch changed); aborting fail-closed.`,
+      `PR #${input.prNumber} mutated during evidence collection (head SHA, base SHA, or base branch changed); aborting fail-closed.`,
     );
   }
 

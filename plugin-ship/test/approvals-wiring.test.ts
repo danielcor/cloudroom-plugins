@@ -239,6 +239,40 @@ describe("runApprovalsCheck", () => {
     expect(result.automerge.merged).toBe(false);
     expect(result.automerge.reason).toMatch(/disabled/i);
   });
+
+  it("explicitly rejects classifier-backed policies when no executor is configured", async () => {
+    const store = createMemoryStore();
+    const policyWithClassifier = `version: 1
+mode: observe
+default_action: comment
+rules:
+  - id: risk-check
+    when:
+      ci_green: true
+    classifier:
+      name: risk-cls
+      expect: low
+    action: approve
+    seats: 0
+`;
+    await expect(
+      runApprovalsCheck(
+        {
+          hostId: "host_1",
+          root: "/repo",
+          prNumber: 42,
+          dryRun: true,
+        },
+        {
+          inspectApprovalsContext: async () => makeContext({ policyRaw: policyWithClassifier }),
+          loadCheckRuns: async () => [{ status: "completed", conclusion: "success" }],
+          scanOutboundForLocalSecrets: async () => ({ ok: true, matchedSource: null }),
+          botClient: null,
+          approvalRunStore: store,
+        },
+      ),
+    ).rejects.toThrow(/Classifier-backed approval rules are not yet supported/u);
+  });
 });
 
 describe("fetchPrCheckRunsAt", () => {
@@ -329,7 +363,8 @@ describe("inspectApprovalsContextAt", () => {
           stderr: "",
         };
       }
-      if (args[0] === "api" && args[1] === "repos/owner/repo/git/ref/heads/main") {
+      if (args[0] === "api" && args.includes("repos/owner/repo/git/ref/heads/main")) {
+        expect(args).toContain("--hostname=github.com");
         return {
           code: 0,
           stdout: JSON.stringify({ object: { sha: BASE_SHA } }),

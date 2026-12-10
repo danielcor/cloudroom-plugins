@@ -135,6 +135,12 @@ export async function runApprovalsCheck(
   const allowDevAutomerge = input.allowDevAutomerge ?? resolvedConfig?.allowDevAutomerge ?? false;
 
   const parsedPolicy = parseApprovalsPolicy(ctx.policyRaw);
+  const classifierRule = parsedPolicy.rules.find((r) => r.classifier !== undefined);
+  if (classifierRule && !deps.executor) {
+    throw new Error(
+      `Classifier-backed approval rules are not yet supported in this CLI (rule "${classifierRule.id}" uses classifier "${classifierRule.classifier!.name}").`,
+    );
+  }
   const classifiers = loadAndValidateClassifiers(parsedPolicy, ctx.classifiers);
 
   const decision = await evaluateApprovalsPolicy({
