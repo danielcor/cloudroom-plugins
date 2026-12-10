@@ -29,8 +29,20 @@ import { checkGitDirPlain, checkMergeSafe } from "./src/safety/merge-guard.js";
 import { computeCheckoutPins, diffPins } from "./src/safety/pins.js";
 import { inspectPublishContextAt } from "./src/publish/host-inspect.js";
 import { publishChangesAt, recoverPendingPublishAt } from "./src/publish/host-publish.js";
+import {
+  fetchPrCheckRunsAt,
+  inspectApprovalsContextAt,
+  mergePullRequestAt,
+} from "./src/approvals/host-inspect.js";
 
-export { inspectPublishContextAt, publishChangesAt, recoverPendingPublishAt };
+export {
+  fetchPrCheckRunsAt,
+  inspectApprovalsContextAt,
+  inspectPublishContextAt,
+  mergePullRequestAt,
+  publishChangesAt,
+  recoverPendingPublishAt,
+};
 
 const MAX_SUBMODULE_DEPTH = 8;
 const MAX_GITFILE_BYTES = 8192;
@@ -1011,5 +1023,8 @@ export default experimental_defineHostEntry({
       }
       return { ok: true, matchedSource: null };
     },
+    inspectApprovalsContext: async (input) => inspectApprovalsContextAt(input),
+    fetchPrCheckRuns: async (input) => fetchPrCheckRunsAt(input),
+    mergePullRequest: async (input) => mergePullRequestAt(input),
   },
 });

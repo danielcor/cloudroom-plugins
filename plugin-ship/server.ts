@@ -13,6 +13,9 @@ import {
   type ShipStatus,
 } from "./src/contract.js";
 import { MIGRATIONS, ShipStore, type RepoDefaults } from "./src/db.js";
+import { ApprovalRunStore } from "./src/store/approval-runs.js";
+import { GitHubBotClient } from "./src/github/bot.js";
+import { runApprovalsCheck, type ApprovalsCheckResult } from "./src/approvals/runner.js";
 import { runShipPublish, type ShipPublishResult } from "./src/publish/publisher.js";
 import { isNeverEditPath, isSecretFilename } from "./src/safety/never-edit.js";
 import { MAX_OUTBOUND_CHARS } from "./src/safety/outbound-text.js";
@@ -306,6 +309,7 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
   const db = bb.storage.database();
   bb.storage.migrate(db, MIGRATIONS);
   const store = new ShipStore(db);
+  const approvalRunStore = new ApprovalRunStore(db);
   const hostClient = bb.hosts.experimental_client({ contract: hostContract });
 
   async function currentDefaults(): Promise<{ status: ShipStatus; repoDefaults: RepoDefaults }> {
@@ -487,6 +491,7 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
     },
     listWatches: async (input) => store.listWatches(input),
     listAudit: async (input) => store.listAudit(input),
+    listApprovalRuns: async (input) => approvalRunStore.listApprovalRuns(input),
   });
 
   bb.cli.register(
@@ -824,6 +829,139 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
             }
 
             return formatPublishCliResult(result, Boolean(options.json), interactiveConfirmEnabled);
+          },
+        }),
+        "approvals check": cliCommand({
+          summary: "Evaluate approval policy rules for a pull request.",
+          positionals: [{ name: "pr", description: "Pull request number.", required: true }],
+          options: {
+            repo: { type: "string", description: "GitHub repository slug (owner/repo)." },
+            path: { type: "string", description: "Checkout directory path (defaults to cwd or active thread checkout)." },
+            host: { type: "string", description: "Cloudroom host id or name." },
+            remote: { type: "string", description: "Git remote name (default: origin)." },
+            "dry-run": { type: "boolean", description: "Evaluate policy without posting or auto-merging." },
+            post: { type: "boolean", description: "Post Commit Status and bot review using configured repo mode." },
+            automerge: { type: "boolean", description: "Attempt dev-only auto-merge if enforce mode and guard pass." },
+            json: { type: "boolean", description: "Print JSON output." },
+          },
+          async run({ positionals, options }, ctx) {
+            throwIfAborted(ctx.signal);
+            const prNumber = Number(positionals.pr);
+            if (!Number.isInteger(prNumber) || prNumber < 1) {
+              throw new PluginCliError(`Invalid PR number "${positionals.pr}". Expected a positive integer.`, {
+                code: "invalid_arg",
+              });
+            }
+            if (options.repo !== undefined && !repoSlugSchema.safeParse(options.repo).success) {
+              throw new PluginCliError(`Invalid --repo "${options.repo}". Expected owner/repo.`, {
+                code: "invalid_option",
+              });
+            }
+
+            const { hostId, root } = await resolveHostAndRoot(ctx, options.host, options.path);
+            throwIfAborted(ctx.signal);
+
+            const s = await settings.get();
+            const botToken = typeof s.botToken === "string" ? s.botToken.trim() : "";
+            const botLogin = typeof s.botLogin === "string" ? s.botLogin.trim() : "";
+            const botClient = botToken ? new GitHubBotClient({ token: botToken, botLogin }) : null;
+
+            const resolvedRepoSlug = options.repo?.trim();
+
+            const result: ApprovalsCheckResult = await runApprovalsCheck(
+              {
+                hostId,
+                root,
+                prNumber,
+                ...(resolvedRepoSlug ? { repo: resolvedRepoSlug } : {}),
+                ...(options.remote ? { remote: options.remote } : {}),
+                dryRun: options["dry-run"],
+                post: options.post,
+                automerge: options.automerge,
+                signal: ctx.signal,
+                nowMs: deps.nowMs,
+              },
+              {
+                resolveRepoConfig: (repo) => store.getRepo(repo),
+                inspectApprovalsContext: (input) =>
+                  hostClient.call("inspectApprovalsContext", input, {
+                    hostId,
+                    ...(ctx.signal ? { signal: ctx.signal } : {}),
+                    timeoutMs: HOST_INSPECT_PUBLISH_TIMEOUT_MS,
+                  }),
+                loadCheckRuns: (input) =>
+                  hostClient.call("fetchPrCheckRuns", input, {
+                    hostId,
+                    ...(ctx.signal ? { signal: ctx.signal } : {}),
+                    timeoutMs: HOST_AUX_CHECK_TIMEOUT_MS,
+                  }),
+                mergePullRequest: (input) =>
+                  hostClient.call("mergePullRequest", input, {
+                    hostId,
+                    ...(ctx.signal ? { signal: ctx.signal } : {}),
+                    timeoutMs: HOST_AUX_CHECK_TIMEOUT_MS,
+                  }),
+                scanOutboundForLocalSecrets: (input) =>
+                  hostClient.call("scanOutboundForLocalSecrets", input, {
+                    hostId,
+                    ...(ctx.signal ? { signal: ctx.signal } : {}),
+                    timeoutMs: HOST_AUX_CHECK_TIMEOUT_MS,
+                  }),
+                botClient,
+                approvalRunStore,
+                appendAudit: (entry) => store.appendAudit(entry),
+              },
+            );
+
+            const exitCode =
+              result.decision.failClosedTriggered || result.decision.verdict === "request_changes" ? 1 : 0;
+            if (options.json) {
+              return { exitCode, stdout: `${JSON.stringify(result, null, 2)}\n` };
+            }
+            const lines = [
+              `Approvals check for ${escapePlainTextControlChars(result.repo)}#${result.prNumber} (${result.effectiveMode}${result.dryRun ? ", dry-run" : ""})`,
+              `Verdict: ${result.decision.verdict} | Required seats: ${result.decision.requiredSeats} | Fail-closed: ${result.decision.failClosedTriggered}`,
+              `Matched rules: ${result.decision.matchedRuleIds.length > 0 ? result.decision.matchedRuleIds.join(", ") : "(none)"}`,
+              ...(result.report
+                ? [`Reported: status=${result.report.statusPosted} review=${result.report.reviewPosted}${result.report.error ? ` error=${result.report.error}` : ""}`]
+                : []),
+              ...(result.automerge.requested
+                ? [`Auto-merge: allowed=${result.automerge.allowed} merged=${result.automerge.merged}${result.automerge.reason ? ` (${result.automerge.reason})` : ""}`]
+                : []),
+            ];
+            return { exitCode, stdout: `${lines.join("\n")}\n` };
+          },
+        }),
+        "approvals runs": cliCommand({
+          summary: "List recent approval evaluation runs.",
+          options: {
+            repo: { type: "string", description: "Filter by owner/repo." },
+            pr: { type: "integer", min: 1, max: 1_000_000_000, description: "Filter by PR number." },
+            limit: { type: "integer", min: 1, max: 200, description: "Maximum runs to return (1-200)." },
+            json: { type: "boolean", description: "Print JSON output." },
+          },
+          async run({ options }) {
+            if (options.repo !== undefined && !repoSlugSchema.safeParse(options.repo).success) {
+              throw new PluginCliError(`Invalid --repo "${options.repo}". Expected owner/repo.`, {
+                code: "invalid_option",
+              });
+            }
+            const runs = approvalRunStore.listApprovalRuns({
+              ...(options.repo ? { repo: options.repo } : {}),
+              ...(options.pr !== undefined ? { prNumber: options.pr } : {}),
+              ...(options.limit !== undefined ? { limit: options.limit } : {}),
+            });
+            if (options.json) {
+              return { exitCode: 0, stdout: `${JSON.stringify(runs, null, 2)}\n` };
+            }
+            if (runs.length === 0) {
+              return { exitCode: 0, stdout: "No approval runs recorded.\n" };
+            }
+            const lines = runs.map(
+              (r) =>
+                `${r.id}  ${r.repo}#${r.prNumber}  ${r.headSha.slice(0, 7)}  mode=${r.mode}  status=${r.statusPosted}  review=${r.reviewPosted}`,
+            );
+            return { exitCode: 0, stdout: `${lines.join("\n")}\n` };
           },
         }),
       },
