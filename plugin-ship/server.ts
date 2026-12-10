@@ -895,12 +895,6 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
                     ...(ctx.signal ? { signal: ctx.signal } : {}),
                     timeoutMs: HOST_AUX_CHECK_TIMEOUT_MS,
                   }),
-                mergePullRequest: (input) =>
-                  hostClient.call("mergePullRequest", input, {
-                    hostId,
-                    ...(ctx.signal ? { signal: ctx.signal } : {}),
-                    timeoutMs: HOST_AUX_CHECK_TIMEOUT_MS,
-                  }),
                 scanOutboundForLocalSecrets: (input) =>
                   hostClient.call("scanOutboundForLocalSecrets", input, {
                     hostId,
@@ -913,8 +907,22 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
               },
             );
 
+            const postFailed =
+              Boolean(options.post) &&
+              !options["dry-run"] &&
+              (!result.report ||
+                result.report.error !== null ||
+                (result.effectiveMode !== "off" &&
+                  (!result.report.statusPosted || !result.report.reviewPosted)));
+            const automergeFailed =
+              Boolean(options.automerge) && !options["dry-run"] && !result.automerge.merged;
             const exitCode =
-              result.decision.failClosedTriggered || result.decision.verdict === "request_changes" ? 1 : 0;
+              result.decision.failClosedTriggered ||
+              result.decision.verdict === "request_changes" ||
+              postFailed ||
+              automergeFailed
+                ? 1
+                : 0;
             if (options.json) {
               return { exitCode, stdout: `${JSON.stringify(result, null, 2)}\n` };
             }

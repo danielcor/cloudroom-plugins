@@ -77,7 +77,8 @@ export interface RunApprovalsCheckDeps {
     repo: string;
     prNumber: number;
     headSha: string;
-  }) => Promise<{ merged: boolean; error: string | null }>;
+    expectedBaseBranch: "dev";
+  }) => Promise<{ merged: boolean; queued?: boolean; error: string | null }>;
   scanOutboundForLocalSecrets: (input: {
     root: string;
     text: string;
@@ -195,46 +196,51 @@ export async function runApprovalsCheck(
         reason: `Auto-merge requires approvals mode "enforce" (current: "${effectiveMode}").`,
       };
     } else {
-      const allowed = await evaluateDevAutoMergeGuard({
-        repo: decision.repo,
-        baseSha: decision.baseSha,
-        policySha: decision.policySha,
-        mode: "enforce",
-        pr: ctx.pr,
-        decision,
-        loadCheckRuns: ({ repo, headSha }) =>
-          deps.loadCheckRuns({ root: input.root, repo, headSha }),
-        ...(ctx.sandboxGateReceipt !== undefined ? { sandboxGateReceipt: ctx.sandboxGateReceipt } : {}),
-        ...(ctx.hasCloudroomBootstrap !== undefined ? { hasCloudroomBootstrap: ctx.hasCloudroomBootstrap } : {}),
-      });
-
-      if (!allowed) {
+      if (!deps.mergePullRequest) {
         automerge = {
           requested: true,
           allowed: false,
           merged: false,
-          reason: "Blocked by dev-only auto-merge guard.",
-        };
-      } else if (!deps.mergePullRequest) {
-        automerge = {
-          requested: true,
-          allowed: true,
-          merged: false,
-          reason: "No mergePullRequest implementation configured.",
+          reason: "Auto-merge is disabled: no base-branch-pinning merge backend is configured.",
         };
       } else {
-        const mergeRes = await deps.mergePullRequest({
-          root: input.root,
+        const allowed = await evaluateDevAutoMergeGuard({
           repo: decision.repo,
-          prNumber: decision.prNumber,
-          headSha: decision.headSha,
+          baseSha: decision.baseSha,
+          policySha: decision.policySha,
+          mode: "enforce",
+          pr: ctx.pr,
+          decision,
+          loadCheckRuns: ({ repo, headSha }) =>
+            deps.loadCheckRuns({ root: input.root, repo, headSha }),
+          ...(ctx.sandboxGateReceipt !== undefined ? { sandboxGateReceipt: ctx.sandboxGateReceipt } : {}),
+          ...(ctx.hasCloudroomBootstrap !== undefined ? { hasCloudroomBootstrap: ctx.hasCloudroomBootstrap } : {}),
         });
-        automerge = {
-          requested: true,
-          allowed: true,
-          merged: mergeRes.merged,
-          reason: mergeRes.error,
-        };
+
+        if (!allowed) {
+          automerge = {
+            requested: true,
+            allowed: false,
+            merged: false,
+            reason: "Blocked by dev-only auto-merge guard.",
+          };
+        } else {
+          const mergeRes = await deps.mergePullRequest({
+            root: input.root,
+            repo: decision.repo,
+            prNumber: decision.prNumber,
+            headSha: decision.headSha,
+            expectedBaseBranch: "dev",
+          });
+          automerge = {
+            requested: true,
+            allowed: true,
+            merged: Boolean(mergeRes.merged && !mergeRes.queued),
+            reason: mergeRes.queued
+              ? (mergeRes.error ?? "Merge was queued rather than completed.")
+              : mergeRes.error,
+          };
+        }
       }
     }
   }

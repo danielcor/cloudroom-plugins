@@ -1,6 +1,6 @@
 import Database from "better-sqlite3";
 import { describe, expect, it, vi } from "vitest";
-import { inspectApprovalsContextAt } from "../src/approvals/host-inspect.js";
+import { fetchPrCheckRunsAt, inspectApprovalsContextAt } from "../src/approvals/host-inspect.js";
 import { runApprovalsCheck, type InspectedApprovalsContext } from "../src/approvals/runner.js";
 import { MIGRATIONS } from "../src/db.js";
 import { ApprovalRunStore } from "../src/store/approval-runs.js";
@@ -176,13 +176,134 @@ describe("runApprovalsCheck", () => {
     expect(result.automerge.merged).toBe(false);
     expect(mergePullRequest).not.toHaveBeenCalled();
   });
+
+  it("does not match docs-only rule when a file is renamed out of a protected path", async () => {
+    const store = createMemoryStore();
+    const result = await runApprovalsCheck(
+      {
+        hostId: "host_1",
+        root: "/repo",
+        prNumber: 42,
+        dryRun: true,
+        nowMs: () => 1_700_000_000_000,
+      },
+      {
+        resolveRepoConfig: () => ({ approvalsMode: "enforce", allowDevAutomerge: false }),
+        inspectApprovalsContext: async () =>
+          makeContext({
+            pr: {
+              ...makeContext().pr,
+              changedFiles: [
+                {
+                  path: "docs/ci.yml",
+                  previousPath: ".github/workflows/ci.yml",
+                  additions: 1,
+                  deletions: 1,
+                },
+              ],
+            },
+          }),
+        loadCheckRuns: async () => [{ status: "completed", conclusion: "success" }],
+        scanOutboundForLocalSecrets: async () => ({ ok: true, matchedSource: null }),
+        botClient: null,
+        approvalRunStore: store,
+      },
+    );
+
+    expect(result.decision.matchedRuleIds).not.toContain("docs-fast-track");
+    expect(result.decision.verdict).toBe("comment");
+  });
+
+  it("fails closed on --automerge when no base-pinning merge backend is configured", async () => {
+    const store = createMemoryStore();
+    const result = await runApprovalsCheck(
+      {
+        hostId: "host_1",
+        root: "/repo",
+        prNumber: 42,
+        dryRun: false,
+        automerge: true,
+        nowMs: () => 1_700_000_000_000,
+      },
+      {
+        resolveRepoConfig: () => ({ approvalsMode: "enforce", allowDevAutomerge: true }),
+        inspectApprovalsContext: async () => makeContext(),
+        loadCheckRuns: async () => [{ status: "completed", conclusion: "success" }],
+        scanOutboundForLocalSecrets: async () => ({ ok: true, matchedSource: null }),
+        botClient: null,
+        approvalRunStore: store,
+      },
+    );
+
+    expect(result.automerge.allowed).toBe(false);
+    expect(result.automerge.merged).toBe(false);
+    expect(result.automerge.reason).toMatch(/disabled/i);
+  });
+});
+
+describe("fetchPrCheckRunsAt", () => {
+  it("reads all paginated check-run pages including a failing check on page 2", async () => {
+    const ghExec = vi.fn(async () => ({
+      code: 0,
+      stdout: JSON.stringify([
+        { total_count: 2, check_runs: [{ name: "lint", status: "completed", conclusion: "success" }] },
+        { total_count: 2, check_runs: [{ name: "test", status: "completed", conclusion: "failure" }] },
+      ]),
+      stderr: "",
+    }));
+
+    const runs = await fetchPrCheckRunsAt(
+      { root: "/repo", repo: "owner/repo", headSha: HEAD_SHA },
+      { ghExec },
+    );
+
+    expect(runs).toEqual([
+      { name: "lint", status: "completed", conclusion: "success" },
+      { name: "test", status: "completed", conclusion: "failure" },
+    ]);
+  });
+
+  it("rejects incomplete paginated check-run responses", async () => {
+    const ghExec = vi.fn(async () => ({
+      code: 0,
+      stdout: JSON.stringify([
+        { total_count: 3, check_runs: [{ name: "lint", status: "completed", conclusion: "success" }] },
+      ]),
+      stderr: "",
+    }));
+
+    await expect(
+      fetchPrCheckRunsAt({ root: "/repo", repo: "owner/repo", headSha: HEAD_SHA }, { ghExec }),
+    ).rejects.toThrow(/Incomplete GitHub check-runs/u);
+  });
 });
 
 describe("inspectApprovalsContextAt", () => {
+  it("rejects mismatched --repo vs git remote URL before fetching", async () => {
+    const gitExec = vi.fn(async (_cwd: string, args: readonly string[]) => {
+      if (args[0] === "remote" && args[1] === "get-url") {
+        return { code: 0, stdout: "https://github.com/other/repo.git\n", stderr: "" };
+      }
+      return { code: 1, stdout: "", stderr: `unexpected git ${args.join(" ")}` };
+    });
+    const ghExec = vi.fn();
+
+    await expect(
+      inspectApprovalsContextAt(
+        { root: "/repo", prNumber: 42, repo: "owner/repo" },
+        { gitExec, ghExec },
+      ),
+    ).rejects.toThrow(/does not match requested repo/u);
+    expect(ghExec).not.toHaveBeenCalled();
+  });
+
   it("rejects symlinked .claude/approvals.yml on default branch", async () => {
     const gitExec = vi.fn(async (_cwd: string, args: readonly string[]) => {
+      if (args[0] === "remote" && args[1] === "get-url") {
+        return { code: 0, stdout: "https://github.com/owner/repo.git\n", stderr: "" };
+      }
       if (args[0] === "fetch") return { code: 0, stdout: "", stderr: "" };
-      if (args[0] === "rev-parse") return { code: 0, stdout: `${BASE_SHA}\n`, stderr: "" };
+      if (args[0] === "cat-file" && args[1] === "-t") return { code: 0, stdout: "commit\n", stderr: "" };
       if (args[0] === "ls-tree") {
         return { code: 0, stdout: `120000 blob ${BASE_SHA}\t.claude/approvals.yml\0`, stderr: "" };
       }
@@ -205,6 +326,13 @@ describe("inspectApprovalsContextAt", () => {
               },
             },
           }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "api" && args[1] === "repos/owner/repo/git/ref/heads/main") {
+        return {
+          code: 0,
+          stdout: JSON.stringify({ object: { sha: BASE_SHA } }),
           stderr: "",
         };
       }

@@ -322,6 +322,7 @@ export const hostContract = defineRpcContract({
               z
                 .object({
                   path: z.string(),
+                  previousPath: z.string().optional(),
                   additions: z.number().int().min(0),
                   deletions: z.number().int().min(0),
                 })
@@ -360,22 +361,6 @@ export const hostContract = defineRpcContract({
         })
         .strict(),
     ),
-  },
-  mergePullRequest: {
-    input: z
-      .object({
-        root: z.string().min(1).max(4096),
-        repo: repoSlugSchema,
-        prNumber: z.number().int().min(1),
-        headSha: gitOidSchema,
-      })
-      .strict(),
-    output: z
-      .object({
-        merged: z.boolean(),
-        error: z.string().nullable(),
-      })
-      .strict(),
   },
 });
 

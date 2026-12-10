@@ -32,14 +32,12 @@ import { publishChangesAt, recoverPendingPublishAt } from "./src/publish/host-pu
 import {
   fetchPrCheckRunsAt,
   inspectApprovalsContextAt,
-  mergePullRequestAt,
 } from "./src/approvals/host-inspect.js";
 
 export {
   fetchPrCheckRunsAt,
   inspectApprovalsContextAt,
   inspectPublishContextAt,
-  mergePullRequestAt,
   publishChangesAt,
   recoverPendingPublishAt,
 };
@@ -1025,6 +1023,5 @@ export default experimental_defineHostEntry({
     },
     inspectApprovalsContext: async (input) => inspectApprovalsContextAt(input),
     fetchPrCheckRuns: async (input) => fetchPrCheckRunsAt(input),
-    mergePullRequest: async (input) => mergePullRequestAt(input),
   },
 });
