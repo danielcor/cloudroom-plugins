@@ -173,6 +173,26 @@ function computeFactsFingerprint(
   return createHash("sha256").update(JSON.stringify({ ...facts, sandboxGateReceipt: receipt })).digest("hex");
 }
 
+function assertFactsFingerprintBudget(facts: ApprovalFacts): void {
+  // Normalization can expand strings and repeat paths across fact fields.
+  let aggregateLength = 0;
+  for (const values of [
+    [facts.baseBranch, facts.authorLogin, facts.authorAssociation, facts.gateSource],
+    facts.changedPaths,
+    facts.labels,
+    facts.collisionLabels,
+    facts.touchedNeverEditPaths,
+  ]) {
+    for (const value of values) {
+      if (value.length > 64 * 1024) throw new Error("Facts fingerprint string exceeds size budget.");
+      aggregateLength += value.length;
+      if (aggregateLength > 4 * 1024 * 1024) {
+        throw new Error("Facts fingerprint aggregate string size exceeds budget.");
+      }
+    }
+  }
+}
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value) || types.isProxy(value)) return false;
   const proto = Object.getPrototypeOf(value);
@@ -963,6 +983,7 @@ export async function evaluateApprovalsPolicy(
   ) {
     throw new Error("Invalid changed file path.");
   }
+  assertFactsFingerprintBudget(facts);
   const validatedFactReceipt = snapshotOptionalGateReceipt(facts.sandboxGateReceipt);
   const deterministicEvaluations = new Array<{
     readonly rule: ApprovalsPolicy["rules"][number];
@@ -1277,6 +1298,7 @@ export async function evaluateDevAutoMergeGuard(input: DevAutoMergeGuardInput): 
       hasCloudroomBootstrap,
     });
     if (!freshFacts.gateSatisfied) return false;
+    assertFactsFingerprintBudget(freshFacts);
     const canonicalReceipt = snapshotOptionalGateReceipt(freshFacts.sandboxGateReceipt);
     if (authenticated.fingerprint !== computeFactsFingerprint(freshFacts, canonicalReceipt)) return false;
     return (

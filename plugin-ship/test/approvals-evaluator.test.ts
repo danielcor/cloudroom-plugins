@@ -1260,6 +1260,12 @@ describe("approvals/evaluator: dev auto-merge guard", () => {
     expect(await evaluateDevAutoMergeGuard(guardInput({ pr, decision, checkRuns: greenChecks() }))).toBe(false);
   });
 
+  it("rejects collision labels that exceed the fingerprint budget after lowercasing", async () => {
+    const pr = makePr({ collisionLabels: ["İ".repeat(32_769)] });
+    await expect(evaluateApprovalsPolicy(makeEvalInput({ pr })))
+      .rejects.toThrow(/Facts fingerprint string exceeds size budget/u);
+  });
+
   it("bounds metadata before classifier work and guard authentication", async () => {
     await expect(
       evaluateApprovalsPolicy(makeEvalInput({ pr: makePr({ title: "x".repeat(64 * 1024 + 1) }) })),
