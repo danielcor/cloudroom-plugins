@@ -11,7 +11,9 @@ import { buildClassifierPromptDetails } from "../src/approvals/classifier-protoc
 import type { ClassifierExecutor } from "../src/approvals/classifiers.js";
 import {
   evaluateApprovalsPolicy,
+  evaluateDevAutoMergeGuard,
   type EvaluateApprovalsPolicyInput,
+  type DevAutoMergeGuardInput,
 } from "../src/approvals/evaluator.js";
 import { buildApprovalFacts, type ApprovalPrInfo } from "../src/approvals/facts.js";
 import {
@@ -1140,5 +1142,146 @@ rules:
     ]);
     expect(decisions.map((decision) => decision.classifierCallCount)).toEqual([1, 1]);
     expect(getClassifierBudgetSnapshot(budget).used).toBe(2);
+  });
+});
+
+describe("approvals/evaluator: dev auto-merge guard", () => {
+  function guardInput(input: Omit<Partial<DevAutoMergeGuardInput>, "loadCheckRuns"> & Pick<DevAutoMergeGuardInput, "pr" | "decision"> & { checkRuns: readonly GateCheckRun[] }): DevAutoMergeGuardInput {
+    const { checkRuns, ...rest } = input;
+    return {
+      repo: "acme/repo",
+      baseSha: BASE_SHA,
+      policySha: input.decision.policySha,
+      mode: "enforce",
+      ...rest,
+      loadCheckRuns: async ({ repo, headSha }) => {
+        if (repo !== "acme/repo" || headSha !== input.pr.headSha) throw new Error("wrong check scope");
+        return checkRuns;
+      },
+    };
+  }
+
+  it("allows a clean zero-seat approval only with fresh matching HEAD checks", async () => {
+    const pr = makePr();
+    const decision = await evaluateApprovalsPolicy(makeEvalInput({ pr }));
+    expect(await evaluateDevAutoMergeGuard(guardInput({
+      pr,
+      decision,
+      checkRuns: greenChecks(),
+    }))).toBe(true);
+    expect(await evaluateDevAutoMergeGuard(guardInput({
+      pr,
+      decision,
+      checkRuns: [{ status: "completed", conclusion: "failure" }],
+    }))).toBe(false);
+    expect(await evaluateDevAutoMergeGuard(guardInput({
+      pr,
+      decision,
+      checkRuns: [{ status: "in_progress", conclusion: null }],
+    }))).toBe(false);
+    expect(await evaluateDevAutoMergeGuard(guardInput({
+      pr: makePr({ headSha: "c".repeat(40) }),
+      decision,
+      checkRuns: greenChecks(),
+    }))).toBe(false);
+    expect(await evaluateDevAutoMergeGuard(guardInput({
+      pr,
+      decision: { ...decision },
+      checkRuns: greenChecks(),
+    }))).toBe(false);
+
+    const receipt = makeGateReceipt();
+    const withReceipt = await evaluateApprovalsPolicy(makeEvalInput({ pr, sandboxGateReceipt: receipt }));
+    expect(withReceipt.verdict).toBe("approve");
+    const reorderedReceipt = Object.fromEntries(Object.entries(receipt).reverse()) as typeof receipt;
+    expect(await evaluateDevAutoMergeGuard(guardInput({
+      pr, decision: withReceipt, checkRuns: greenChecks(), sandboxGateReceipt: reorderedReceipt,
+    }))).toBe(true);
+  });
+
+  it("requires dev, enforce mode, current policy/base, and green fresh CI", async () => {
+    const pr = makePr();
+    const decision = await evaluateApprovalsPolicy(makeEvalInput({ pr }));
+    const nonDevPr = makePr({ baseBranch: "main" });
+    const nonDevDecision = await evaluateApprovalsPolicy(makeEvalInput({ pr: nonDevPr }));
+    expect(await evaluateDevAutoMergeGuard(guardInput({
+      pr: nonDevPr, decision: nonDevDecision, checkRuns: greenChecks(),
+    }))).toBe(false);
+    expect(await evaluateDevAutoMergeGuard(guardInput({
+      pr, decision, checkRuns: greenChecks(), repo: "acme/other",
+    }))).toBe(false);
+
+    const observeDecision = await evaluateApprovalsPolicy(makeEvalInput({
+      pr,
+      policyRaw: "version: 1\nmode: observe\ndefault_action: approve\nrules: []\n",
+      classifiers: new Map(),
+    }));
+    expect(await evaluateDevAutoMergeGuard(guardInput({
+      pr, decision: observeDecision, checkRuns: greenChecks(),
+    }))).toBe(false);
+    expect(await evaluateDevAutoMergeGuard(guardInput({
+      pr, decision, checkRuns: greenChecks(), baseSha: "c".repeat(40),
+    }))).toBe(false);
+    expect(await evaluateDevAutoMergeGuard(guardInput({
+      pr, decision, checkRuns: greenChecks(), policySha: "d".repeat(64),
+    }))).toBe(false);
+
+    const ciIndependent = await evaluateApprovalsPolicy(makeEvalInput({
+      pr,
+      checkRuns: [{ status: "completed", conclusion: "failure" }],
+      policyRaw: "version: 1\nmode: enforce\ndefault_action: approve\nrules: []\n",
+      classifiers: new Map(),
+    }));
+    expect(ciIndependent.verdict).toBe("approve");
+    expect(ciIndependent.requiredSeats).toBe(0);
+    expect(await evaluateDevAutoMergeGuard(guardInput({
+      pr, decision: ciIndependent, checkRuns: [{ status: "completed", conclusion: "failure" }],
+    }))).toBe(false);
+  });
+
+  it("snapshots bootstrap state before loading fresh checks", async () => {
+    const pr = makePr();
+    const decision = await evaluateApprovalsPolicy(makeEvalInput({ pr, hasCloudroomBootstrap: true }));
+    const input = {
+      ...guardInput({ pr, decision, checkRuns: greenChecks(), hasCloudroomBootstrap: false }),
+    };
+    const pending = evaluateDevAutoMergeGuard(input);
+    input.hasCloudroomBootstrap = true;
+    expect(await pending).toBe(false);
+    expect(await evaluateDevAutoMergeGuard(input)).toBe(true);
+  });
+
+  it("rejects nonzero-seat approvals", async () => {
+    const policyRaw = DEFAULT_POLICY_YML.replace("seats: 0", "seats: 1");
+    const pr = makePr();
+    const decision = await evaluateApprovalsPolicy(makeEvalInput({ policyRaw, pr }));
+    expect(decision.verdict).toBe("approve");
+    expect(decision.requiredSeats).toBe(1);
+    expect(await evaluateDevAutoMergeGuard(guardInput({ pr, decision, checkRuns: greenChecks() }))).toBe(false);
+  });
+
+  it("rejects collision labels that exceed the fingerprint budget after lowercasing", async () => {
+    const pr = makePr({ collisionLabels: ["İ".repeat(32_769)] });
+    await expect(evaluateApprovalsPolicy(makeEvalInput({ pr })))
+      .rejects.toThrow(/Facts fingerprint string exceeds size budget/u);
+  });
+
+  it("bounds metadata before classifier work and guard authentication", async () => {
+    await expect(
+      evaluateApprovalsPolicy(makeEvalInput({ pr: makePr({ title: "x".repeat(64 * 1024 + 1) }) })),
+    ).rejects.toThrow(/string exceeds size budget/u);
+    await expect(
+      evaluateApprovalsPolicy(makeEvalInput({
+        pr: makePr({
+          changedFiles: Array.from({ length: 5_000 }, (_, index) => ({
+            path: `docs/${"x".repeat(1_000)}-${index}.md`,
+            additions: 0,
+            deletions: 0,
+          })),
+        }),
+        policyRaw: "version: 1\ndefault_action: comment\nrules: []\n",
+        classifiers: new Map(),
+      })),
+    ).rejects.toThrow(/aggregate string size exceeds budget/u);
   });
 });

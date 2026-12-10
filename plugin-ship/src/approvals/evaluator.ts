@@ -3,11 +3,12 @@
  *
  * Trust boundary (Option A, matching `classifiers.ts` and `approval-runs.ts`):
  * - Trusted in-process boundary: Node/V8 runtime globals and host-supplied adapters
- *   (`loadFiles`, `executor`, `store`, `nowMs`, `signal`).
+ *   (`loadFiles`, `loadCheckRuns`, `executor`, `store`, `nowMs`, `signal`).
  * - Untrusted external data boundary (strictly validated & fail-closed): policy YAML/objects,
  *   classifier definitions, PR metadata/changedFiles/checkRuns/diffs/gate receipts, and
- *   auto-merge guard inputs (`pr`, `facts`, `decision`, `latestReviewRun`).
+ *   auto-merge guard inputs.
  */
+import { createHash } from "node:crypto";
 import { types } from "node:util";
 import type { GateCheckRun, ParsedGateReceipt } from "../gates/container-gates.js";
 import { parseRepoSlug } from "../github/repo-slug.js";
@@ -161,6 +162,35 @@ export interface EvaluateApprovalsPolicyInput {
   readonly hasCloudroomBootstrap?: boolean;
   readonly signal?: AbortSignal;
   readonly nowMs?: () => number;
+}
+
+const AUTHENTICATED_DECISIONS = new WeakMap<ApprovalDecision, { fingerprint: string; mode: string }>();
+
+function computeFactsFingerprint(
+  facts: ApprovalFacts,
+  receipt: ParsedGateReceipt | null,
+): string {
+  return createHash("sha256").update(JSON.stringify({ ...facts, sandboxGateReceipt: receipt })).digest("hex");
+}
+
+function assertFactsFingerprintBudget(facts: ApprovalFacts): void {
+  // Normalization can expand strings and repeat paths across fact fields.
+  let aggregateLength = 0;
+  for (const values of [
+    [facts.baseBranch, facts.authorLogin, facts.authorAssociation, facts.gateSource],
+    facts.changedPaths,
+    facts.labels,
+    facts.collisionLabels,
+    facts.touchedNeverEditPaths,
+  ]) {
+    for (const value of values) {
+      if (value.length > 64 * 1024) throw new Error("Facts fingerprint string exceeds size budget.");
+      aggregateLength += value.length;
+      if (aggregateLength > 4 * 1024 * 1024) {
+        throw new Error("Facts fingerprint aggregate string size exceeds budget.");
+      }
+    }
+  }
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -379,6 +409,14 @@ function snapshotPrInfo(raw: unknown): {
   readonly headShaLower: string;
 } {
   const obj = assertCleanObject(raw, "pr", 24);
+  let metadataLength = 0;
+  const countMetadata = (value: string): void => {
+    if (value.length > 64 * 1024) throw new Error("Facts fingerprint string exceeds size budget.");
+    metadataLength += value.length;
+    if (metadataLength > 4 * 1024 * 1024) {
+      throw new Error("Facts fingerprint aggregate string size exceeds budget.");
+    }
+  };
   if (typeof obj.number !== "number" || !Number.isSafeInteger(obj.number) || obj.number <= 0) {
     throw new Error("pr.number must be a positive safe integer.");
   }
@@ -397,11 +435,15 @@ function snapshotPrInfo(raw: unknown): {
     throw new Error("pr metadata is invalid.");
   }
 
+  for (const value of [obj.title, obj.headBranch, obj.baseBranch, obj.authorLogin, obj.authorAssociation]) {
+    countMetadata(value);
+  }
   const headShaLower = obj.headSha.toLowerCase();
   const labels = snapshotDenseArray(
     obj.labels,
     (item, idx) => {
       if (typeof item !== "string") throw new Error(`pr.labels[${idx}] must be a string.`);
+      countMetadata(item);
       return item;
     },
     "pr.labels",
@@ -414,6 +456,7 @@ function snapshotPrInfo(raw: unknown): {
           obj.collisionLabels,
           (item, idx) => {
             if (typeof item !== "string") throw new Error(`pr.collisionLabels[${idx}] must be a string.`);
+            countMetadata(item);
             return item;
           },
           "pr.collisionLabels",
@@ -457,6 +500,8 @@ function snapshotPrInfo(raw: unknown): {
         additions: f.additions === 0 ? 0 : f.additions,
         deletions: f.deletions === 0 ? 0 : f.deletions,
       });
+      countMetadata(f.path);
+      if (typeof f.previousPath === "string") countMetadata(f.previousPath);
       promptFilesOut[idx] = normalizedFile;
       return normalizedFile;
     },
@@ -758,6 +803,7 @@ function publicApprovalFacts(
       unsafeCollisionLabels.has(label) ? "[redacted]" : redactFactValue(label),
     ),
     touchedNeverEditPaths: redactFactMetadata(facts.touchedNeverEditPaths),
+    sandboxGateReceipt: snapshotOptionalGateReceipt(facts.sandboxGateReceipt),
   };
 }
 
@@ -937,6 +983,7 @@ export async function evaluateApprovalsPolicy(
   ) {
     throw new Error("Invalid changed file path.");
   }
+  assertFactsFingerprintBudget(facts);
   const validatedFactReceipt = snapshotOptionalGateReceipt(facts.sandboxGateReceipt);
   const deterministicEvaluations = new Array<{
     readonly rule: ApprovalsPolicy["rules"][number];
@@ -1194,5 +1241,77 @@ export async function evaluateApprovalsPolicy(
     facts: publicApprovalFacts(facts, prSnapshot.labels, prSnapshot.collisionLabels ?? []),
   });
 
+  AUTHENTICATED_DECISIONS.set(decision, {
+    fingerprint: computeFactsFingerprint(facts, validatedFactReceipt),
+    mode: policy.mode,
+  });
   return decision;
+}
+
+export interface DevAutoMergeGuardInput {
+  readonly repo: string;
+  readonly baseSha: string;
+  readonly policySha: string;
+  readonly mode: "enforce" | "observe";
+  readonly pr: ApprovalPrInfo;
+  readonly decision: ApprovalDecision;
+  readonly loadCheckRuns: (identity: { readonly repo: string; readonly headSha: string }) => Promise<readonly GateCheckRun[]>;
+  readonly sandboxGateReceipt?: ParsedGateReceipt | null;
+  readonly hasCloudroomBootstrap?: boolean;
+}
+
+export async function evaluateDevAutoMergeGuard(input: DevAutoMergeGuardInput): Promise<boolean> {
+  try {
+    if (!isPlainRecord(input)) return false;
+    assertCleanObject(input, "auto-merge guard input", 16);
+    const { decision } = input;
+    const authenticated = AUTHENTICATED_DECISIONS.get(decision);
+    if (authenticated === undefined || authenticated.mode !== "enforce") return false;
+    if (
+      input.mode !== "enforce" ||
+      decision.verdict !== "approve" ||
+      decision.failClosedTriggered ||
+      decision.requiredSeats !== 0
+    ) return false;
+
+    const parsedRepo = typeof input.repo === "string" ? parseRepoSlug(input.repo) : null;
+    if (
+      typeof input.baseSha !== "string" ||
+      !GIT_OR_SHA256_OID_RE.test(input.baseSha) ||
+      typeof input.policySha !== "string" ||
+      !/^[0-9a-f]{64}$/u.test(input.policySha) ||
+      parsedRepo === null ||
+      parsedRepo.slug.toLowerCase() !== decision.repo.toLowerCase() ||
+      input.baseSha.toLowerCase() !== decision.baseSha.toLowerCase() ||
+      input.policySha.toLowerCase() !== decision.policySha.toLowerCase()
+    ) return false;
+    const repoSlug = parsedRepo.slug;
+    const baseShaLower = input.baseSha.toLowerCase();
+    const { prSnapshot, headShaLower } = snapshotPrInfo(input.pr);
+    if (prSnapshot.baseBranch !== "dev") return false;
+    const receiptSnapshot = snapshotOptionalGateReceipt(input.sandboxGateReceipt ?? null);
+    const hasCloudroomBootstrap = input.hasCloudroomBootstrap === true;
+    const freshCheckRuns = snapshotCheckRuns(await input.loadCheckRuns({ repo: repoSlug, headSha: headShaLower }));
+    const freshFacts = buildApprovalFacts(prSnapshot, freshCheckRuns, {
+      repo: repoSlug,
+      sandboxGateReceipt: receiptSnapshot,
+      hasCloudroomBootstrap,
+    });
+    if (!freshFacts.gateSatisfied) return false;
+    assertFactsFingerprintBudget(freshFacts);
+    const canonicalReceipt = snapshotOptionalGateReceipt(freshFacts.sandboxGateReceipt);
+    if (authenticated.fingerprint !== computeFactsFingerprint(freshFacts, canonicalReceipt)) return false;
+    return (
+      decision.prNumber === prSnapshot.number &&
+      decision.headSha === headShaLower &&
+      decision.comparisonKey === computeClassifierComparisonKey({
+        repo: repoSlug,
+        pr: prSnapshot,
+        baseSha: baseShaLower,
+        maxDiffBytes: decision.maxDiffBytes,
+      })
+    );
+  } catch {
+    return false;
+  }
 }
