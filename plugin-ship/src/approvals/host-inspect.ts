@@ -80,6 +80,7 @@ export async function fetchPrCheckRunsAt(
   }
 
   let expectedTotal: number | null = null;
+  const seenIds = new Set<number>();
   const runs: Array<{ name?: string; status: string; conclusion: string | null }> = [];
   for (const page of pages) {
     if (typeof page !== "object" || page === null || Array.isArray(page)) {
@@ -92,9 +93,26 @@ export async function fetchPrCheckRunsAt(
     if (!Array.isArray(pageRec.check_runs)) {
       throw new Error("Unexpected GitHub check-runs page: missing check_runs array.");
     }
-    expectedTotal = Math.max(expectedTotal ?? 0, pageRec.total_count);
+    if (expectedTotal !== null && pageRec.total_count !== expectedTotal) {
+      throw new Error(
+        `Inconsistent GitHub check-runs total_count across pages (${expectedTotal} vs ${pageRec.total_count}); aborting fail-closed.`,
+      );
+    }
+    expectedTotal = pageRec.total_count;
     for (const item of pageRec.check_runs) {
-      const rec = (typeof item === "object" && item !== null ? item : {}) as Record<string, unknown>;
+      if (typeof item !== "object" || item === null || Array.isArray(item)) {
+        throw new Error("Malformed check-run entry in GitHub check-runs response.");
+      }
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.id !== "number" || !Number.isInteger(rec.id) || rec.id <= 0) {
+        throw new Error("GitHub check-run entry is missing a valid positive integer id.");
+      }
+      if (seenIds.has(rec.id)) {
+        throw new Error(
+          `Duplicate GitHub check-run id ${rec.id} across paginated response; aborting fail-closed.`,
+        );
+      }
+      seenIds.add(rec.id);
       runs.push({
         ...(typeof rec.name === "string" ? { name: rec.name } : {}),
         status: typeof rec.status === "string" ? rec.status : "unknown",
@@ -103,9 +121,9 @@ export async function fetchPrCheckRunsAt(
     }
   }
 
-  if (expectedTotal !== null && runs.length < expectedTotal) {
+  if (expectedTotal !== null && runs.length !== expectedTotal) {
     throw new Error(
-      `Incomplete GitHub check-runs response for ${input.repo}@${input.headSha}: received ${runs.length} of ${expectedTotal}.`,
+      `Incomplete GitHub check-runs response for ${input.repo}@${input.headSha}: received ${runs.length} distinct runs of ${expectedTotal}.`,
     );
   }
 
@@ -321,6 +339,9 @@ export async function inspectApprovalsContextAt(
       if (rec.previous_filename !== undefined && typeof rec.previous_filename !== "string") {
         throw new Error(`PR #${input.prNumber} file "${rec.filename}" has invalid previous_filename.`);
       }
+      if (rec.status === "renamed" && (typeof rec.previous_filename !== "string" || rec.previous_filename.length === 0)) {
+        throw new Error(`PR #${input.prNumber} renamed file "${rec.filename}" is missing previous_filename.`);
+      }
       const previousPath =
         typeof rec.previous_filename === "string" && rec.previous_filename.length > 0
           ? rec.previous_filename
@@ -342,7 +363,7 @@ export async function inspectApprovalsContextAt(
 
   const checkRuns = await fetchPrCheckRunsAt({ root: input.root, repo: repoSlug, headSha }, deps);
 
-  // Re-verify PR head SHA, base SHA, and base branch did not mutate during evidence collection.
+  // Re-verify PR head SHA, base SHA, base branch, draft state, and labels did not mutate during collection.
   const prAfter = await fetchPrMetadata(input.root, repoSlug, input.prNumber, ghExec);
   const headAfter = typeof (prAfter.head as Record<string, unknown> | undefined)?.sha === "string"
     ? ((prAfter.head as Record<string, unknown>).sha as string).toLowerCase()
@@ -350,9 +371,27 @@ export async function inspectApprovalsContextAt(
   const baseAfterObj = (prAfter.base ?? {}) as Record<string, unknown>;
   const baseShaAfter = typeof baseAfterObj.sha === "string" ? baseAfterObj.sha.toLowerCase() : "";
   const baseAfter = typeof baseAfterObj.ref === "string" ? baseAfterObj.ref : "";
-  if (headAfter !== headSha || baseShaAfter !== prBaseSha || baseAfter !== baseBranch) {
+  const draftAfter = Boolean(prAfter.draft);
+  const labelsAfterRaw = Array.isArray(prAfter.labels) ? prAfter.labels : [];
+  const labelsAfter = labelsAfterRaw
+    .map((l) => (typeof l === "object" && l !== null && typeof (l as Record<string, unknown>).name === "string"
+      ? (l as Record<string, unknown>).name as string
+      : null))
+    .filter((x): x is string => x !== null);
+  const sortedBefore = [...labels].sort();
+  const sortedAfter = [...labelsAfter].sort();
+  const labelsUnchanged =
+    sortedBefore.length === sortedAfter.length &&
+    sortedBefore.every((label, i) => label === sortedAfter[i]);
+  if (
+    headAfter !== headSha ||
+    baseShaAfter !== prBaseSha ||
+    baseAfter !== baseBranch ||
+    draftAfter !== isDraft ||
+    !labelsUnchanged
+  ) {
     throw new Error(
-      `PR #${input.prNumber} mutated during evidence collection (head SHA, base SHA, or base branch changed); aborting fail-closed.`,
+      `PR #${input.prNumber} mutated during evidence collection (head SHA, base SHA, base branch, draft state, or labels changed); aborting fail-closed.`,
     );
   }
 

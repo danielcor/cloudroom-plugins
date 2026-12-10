@@ -280,8 +280,8 @@ describe("fetchPrCheckRunsAt", () => {
     const ghExec = vi.fn(async () => ({
       code: 0,
       stdout: JSON.stringify([
-        { total_count: 2, check_runs: [{ name: "lint", status: "completed", conclusion: "success" }] },
-        { total_count: 2, check_runs: [{ name: "test", status: "completed", conclusion: "failure" }] },
+        { total_count: 2, check_runs: [{ id: 101, name: "lint", status: "completed", conclusion: "success" }] },
+        { total_count: 2, check_runs: [{ id: 102, name: "test", status: "completed", conclusion: "failure" }] },
       ]),
       stderr: "",
     }));
@@ -301,7 +301,7 @@ describe("fetchPrCheckRunsAt", () => {
     const ghExec = vi.fn(async () => ({
       code: 0,
       stdout: JSON.stringify([
-        { total_count: 3, check_runs: [{ name: "lint", status: "completed", conclusion: "success" }] },
+        { total_count: 3, check_runs: [{ id: 101, name: "lint", status: "completed", conclusion: "success" }] },
       ]),
       stderr: "",
     }));
@@ -309,6 +309,21 @@ describe("fetchPrCheckRunsAt", () => {
     await expect(
       fetchPrCheckRunsAt({ root: "/repo", repo: "owner/repo", headSha: HEAD_SHA }, { ghExec }),
     ).rejects.toThrow(/Incomplete GitHub check-runs/u);
+  });
+
+  it("rejects duplicate check-run IDs across pages even when row count equals total_count", async () => {
+    const ghExec = vi.fn(async () => ({
+      code: 0,
+      stdout: JSON.stringify([
+        { total_count: 2, check_runs: [{ id: 101, name: "lint", status: "completed", conclusion: "success" }] },
+        { total_count: 2, check_runs: [{ id: 101, name: "lint", status: "completed", conclusion: "success" }] },
+      ]),
+      stderr: "",
+    }));
+
+    await expect(
+      fetchPrCheckRunsAt({ root: "/repo", repo: "owner/repo", headSha: HEAD_SHA }, { ghExec }),
+    ).rejects.toThrow(/Duplicate GitHub check-run id/u);
   });
 });
 
@@ -380,5 +395,160 @@ describe("inspectApprovalsContextAt", () => {
         { gitExec, ghExec },
       ),
     ).rejects.toThrow(/Refused symlink/u);
+  });
+
+  it("rejects renamed file entries with missing previous_filename", async () => {
+    const gitExec = vi.fn(async (_cwd: string, args: readonly string[]) => {
+      if (args[0] === "remote" && args[1] === "get-url") {
+        return { code: 0, stdout: "https://github.com/owner/repo.git\n", stderr: "" };
+      }
+      if (args[0] === "fetch") return { code: 0, stdout: "", stderr: "" };
+      if (args[0] === "cat-file" && args[1] === "-t") return { code: 0, stdout: "commit\n", stderr: "" };
+      if (args[0] === "ls-tree") {
+        return { code: 0, stdout: `100644 blob ${BASE_SHA}\t.claude/approvals.yml\0`, stderr: "" };
+      }
+      if (args[0] === "cat-file" && args[1] === "blob") {
+        return { code: 0, stdout: SAMPLE_POLICY, stderr: "" };
+      }
+      return { code: 1, stdout: "", stderr: `unexpected git ${args.join(" ")}` };
+    });
+    const ghExec = vi.fn(async (_cwd: string, args: readonly string[]) => {
+      if (args[0] === "api" && args.includes("graphql")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            data: {
+              viewer: { login: "alice" },
+              repository: {
+                nameWithOwner: "owner/repo",
+                isPrivate: true,
+                isFork: false,
+                viewerPermission: "ADMIN",
+                defaultBranchRef: { name: "main" },
+                parent: null,
+              },
+            },
+          }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "api" && args.includes("repos/owner/repo/git/ref/heads/main")) {
+        return { code: 0, stdout: JSON.stringify({ object: { sha: BASE_SHA } }), stderr: "" };
+      }
+      if (args[0] === "api" && args.includes("repos/owner/repo/pulls/42")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            title: "Rename",
+            draft: false,
+            changed_files: 1,
+            author_association: "COLLABORATOR",
+            user: { login: "alice" },
+            head: { ref: "feat", sha: HEAD_SHA },
+            base: { ref: "dev", sha: BASE_SHA },
+            labels: [],
+          }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "api" && args.some((a) => a.includes("pulls/42/files"))) {
+        return {
+          code: 0,
+          stdout: JSON.stringify([[{ filename: "docs/ci.yml", status: "renamed", additions: 1, deletions: 1 }]]),
+          stderr: "",
+        };
+      }
+      return { code: 1, stdout: "", stderr: `unexpected gh ${args.join(" ")}` };
+    });
+
+    await expect(
+      inspectApprovalsContextAt(
+        { root: "/repo", prNumber: 42, repo: "owner/repo" },
+        { gitExec, ghExec },
+      ),
+    ).rejects.toThrow(/missing previous_filename/u);
+  });
+
+  it("aborts fail-closed when PR labels change during evidence collection even if SHAs do not", async () => {
+    const gitExec = vi.fn(async (_cwd: string, args: readonly string[]) => {
+      if (args[0] === "remote" && args[1] === "get-url") {
+        return { code: 0, stdout: "https://github.com/owner/repo.git\n", stderr: "" };
+      }
+      if (args[0] === "fetch") return { code: 0, stdout: "", stderr: "" };
+      if (args[0] === "cat-file" && args[1] === "-t") return { code: 0, stdout: "commit\n", stderr: "" };
+      if (args[0] === "ls-tree") {
+        return { code: 0, stdout: `100644 blob ${BASE_SHA}\t.claude/approvals.yml\0`, stderr: "" };
+      }
+      if (args[0] === "cat-file" && args[1] === "blob") {
+        return { code: 0, stdout: SAMPLE_POLICY, stderr: "" };
+      }
+      return { code: 1, stdout: "", stderr: `unexpected git ${args.join(" ")}` };
+    });
+    let prFetchCount = 0;
+    const ghExec = vi.fn(async (_cwd: string, args: readonly string[]) => {
+      if (args[0] === "api" && args.includes("graphql")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            data: {
+              viewer: { login: "alice" },
+              repository: {
+                nameWithOwner: "owner/repo",
+                isPrivate: true,
+                isFork: false,
+                viewerPermission: "ADMIN",
+                defaultBranchRef: { name: "main" },
+                parent: null,
+              },
+            },
+          }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "api" && args.includes("repos/owner/repo/git/ref/heads/main")) {
+        return { code: 0, stdout: JSON.stringify({ object: { sha: BASE_SHA } }), stderr: "" };
+      }
+      if (args[0] === "api" && args.includes("repos/owner/repo/pulls/42")) {
+        prFetchCount += 1;
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            title: "Docs",
+            draft: false,
+            changed_files: 1,
+            author_association: "COLLABORATOR",
+            user: { login: "alice" },
+            head: { ref: "feat", sha: HEAD_SHA },
+            base: { ref: "dev", sha: BASE_SHA },
+            labels: prFetchCount === 1 ? [{ name: "ready-to-merge" }] : [],
+          }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "api" && args.some((a) => a.includes("pulls/42/files"))) {
+        return {
+          code: 0,
+          stdout: JSON.stringify([[{ filename: "docs/a.md", status: "modified", additions: 1, deletions: 0 }]]),
+          stderr: "",
+        };
+      }
+      if (args[0] === "api" && args.some((a) => a.includes("check-runs"))) {
+        return {
+          code: 0,
+          stdout: JSON.stringify([
+            { total_count: 1, check_runs: [{ id: 1, name: "ci", status: "completed", conclusion: "success" }] },
+          ]),
+          stderr: "",
+        };
+      }
+      return { code: 1, stdout: "", stderr: `unexpected gh ${args.join(" ")}` };
+    });
+
+    await expect(
+      inspectApprovalsContextAt(
+        { root: "/repo", prNumber: 42, repo: "owner/repo" },
+        { gitExec, ghExec },
+      ),
+    ).rejects.toThrow(/mutated during evidence collection/u);
   });
 });
