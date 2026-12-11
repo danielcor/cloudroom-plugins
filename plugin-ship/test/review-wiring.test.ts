@@ -74,8 +74,9 @@ describe("inspectReviewContextAt", () => {
 });
 
 describe("runShipReview", () => {
-  it("supports dry-run without persisting a review run", async () => {
+  it("supports dry-run without persisting a review run and audits baseSha", async () => {
     const store = createMemoryReviewStore();
+    const auditEntries: Array<{ detail?: Record<string, unknown> }> = [];
     const result = await runShipReview(
       {
         hostId: "host_1",
@@ -89,6 +90,10 @@ describe("runShipReview", () => {
         resolveRepoConfig: () => ({ reviewMode: "single" }),
         inspectReviewContext: async () => makeReviewContext(),
         reviewRunStore: store,
+        appendAudit: (entry) => {
+          auditEntries.push(entry);
+          return auditEntries.length;
+        },
       },
     );
 
@@ -96,6 +101,54 @@ describe("runShipReview", () => {
     expect(result.mode).toBe("single");
     expect(result.review).toBeNull();
     expect(result.runRecord).toBeNull();
+    expect(store.listReviewRuns()).toHaveLength(0);
+    expect(auditEntries[0]?.detail?.baseSha).toBe(BASE_SHA);
+  });
+
+  it("aborts without persisting when signal is cancelled during execution", async () => {
+    const store = createMemoryReviewStore();
+    const controller = new AbortController();
+
+    await expect(
+      runShipReview(
+        {
+          hostId: "host_1",
+          root: "/repo",
+          prNumber: 12,
+          mode: "single",
+          dryRun: false,
+          signal: controller.signal,
+        },
+        {
+          defaultReviewMode: "single",
+          inspectReviewContext: async () => makeReviewContext(),
+          seats: [
+            {
+              seatName: "main",
+              routeId: "codex-sol",
+              providerId: "codex",
+              model: "gpt-6.2-sol",
+              family: "openai",
+              reasoningLevel: "high",
+              hostId: "host_1",
+              isCloud: false,
+              source: "dispatch",
+            },
+          ],
+          executor: async () => {
+            controller.abort();
+            return {
+              ok: true,
+              replyText: `HEAD: ${HEAD_SHA}\nCONTEXT: diff-only\nVERDICT: APPROVE\nSCORE: 10/10`,
+              error: null,
+              threadId: "thr_1",
+              environmentId: "env_1",
+            };
+          },
+          reviewRunStore: store,
+        },
+      ),
+    ).rejects.toThrow(/Review cancelled/u);
     expect(store.listReviewRuns()).toHaveLength(0);
   });
 

@@ -1024,6 +1024,7 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
                 ...(options.mode ? { mode: options.mode } : {}),
                 ...(options.round !== undefined ? { round: options.round } : {}),
                 dryRun: options["dry-run"],
+                signal: ctx.signal,
                 nowMs: deps.nowMs,
               },
               {

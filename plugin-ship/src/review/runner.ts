@@ -35,6 +35,7 @@ export interface RunShipReviewInput {
   readonly intent?: string;
   readonly dryRun?: boolean;
   readonly allowCheckout?: boolean;
+  readonly signal?: AbortSignal;
   readonly nowMs?: () => number;
 }
 
@@ -105,6 +106,7 @@ export async function runShipReview(
         repo: ctx.repo,
         prNumber: ctx.prNumber,
         headSha: ctx.headSha,
+        baseSha: ctx.baseSha,
         mode,
         round,
         diffBytes,
@@ -125,6 +127,10 @@ export async function runShipReview(
     };
   }
 
+  if (input.signal?.aborted) {
+    throw new Error("Review cancelled.");
+  }
+
   if (mode === "sol-loop") {
     throw new Error(
       'Review mode "sol-loop" is not yet implemented for direct CLI execution; use "single" or "triad".',
@@ -137,6 +143,14 @@ export async function runShipReview(
       `Review execution is not configured in this CLI (mode "${mode}" requires an active seat executor and route seats). Use --dry-run to inspect PR context.`,
     );
   }
+
+  const baseExecutor = deps.executor;
+  const cancellableExecutor: SingleReviewSeatExecutor & TriadReviewSeatExecutor = async (attemptInput) => {
+    if (input.signal?.aborted) {
+      throw new Error("Review cancelled.");
+    }
+    return baseExecutor(attemptInput);
+  };
 
   const runId = deps.generateRunId ? deps.generateRunId() : `rev_${randomUUID()}`;
   const intent = (input.intent?.trim() || ctx.title.trim() || `PR #${ctx.prNumber}`).slice(0, 500);
@@ -154,8 +168,12 @@ export async function runShipReview(
 
   const review =
     mode === "triad"
-      ? await runTriadReview(commonInput, deps.executor, runSeatWithRetry)
-      : await runSingleReview(commonInput, deps.executor, runSeatWithRetry);
+      ? await runTriadReview(commonInput, cancellableExecutor, runSeatWithRetry)
+      : await runSingleReview(commonInput, cancellableExecutor, runSeatWithRetry);
+
+  if (input.signal?.aborted) {
+    throw new Error("Review cancelled.");
+  }
 
   const runRecord = deps.reviewRunStore.insertReviewRun({
     id: runId,
