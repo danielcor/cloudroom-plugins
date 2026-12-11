@@ -1112,13 +1112,7 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
           async run({ options }) {
             const now = deps.nowMs?.() ?? Date.now();
             if (options.accept) {
-              store.setMeta("steward_terms_accepted_at", String(now), now);
-              store.appendAudit({
-                actor: "cli",
-                action: "steward.terms.accepted",
-                outcome: "ok",
-                ts: now,
-              });
+              store.acceptStewardTerms("cli", now);
             }
             const acceptedAtRaw = store.getMeta("steward_terms_accepted_at");
             const accepted = acceptedAtRaw !== null;
@@ -1139,8 +1133,8 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
           options: {
             repo: { type: "string", description: "GitHub repository slug (owner/repo)." },
             pr: { type: "integer", min: 1, max: 1_000_000_000, description: "Pull request number." },
-            base: { type: "string", description: "Base branch name (default: main)." },
-            head: { type: "string", description: "Head branch name." },
+            base: { type: "string", description: "Expected base branch name (verified against PR)." },
+            head: { type: "string", description: "Expected head branch name (verified against PR)." },
             remote: { type: "string", description: "Git remote name (default: origin)." },
             path: { type: "string", description: "Checkout directory path." },
             host: { type: "string", description: "Cloudroom host id or name." },
@@ -1151,7 +1145,7 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
             throwIfAborted(ctx.signal);
             const now = deps.nowMs?.() ?? Date.now();
             if (options["accept-terms"]) {
-              store.setMeta("steward_terms_accepted_at", String(now), now);
+              store.acceptStewardTerms("cli", now);
             }
             if (store.getMeta("steward_terms_accepted_at") === null) {
               throw new PluginCliError("PR Steward terms must be accepted before starting a watch.", {
@@ -1165,6 +1159,17 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
             if (options.pr === undefined) {
               throw new PluginCliError("Missing required --pr <number>.", { code: "invalid_option" });
             }
+            for (const [flag, val] of [
+              ["--base", options.base],
+              ["--head", options.head],
+              ["--remote", options.remote],
+            ] as const) {
+              if (val !== undefined && (val.trim().length === 0 || /[\x00-\x1F\x7F-\x9F\u2028\u2029]/u.test(val))) {
+                throw new PluginCliError(`Invalid ${flag} value: control characters and blank values are disallowed.`, {
+                  code: "invalid_option",
+                });
+              }
+            }
 
             const existing = store.findActiveWatchByPr(options.repo, options.pr);
             if (existing) {
@@ -1176,6 +1181,36 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
 
             const { hostId, root } = await resolveHostAndRoot(ctx, options.host, options.path);
             throwIfAborted(ctx.signal);
+
+            // Verify checkout remote matches --repo and resolve real PR refs from GitHub.
+            const prCtx = await hostClient.call(
+              "inspectReviewContext",
+              {
+                root,
+                prNumber: options.pr,
+                repo: options.repo,
+                ...(options.remote ? { remote: options.remote.trim() } : {}),
+              },
+              {
+                hostId,
+                ...(ctx.signal ? { signal: ctx.signal } : {}),
+                timeoutMs: HOST_INSPECT_PUBLISH_TIMEOUT_MS,
+              },
+            );
+            throwIfAborted(ctx.signal);
+
+            if (options.base !== undefined && options.base.trim() !== prCtx.baseBranch) {
+              throw new PluginCliError(
+                `PR #${options.pr} base branch is "${prCtx.baseBranch}", which does not match --base "${options.base.trim()}".`,
+                { code: "branch_mismatch" },
+              );
+            }
+            if (options.head !== undefined && options.head.trim() !== prCtx.headBranch) {
+              throw new PluginCliError(
+                `PR #${options.pr} head branch is "${prCtx.headBranch}", which does not match --head "${options.head.trim()}".`,
+                { code: "branch_mismatch" },
+              );
+            }
 
             const pinSnap = await hostClient.call(
               "computePins",
@@ -1195,29 +1230,42 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
             const { status } = await currentDefaults();
             const ttlMs = status.watchMaxDays * 86_400_000;
             const watchId = `watch_${randomUUID()}`;
-            const watch = store.createWatch({
-              id: watchId,
-              projectId: ctx.projectId ?? null,
-              hostId,
-              worktreePath: root,
-              repo: options.repo,
-              prNumber: options.pr,
-              headBranch: options.head?.trim() || `pr-${options.pr}`,
-              headRemote: options.remote?.trim() || "origin",
-              baseBranch: options.base?.trim() || "main",
-              baseRemote: options.remote?.trim() || "origin",
-              pinsJson: JSON.stringify(pinSnap.pins),
-              startedAt: now,
-              expiresAt: now + ttlMs,
-              actor: "cli",
-            });
+            let watch;
+            try {
+              watch = store.createWatch({
+                id: watchId,
+                projectId: ctx.projectId ?? null,
+                hostId,
+                worktreePath: root,
+                repo: prCtx.repo,
+                prNumber: options.pr,
+                headBranch: prCtx.headBranch,
+                headRemote: options.remote?.trim() || "origin",
+                baseBranch: prCtx.baseBranch,
+                baseRemote: options.remote?.trim() || "origin",
+                lastHeadSha: prCtx.headSha,
+                pinsJson: JSON.stringify(pinSnap.pins),
+                startedAt: now,
+                expiresAt: now + ttlMs,
+                actor: "cli",
+              });
+            } catch (err) {
+              const code = (err as { code?: unknown } | null)?.code;
+              if (code === "SQLITE_CONSTRAINT_UNIQUE") {
+                throw new PluginCliError(
+                  `An active watch already exists for ${prCtx.repo}#${options.pr}.`,
+                  { code: "watch_already_exists" },
+                );
+              }
+              throw err;
+            }
 
             if (options.json) {
               return { exitCode: 0, stdout: `${JSON.stringify(watch, null, 2)}\n` };
             }
             return {
               exitCode: 0,
-              stdout: `Started Steward watch ${watch.id} for ${watch.repo}#${watch.prNumber} (${watch.headBranch} -> ${watch.baseBranch})\n`,
+              stdout: `Started Steward watch ${escapePlainTextControlChars(watch.id)} for ${escapePlainTextControlChars(watch.repo)}#${watch.prNumber} (${escapePlainTextControlChars(watch.headBranch)} -> ${escapePlainTextControlChars(watch.baseBranch)})\n`,
             };
           },
         }),
@@ -1240,7 +1288,8 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
               return { exitCode: 0, stdout: "No Steward watches found.\n" };
             }
             const lines = watches.map(
-              (w) => `${w.id}  ${w.repo}#${w.prNumber}  state=${w.state}  ${w.headBranch}->${w.baseBranch}`,
+              (w) =>
+                `${escapePlainTextControlChars(w.id)}  ${escapePlainTextControlChars(w.repo)}#${w.prNumber}  state=${escapePlainTextControlChars(w.state)}  ${escapePlainTextControlChars(w.headBranch)}->${escapePlainTextControlChars(w.baseBranch)}`,
             );
             return { exitCode: 0, stdout: `${lines.join("\n")}\n` };
           },
@@ -1259,7 +1308,10 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
             if (options.json) {
               return { exitCode: 0, stdout: `${JSON.stringify(watch, null, 2)}\n` };
             }
-            return { exitCode: 0, stdout: `Paused watch ${watch.id} (${watch.repo}#${watch.prNumber}).\n` };
+            return {
+              exitCode: 0,
+              stdout: `Paused watch ${escapePlainTextControlChars(watch.id)} (${escapePlainTextControlChars(watch.repo)}#${watch.prNumber}).\n`,
+            };
           },
         }),
         resume: cliCommand({
@@ -1276,7 +1328,10 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
             if (options.json) {
               return { exitCode: 0, stdout: `${JSON.stringify(watch, null, 2)}\n` };
             }
-            return { exitCode: 0, stdout: `Resumed watch ${watch.id} (${watch.repo}#${watch.prNumber}).\n` };
+            return {
+              exitCode: 0,
+              stdout: `Resumed watch ${escapePlainTextControlChars(watch.id)} (${escapePlainTextControlChars(watch.repo)}#${watch.prNumber}).\n`,
+            };
           },
         }),
         stop: cliCommand({
@@ -1295,7 +1350,10 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
             if (options.json) {
               return { exitCode: 0, stdout: `${JSON.stringify(watch, null, 2)}\n` };
             }
-            return { exitCode: 0, stdout: `Stopped watch ${watch.id} (${watch.repo}#${watch.prNumber}).\n` };
+            return {
+              exitCode: 0,
+              stdout: `Stopped watch ${escapePlainTextControlChars(watch.id)} (${escapePlainTextControlChars(watch.repo)}#${watch.prNumber}).\n`,
+            };
           },
         }),
       },

@@ -113,6 +113,7 @@ export const MIGRATIONS: string[] = [
     value TEXT NOT NULL,
     updated_at INTEGER NOT NULL
   )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_watches_active_repo_pr ON watches(LOWER(repo), pr_number) WHERE state NOT IN ('stopped', 'merged', 'closed')`,
 ];
 
 export interface RepoUpsertPatch {
@@ -364,6 +365,23 @@ export class ShipStore {
       .run(key, value, nowMs);
   }
 
+  acceptStewardTerms(actor: string, nowMs: number = Date.now()): { acceptedAt: number; newlyAccepted: boolean } {
+    return this.db.transaction(() => {
+      const existing = this.getMeta("steward_terms_accepted_at");
+      if (existing !== null) {
+        return { acceptedAt: Number(existing), newlyAccepted: false };
+      }
+      this.setMeta("steward_terms_accepted_at", String(nowMs), nowMs);
+      this.appendAudit({
+        actor,
+        action: "steward.terms.accepted",
+        outcome: "ok",
+        ts: nowMs,
+      });
+      return { acceptedAt: nowMs, newlyAccepted: true };
+    })();
+  }
+
   getWatch(id: string): WatchRecord | null {
     const row = this.db.prepare("SELECT * FROM watches WHERE id = ?").get(id) as WatchRow | undefined;
     return row ? toWatchRecord(row) : null;
@@ -463,6 +481,9 @@ export class ShipStore {
     if (existing.state === "stopped" || existing.state === "merged" || existing.state === "closed") {
       throw new Error(`Cannot transition terminal watch "${id}" (state: ${existing.state}) to "${targetState}".`);
     }
+    if (targetState === "watching" && existing.state !== "paused") {
+      throw new Error(`Cannot resume watch "${id}" from state "${existing.state}" (expected "paused").`);
+    }
     const nowMs = opts.nowMs ?? Date.now();
     const stopReason = targetState === "stopped" ? (opts.stopReason ?? "stopped by user") : existing.stopReason;
     const action =
@@ -473,9 +494,19 @@ export class ShipStore {
           : "watch.stopped";
 
     this.db.transaction(() => {
-      this.db
-        .prepare("UPDATE watches SET state = ?, stop_reason = ? WHERE id = ?")
-        .run(targetState, stopReason, id);
+      const result =
+        targetState === "watching"
+          ? this.db
+              .prepare("UPDATE watches SET state = ?, stop_reason = ? WHERE id = ? AND state = 'paused'")
+              .run(targetState, stopReason, id)
+          : this.db
+              .prepare(
+                "UPDATE watches SET state = ?, stop_reason = ? WHERE id = ? AND state NOT IN ('stopped', 'merged', 'closed')",
+              )
+              .run(targetState, stopReason, id);
+      if (result.changes === 0) {
+        throw new Error(`Watch "${id}" state changed concurrently; transition to "${targetState}" aborted.`);
+      }
       this.appendAudit({
         watchId: id,
         actor: opts.actor ?? "ship.steward",

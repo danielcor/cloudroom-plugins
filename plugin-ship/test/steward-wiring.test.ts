@@ -11,11 +11,70 @@ function createMemoryShipStore(): ShipStore {
 }
 
 describe("ShipStore Steward watch lifecycle", () => {
-  it("stores and reads steward_terms_accepted_at metadata", () => {
+  it("accepts terms once atomically with audit entry and does not overwrite timestamp", () => {
     const store = createMemoryShipStore();
     expect(store.getMeta("steward_terms_accepted_at")).toBeNull();
-    store.setMeta("steward_terms_accepted_at", "1700000000000", 1_700_000_000_000);
+    const first = store.acceptStewardTerms("cli", 1_700_000_000_000);
+    expect(first).toEqual({ acceptedAt: 1_700_000_000_000, newlyAccepted: true });
+    const second = store.acceptStewardTerms("cli", 1_700_000_999_000);
+    expect(second).toEqual({ acceptedAt: 1_700_000_000_000, newlyAccepted: false });
     expect(store.getMeta("steward_terms_accepted_at")).toBe("1700000000000");
+    expect(store.listAudit().filter((a) => a.action === "steward.terms.accepted")).toHaveLength(1);
+  });
+
+  it("enforces one active watch per (LOWER(repo), pr_number) via partial unique index", () => {
+    const store = createMemoryShipStore();
+    store.createWatch({
+      id: "watch_a",
+      hostId: "host_1",
+      worktreePath: "/repo",
+      repo: "Owner/Repo",
+      prNumber: 77,
+      headBranch: "feat/a",
+      baseBranch: "main",
+      expiresAt: 1_700_604_800_000,
+    });
+    expect(() =>
+      store.createWatch({
+        id: "watch_b",
+        hostId: "host_1",
+        worktreePath: "/repo",
+        repo: "owner/repo",
+        prNumber: 77,
+        headBranch: "feat/a",
+        baseBranch: "main",
+        expiresAt: 1_700_604_800_000,
+      }),
+    ).toThrow(/UNIQUE constraint failed/u);
+
+    // Stopping watch_a allows creating a new watch for the same PR.
+    store.transitionWatchState("watch_a", "stopped");
+    const replacement = store.createWatch({
+      id: "watch_c",
+      hostId: "host_1",
+      worktreePath: "/repo",
+      repo: "owner/repo",
+      prNumber: 77,
+      headBranch: "feat/a",
+      baseBranch: "main",
+      expiresAt: 1_700_604_800_000,
+    });
+    expect(replacement.id).toBe("watch_c");
+  });
+
+  it("refuses to resume a watch that is not paused", () => {
+    const store = createMemoryShipStore();
+    store.createWatch({
+      id: "watch_busy",
+      hostId: "host_1",
+      worktreePath: "/repo",
+      repo: "owner/repo",
+      prNumber: 88,
+      headBranch: "feat/b",
+      baseBranch: "main",
+      expiresAt: 1_700_604_800_000,
+    });
+    expect(() => store.transitionWatchState("watch_busy", "watching")).toThrow(/expected "paused"/u);
   });
 
   it("creates, finds case-insensitively, pauses, resumes, and stops a watch", () => {
