@@ -108,6 +108,12 @@ export const MIGRATIONS: string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_audit_watch_ts ON audit_log(watch_id, ts DESC)`,
   `ALTER TABLE review_runs ADD COLUMN base_sha TEXT NOT NULL DEFAULT ''`,
+  `CREATE TABLE IF NOT EXISTS ship_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_watches_active_repo_pr ON watches(LOWER(repo), pr_number) WHERE state NOT IN ('stopped', 'merged', 'closed')`,
 ];
 
 export interface RepoUpsertPatch {
@@ -341,6 +347,177 @@ export class ShipStore {
           .all(opts.state, limit) as WatchRow[])
       : (this.db.prepare("SELECT * FROM watches ORDER BY started_at DESC LIMIT ?").all(limit) as WatchRow[]);
     return rows.map(toWatchRecord);
+  }
+
+  getMeta(key: string): string | null {
+    const row = this.db.prepare("SELECT value FROM ship_meta WHERE key = ?").get(key) as
+      | { value: string }
+      | undefined;
+    return row ? row.value : null;
+  }
+
+  setMeta(key: string, value: string, nowMs: number = Date.now()): void {
+    this.db
+      .prepare(
+        `INSERT INTO ship_meta (key, value, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      )
+      .run(key, value, nowMs);
+  }
+
+  acceptStewardTerms(actor: string, nowMs: number = Date.now()): { acceptedAt: number; newlyAccepted: boolean } {
+    return this.db.transaction(() => {
+      const existing = this.getMeta("steward_terms_accepted_at");
+      if (existing !== null) {
+        return { acceptedAt: Number(existing), newlyAccepted: false };
+      }
+      this.setMeta("steward_terms_accepted_at", String(nowMs), nowMs);
+      this.appendAudit({
+        actor,
+        action: "steward.terms.accepted",
+        outcome: "ok",
+        ts: nowMs,
+      });
+      return { acceptedAt: nowMs, newlyAccepted: true };
+    })();
+  }
+
+  getWatch(id: string): WatchRecord | null {
+    const row = this.db.prepare("SELECT * FROM watches WHERE id = ?").get(id) as WatchRow | undefined;
+    return row ? toWatchRecord(row) : null;
+  }
+
+  findActiveWatchByPr(repo: string, prNumber: number): WatchRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM watches
+         WHERE LOWER(repo) = ? AND pr_number = ? AND state NOT IN ('stopped', 'merged', 'closed')
+         ORDER BY started_at DESC
+         LIMIT 1`,
+      )
+      .get(repo.trim().toLowerCase(), prNumber) as WatchRow | undefined;
+    return row ? toWatchRecord(row) : null;
+  }
+
+  createWatch(input: {
+    id: string;
+    projectId?: string | null;
+    hostId: string;
+    worktreePath: string;
+    repo: string;
+    prNumber: number;
+    headBranch: string;
+    headRemote?: string;
+    baseBranch: string;
+    baseRemote?: string;
+    authorLogin?: string;
+    lastHeadSha?: string | null;
+    pinsJson?: string;
+    startedAt?: number;
+    expiresAt: number;
+    actor?: string;
+  }): WatchRecord {
+    const startedAt = input.startedAt ?? Date.now();
+    const normalizedRepo = input.repo.trim().toLowerCase();
+    const headRemote = input.headRemote ?? "origin";
+    const baseRemote = input.baseRemote ?? "origin";
+    const authorLogin = input.authorLogin ?? "";
+    const pinsJson = input.pinsJson ?? "{}";
+
+    this.db.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO watches (
+            id, project_id, host_id, worktree_path, repo, pr_number,
+            head_branch, head_remote, base_branch, base_remote, author_login,
+            state, last_head_sha, started_at, expires_at, pins_json
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'watching', ?, ?, ?, ?)`,
+        )
+        .run(
+          input.id,
+          input.projectId ?? null,
+          input.hostId,
+          input.worktreePath,
+          normalizedRepo,
+          input.prNumber,
+          input.headBranch,
+          headRemote,
+          input.baseBranch,
+          baseRemote,
+          authorLogin,
+          input.lastHeadSha ?? null,
+          startedAt,
+          input.expiresAt,
+          pinsJson,
+        );
+
+      this.appendAudit({
+        watchId: input.id,
+        actor: input.actor ?? "ship.steward",
+        action: "watch.created",
+        outcome: "ok",
+        detail: {
+          repo: normalizedRepo,
+          prNumber: input.prNumber,
+          baseBranch: input.baseBranch,
+          headBranch: input.headBranch,
+        },
+        ts: startedAt,
+      });
+    })();
+
+    return this.getWatch(input.id)!;
+  }
+
+  transitionWatchState(
+    id: string,
+    targetState: "watching" | "paused" | "stopped",
+    opts: { stopReason?: string | null; actor?: string; nowMs?: number } = {},
+  ): WatchRecord {
+    const existing = this.getWatch(id);
+    if (!existing) {
+      throw new Error(`Watch "${id}" not found.`);
+    }
+    if (existing.state === "stopped" || existing.state === "merged" || existing.state === "closed") {
+      throw new Error(`Cannot transition terminal watch "${id}" (state: ${existing.state}) to "${targetState}".`);
+    }
+    if (targetState === "watching" && existing.state !== "paused") {
+      throw new Error(`Cannot resume watch "${id}" from state "${existing.state}" (expected "paused").`);
+    }
+    const nowMs = opts.nowMs ?? Date.now();
+    const stopReason = targetState === "stopped" ? (opts.stopReason ?? "stopped by user") : existing.stopReason;
+    const action =
+      targetState === "paused"
+        ? "watch.paused"
+        : targetState === "watching"
+          ? "watch.resumed"
+          : "watch.stopped";
+
+    this.db.transaction(() => {
+      const result =
+        targetState === "watching"
+          ? this.db
+              .prepare("UPDATE watches SET state = ?, stop_reason = ? WHERE id = ? AND state = 'paused'")
+              .run(targetState, stopReason, id)
+          : this.db
+              .prepare(
+                "UPDATE watches SET state = ?, stop_reason = ? WHERE id = ? AND state NOT IN ('stopped', 'merged', 'closed')",
+              )
+              .run(targetState, stopReason, id);
+      if (result.changes === 0) {
+        throw new Error(`Watch "${id}" state changed concurrently; transition to "${targetState}" aborted.`);
+      }
+      this.appendAudit({
+        watchId: id,
+        actor: opts.actor ?? "ship.steward",
+        action,
+        outcome: "ok",
+        detail: { previousState: existing.state, nextState: targetState, stopReason },
+        ts: nowMs,
+      });
+    })();
+
+    return this.getWatch(id)!;
   }
 
   appendAudit(entry: {

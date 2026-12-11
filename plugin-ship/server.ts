@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { BbPluginApi, PluginCliContext } from "@get-bb/plugin-sdk";
 import { cliCommand, defineCli, PluginCliError } from "@get-bb/plugin-sdk";
 import { z } from "zod";
@@ -499,6 +500,15 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
     listAudit: async (input) => store.listAudit(input),
     listApprovalRuns: async (input) => approvalRunStore.listApprovalRuns(input),
     listReviewRuns: async (input) => reviewRunStore.listReviewRuns(input),
+    getWatch: async (input) => store.getWatch(input.id),
+    pauseWatch: async (input) => store.transitionWatchState(input.id, "paused", { actor: "rpc", nowMs: deps.nowMs?.() }),
+    resumeWatch: async (input) => store.transitionWatchState(input.id, "watching", { actor: "rpc", nowMs: deps.nowMs?.() }),
+    stopWatch: async (input) =>
+      store.transitionWatchState(input.id, "stopped", {
+        stopReason: input.reason,
+        actor: "rpc",
+        nowMs: deps.nowMs?.(),
+      }),
   });
 
   bb.cli.register(
@@ -1091,6 +1101,259 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
                 `${r.id}  ${r.repo}#${r.prNumber}  ${r.headSha.slice(0, 7)}  mode=${r.mode}  r${r.round}  verdict=${r.verdict}`,
             );
             return { exitCode: 0, stdout: `${lines.join("\n")}\n` };
+          },
+        }),
+        terms: cliCommand({
+          summary: "View or accept Cloudroom PR Steward terms.",
+          options: {
+            accept: { type: "boolean", description: "Accept PR Steward terms for this server." },
+            json: { type: "boolean", description: "Print JSON output." },
+          },
+          async run({ options }) {
+            const now = deps.nowMs?.() ?? Date.now();
+            if (options.accept) {
+              store.acceptStewardTerms("cli", now);
+            }
+            const acceptedAtRaw = store.getMeta("steward_terms_accepted_at");
+            const accepted = acceptedAtRaw !== null;
+            const payload = { accepted, acceptedAt: acceptedAtRaw ? Number(acceptedAtRaw) : null };
+            if (options.json) {
+              return { exitCode: 0, stdout: `${JSON.stringify(payload, null, 2)}\n` };
+            }
+            return {
+              exitCode: 0,
+              stdout: accepted
+                ? `Steward terms accepted (at ${new Date(Number(acceptedAtRaw)).toISOString()}).\n`
+                : "Steward terms not yet accepted. Run `room-cli ship terms --accept`.\n",
+            };
+          },
+        }),
+        steward: cliCommand({
+          summary: "Start a persistent PR Steward watch for a GitHub pull request.",
+          options: {
+            repo: { type: "string", description: "GitHub repository slug (owner/repo)." },
+            pr: { type: "integer", min: 1, max: 1_000_000_000, description: "Pull request number." },
+            base: { type: "string", description: "Expected base branch name (verified against PR)." },
+            head: { type: "string", description: "Expected head branch name (verified against PR)." },
+            remote: { type: "string", description: "Git remote name (default: origin)." },
+            path: { type: "string", description: "Checkout directory path." },
+            host: { type: "string", description: "Cloudroom host id or name." },
+            "accept-terms": { type: "boolean", description: "Accept PR Steward terms if not yet accepted." },
+            json: { type: "boolean", description: "Print JSON output." },
+          },
+          async run({ options }, ctx) {
+            throwIfAborted(ctx.signal);
+            const now = deps.nowMs?.() ?? Date.now();
+            if (options["accept-terms"]) {
+              store.acceptStewardTerms("cli", now);
+            }
+            if (store.getMeta("steward_terms_accepted_at") === null) {
+              throw new PluginCliError("PR Steward terms must be accepted before starting a watch.", {
+                code: "terms_not_accepted",
+                hint: "Run `room-cli ship terms --accept` or pass `--accept-terms`.",
+              });
+            }
+            if (!options.repo || !repoSlugSchema.safeParse(options.repo).success) {
+              throw new PluginCliError("Missing or invalid --repo <owner/repo>.", { code: "invalid_option" });
+            }
+            if (options.pr === undefined) {
+              throw new PluginCliError("Missing required --pr <number>.", { code: "invalid_option" });
+            }
+            for (const [flag, val] of [
+              ["--base", options.base],
+              ["--head", options.head],
+              ["--remote", options.remote],
+            ] as const) {
+              if (val !== undefined && (val.trim().length === 0 || /[\x00-\x1F\x7F-\x9F\u2028\u2029]/u.test(val))) {
+                throw new PluginCliError(`Invalid ${flag} value: control characters and blank values are disallowed.`, {
+                  code: "invalid_option",
+                });
+              }
+            }
+
+            const existing = store.findActiveWatchByPr(options.repo, options.pr);
+            if (existing) {
+              throw new PluginCliError(
+                `An active watch (${existing.id}) already exists for ${existing.repo}#${existing.prNumber}.`,
+                { code: "watch_already_exists" },
+              );
+            }
+
+            const { hostId, root } = await resolveHostAndRoot(ctx, options.host, options.path);
+            throwIfAborted(ctx.signal);
+
+            // Verify checkout remote matches --repo and resolve real PR refs from GitHub.
+            const prCtx = await hostClient.call(
+              "inspectReviewContext",
+              {
+                root,
+                prNumber: options.pr,
+                repo: options.repo,
+                ...(options.remote ? { remote: options.remote.trim() } : {}),
+              },
+              {
+                hostId,
+                ...(ctx.signal ? { signal: ctx.signal } : {}),
+                timeoutMs: HOST_INSPECT_PUBLISH_TIMEOUT_MS,
+              },
+            );
+            throwIfAborted(ctx.signal);
+
+            if (options.base !== undefined && options.base.trim() !== prCtx.baseBranch) {
+              throw new PluginCliError(
+                `PR #${options.pr} base branch is "${prCtx.baseBranch}", which does not match --base "${options.base.trim()}".`,
+                { code: "branch_mismatch" },
+              );
+            }
+            if (options.head !== undefined && options.head.trim() !== prCtx.headBranch) {
+              throw new PluginCliError(
+                `PR #${options.pr} head branch is "${prCtx.headBranch}", which does not match --head "${options.head.trim()}".`,
+                { code: "branch_mismatch" },
+              );
+            }
+
+            const pinSnap = await hostClient.call(
+              "computePins",
+              { root },
+              {
+                hostId,
+                ...(ctx.signal ? { signal: ctx.signal } : {}),
+                timeoutMs: HOST_AUX_CHECK_TIMEOUT_MS,
+              },
+            );
+            if (!pinSnap.ok) {
+              throw new PluginCliError(`Failed to snapshot checkout tamper pins: ${pinSnap.error ?? "unknown error"}`, {
+                code: "pins_failed",
+              });
+            }
+
+            const { status } = await currentDefaults();
+            const ttlMs = status.watchMaxDays * 86_400_000;
+            const watchId = `watch_${randomUUID()}`;
+            let watch;
+            try {
+              watch = store.createWatch({
+                id: watchId,
+                projectId: ctx.projectId ?? null,
+                hostId,
+                worktreePath: root,
+                repo: prCtx.repo,
+                prNumber: options.pr,
+                headBranch: prCtx.headBranch,
+                headRemote: options.remote?.trim() || "origin",
+                baseBranch: prCtx.baseBranch,
+                baseRemote: options.remote?.trim() || "origin",
+                lastHeadSha: prCtx.headSha,
+                pinsJson: JSON.stringify(pinSnap.pins),
+                startedAt: now,
+                expiresAt: now + ttlMs,
+                actor: "cli",
+              });
+            } catch (err) {
+              const code = (err as { code?: unknown } | null)?.code;
+              if (code === "SQLITE_CONSTRAINT_UNIQUE") {
+                throw new PluginCliError(
+                  `An active watch already exists for ${prCtx.repo}#${options.pr}.`,
+                  { code: "watch_already_exists" },
+                );
+              }
+              throw err;
+            }
+
+            if (options.json) {
+              return { exitCode: 0, stdout: `${JSON.stringify(watch, null, 2)}\n` };
+            }
+            return {
+              exitCode: 0,
+              stdout: `Started Steward watch ${escapePlainTextControlChars(watch.id)} for ${escapePlainTextControlChars(watch.repo)}#${watch.prNumber} (${escapePlainTextControlChars(watch.headBranch)} -> ${escapePlainTextControlChars(watch.baseBranch)})\n`,
+            };
+          },
+        }),
+        watches: cliCommand({
+          summary: "List PR Steward watches.",
+          options: {
+            state: { type: "string", description: "Filter by watch state (watching, paused, stopped, etc.)." },
+            limit: { type: "integer", min: 1, max: 200, description: "Maximum watches to return (1-200)." },
+            json: { type: "boolean", description: "Print JSON output." },
+          },
+          async run({ options }) {
+            const watches = store.listWatches({
+              ...(options.state ? { state: options.state } : {}),
+              ...(options.limit !== undefined ? { limit: options.limit } : {}),
+            });
+            if (options.json) {
+              return { exitCode: 0, stdout: `${JSON.stringify(watches, null, 2)}\n` };
+            }
+            if (watches.length === 0) {
+              return { exitCode: 0, stdout: "No Steward watches found.\n" };
+            }
+            const lines = watches.map(
+              (w) =>
+                `${escapePlainTextControlChars(w.id)}  ${escapePlainTextControlChars(w.repo)}#${w.prNumber}  state=${escapePlainTextControlChars(w.state)}  ${escapePlainTextControlChars(w.headBranch)}->${escapePlainTextControlChars(w.baseBranch)}`,
+            );
+            return { exitCode: 0, stdout: `${lines.join("\n")}\n` };
+          },
+        }),
+        pause: cliCommand({
+          summary: "Pause an active PR Steward watch.",
+          positionals: [{ name: "watchId", description: "Watch ID.", required: true }],
+          options: {
+            json: { type: "boolean", description: "Print JSON output." },
+          },
+          async run({ positionals, options }) {
+            const watch = store.transitionWatchState(positionals.watchId, "paused", {
+              actor: "cli",
+              nowMs: deps.nowMs?.(),
+            });
+            if (options.json) {
+              return { exitCode: 0, stdout: `${JSON.stringify(watch, null, 2)}\n` };
+            }
+            return {
+              exitCode: 0,
+              stdout: `Paused watch ${escapePlainTextControlChars(watch.id)} (${escapePlainTextControlChars(watch.repo)}#${watch.prNumber}).\n`,
+            };
+          },
+        }),
+        resume: cliCommand({
+          summary: "Resume a paused PR Steward watch.",
+          positionals: [{ name: "watchId", description: "Watch ID.", required: true }],
+          options: {
+            json: { type: "boolean", description: "Print JSON output." },
+          },
+          async run({ positionals, options }) {
+            const watch = store.transitionWatchState(positionals.watchId, "watching", {
+              actor: "cli",
+              nowMs: deps.nowMs?.(),
+            });
+            if (options.json) {
+              return { exitCode: 0, stdout: `${JSON.stringify(watch, null, 2)}\n` };
+            }
+            return {
+              exitCode: 0,
+              stdout: `Resumed watch ${escapePlainTextControlChars(watch.id)} (${escapePlainTextControlChars(watch.repo)}#${watch.prNumber}).\n`,
+            };
+          },
+        }),
+        stop: cliCommand({
+          summary: "Stop a PR Steward watch.",
+          positionals: [{ name: "watchId", description: "Watch ID.", required: true }],
+          options: {
+            reason: { type: "string", description: "Optional stop reason." },
+            json: { type: "boolean", description: "Print JSON output." },
+          },
+          async run({ positionals, options }) {
+            const watch = store.transitionWatchState(positionals.watchId, "stopped", {
+              stopReason: options.reason,
+              actor: "cli",
+              nowMs: deps.nowMs?.(),
+            });
+            if (options.json) {
+              return { exitCode: 0, stdout: `${JSON.stringify(watch, null, 2)}\n` };
+            }
+            return {
+              exitCode: 0,
+              stdout: `Stopped watch ${escapePlainTextControlChars(watch.id)} (${escapePlainTextControlChars(watch.repo)}#${watch.prNumber}).\n`,
+            };
           },
         }),
       },
