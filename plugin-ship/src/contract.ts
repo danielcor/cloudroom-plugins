@@ -281,6 +281,87 @@ export const hostContract = defineRpcContract({
       })
       .strict(),
   },
+  inspectApprovalsContext: {
+    experimental_retryable: true,
+    input: z
+      .object({
+        root: z.string().min(1).max(4096),
+        prNumber: z.number().int().min(1),
+        repo: repoSlugSchema.optional(),
+        remote: z.string().min(1).max(512).optional(),
+      })
+      .strict(),
+    output: z
+      .object({
+        repo: z.string(),
+        defaultBranch: z.string(),
+        baseSha: z.string(),
+        policyRaw: z.string(),
+        classifiers: z.array(
+          z
+            .object({
+              name: z.string(),
+              path: z.string(),
+              sha: gitOidSchema,
+              raw: z.string(),
+            })
+            .strict(),
+        ),
+        pr: z
+          .object({
+            number: z.number().int().min(1),
+            title: z.string(),
+            headBranch: z.string(),
+            headSha: z.string(),
+            baseBranch: z.string(),
+            isDraft: z.boolean(),
+            authorLogin: z.string(),
+            authorAssociation: z.string(),
+            labels: z.array(z.string()),
+            changedFiles: z.array(
+              z
+                .object({
+                  path: z.string(),
+                  previousPath: z.string().optional(),
+                  additions: z.number().int().min(0),
+                  deletions: z.number().int().min(0),
+                })
+                .strict(),
+            ),
+          })
+          .strict(),
+        checkRuns: z.array(
+          z
+            .object({
+              name: z.string().optional(),
+              status: z.string(),
+              conclusion: z.string().nullable(),
+            })
+            .strict(),
+        ),
+        hasCloudroomBootstrap: z.boolean().optional(),
+      })
+      .strict(),
+  },
+  fetchPrCheckRuns: {
+    experimental_retryable: true,
+    input: z
+      .object({
+        root: z.string().min(1).max(4096),
+        repo: repoSlugSchema,
+        headSha: gitOidSchema,
+      })
+      .strict(),
+    output: z.array(
+      z
+        .object({
+          name: z.string().optional(),
+          status: z.string(),
+          conclusion: z.string().nullable(),
+        })
+        .strict(),
+    ),
+  },
 });
 
 export type ShipHostContract = typeof hostContract;
@@ -374,6 +455,22 @@ export const shipStatusSchema = z
 
 export type ShipStatus = z.infer<typeof shipStatusSchema>;
 
+export const approvalRunRecordSchema = z
+  .object({
+    id: z.string(),
+    repo: z.string(),
+    prNumber: z.number().int().min(1),
+    headSha: z.string(),
+    policySha: z.string(),
+    mode: approvalsModeSchema,
+    verdictJson: z.string(),
+    classifierCacheJson: z.string(),
+    statusPosted: z.boolean(),
+    reviewPosted: z.boolean(),
+    createdAt: z.number().int(),
+  })
+  .strict();
+
 export const rpcContract = defineRpcContract({
   status: {
     input: z.object({}).strict(),
@@ -404,6 +501,17 @@ export const rpcContract = defineRpcContract({
       })
       .strict(),
     output: z.array(auditEntrySchema),
+  },
+  listApprovalRuns: {
+    input: z
+      .object({
+        repo: repoSlugSchema.optional(),
+        prNumber: z.number().int().min(1).optional(),
+        headSha: gitOidSchema.optional(),
+        limit: z.number().int().min(1).max(200).optional(),
+      })
+      .strict(),
+    output: z.array(approvalRunRecordSchema),
   },
 });
 
