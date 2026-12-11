@@ -362,6 +362,29 @@ export const hostContract = defineRpcContract({
         .strict(),
     ),
   },
+  inspectReviewContext: {
+    experimental_retryable: true,
+    input: z
+      .object({
+        root: z.string().min(1).max(4096),
+        prNumber: z.number().int().min(1),
+        repo: repoSlugSchema.optional(),
+        remote: z.string().min(1).max(512).optional(),
+      })
+      .strict(),
+    output: z
+      .object({
+        repo: z.string(),
+        prNumber: z.number().int().min(1),
+        title: z.string(),
+        headBranch: z.string(),
+        baseBranch: z.string(),
+        headSha: gitOidSchema,
+        baseSha: gitOidSchema,
+        diffText: z.string(),
+      })
+      .strict(),
+  },
 });
 
 export type ShipHostContract = typeof hostContract;
@@ -471,6 +494,23 @@ export const approvalRunRecordSchema = z
   })
   .strict();
 
+export const reviewRunRecordSchema = z
+  .object({
+    id: z.string(),
+    watchId: z.string().nullable(),
+    repo: z.string(),
+    prNumber: z.number().int().min(1),
+    headSha: z.string(),
+    baseSha: z.string(),
+    mode: reviewModeSchema,
+    round: z.number().int().min(1),
+    seatsJson: z.string(),
+    verdict: z.string(),
+    meanScore: z.number().nullable(),
+    createdAt: z.number().int(),
+  })
+  .strict();
+
 export const rpcContract = defineRpcContract({
   status: {
     input: z.object({}).strict(),
@@ -512,6 +552,17 @@ export const rpcContract = defineRpcContract({
       })
       .strict(),
     output: z.array(approvalRunRecordSchema),
+  },
+  listReviewRuns: {
+    input: z
+      .object({
+        repo: repoSlugSchema.optional(),
+        prNumber: z.number().int().min(1).optional(),
+        headSha: gitOidSchema.optional(),
+        limit: z.number().int().min(1).max(200).optional(),
+      })
+      .strict(),
+    output: z.array(reviewRunRecordSchema),
   },
 });
 

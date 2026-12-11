@@ -14,8 +14,10 @@ import {
 } from "./src/contract.js";
 import { MIGRATIONS, ShipStore, type RepoDefaults } from "./src/db.js";
 import { ApprovalRunStore } from "./src/store/approval-runs.js";
+import { ReviewRunStore } from "./src/store/review-runs.js";
 import { GitHubBotClient } from "./src/github/bot.js";
 import { runApprovalsCheck, type ApprovalsCheckResult } from "./src/approvals/runner.js";
+import { runShipReview, type RunShipReviewDeps, type ShipReviewResult } from "./src/review/runner.js";
 import { runShipPublish, type ShipPublishResult } from "./src/publish/publisher.js";
 import { isNeverEditPath, isSecretFilename } from "./src/safety/never-edit.js";
 import { MAX_OUTBOUND_CHARS } from "./src/safety/outbound-text.js";
@@ -36,6 +38,9 @@ export interface ShipPluginDeps {
   minDwellMs?: number;
   nowMs?: () => number;
   monotonicMs?: () => number;
+  reviewSeats?: RunShipReviewDeps["seats"];
+  reviewFallbackPool?: RunShipReviewDeps["fallbackPool"];
+  reviewExecutor?: RunShipReviewDeps["executor"];
 }
 
 function isAbortError(err: unknown): boolean {
@@ -310,6 +315,7 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
   bb.storage.migrate(db, MIGRATIONS);
   const store = new ShipStore(db);
   const approvalRunStore = new ApprovalRunStore(db);
+  const reviewRunStore = new ReviewRunStore(db);
   const hostClient = bb.hosts.experimental_client({ contract: hostContract });
 
   async function currentDefaults(): Promise<{ status: ShipStatus; repoDefaults: RepoDefaults }> {
@@ -492,6 +498,7 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
     listWatches: async (input) => store.listWatches(input),
     listAudit: async (input) => store.listAudit(input),
     listApprovalRuns: async (input) => approvalRunStore.listApprovalRuns(input),
+    listReviewRuns: async (input) => reviewRunStore.listReviewRuns(input),
   });
 
   bb.cli.register(
@@ -968,6 +975,120 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
             const lines = runs.map(
               (r) =>
                 `${r.id}  ${r.repo}#${r.prNumber}  ${r.headSha.slice(0, 7)}  mode=${r.mode}  status=${r.statusPosted}  review=${r.reviewPosted}`,
+            );
+            return { exitCode: 0, stdout: `${lines.join("\n")}\n` };
+          },
+        }),
+        "review run": cliCommand({
+          summary: "Inspect PR diff and run a Ship review (or --dry-run).",
+          positionals: [{ name: "pr", description: "Pull request number.", required: true }],
+          options: {
+            repo: { type: "string", description: "GitHub repository slug (owner/repo)." },
+            path: { type: "string", description: "Checkout directory path (defaults to cwd or active thread checkout)." },
+            host: { type: "string", description: "Cloudroom host id or name." },
+            remote: { type: "string", description: "Git remote name (default: origin)." },
+            mode: {
+              type: "enum",
+              values: ["triad", "sol-loop", "single"],
+              description: "Review mode override.",
+            },
+            round: { type: "integer", min: 1, max: 10, description: "Review round number (default: 1)." },
+            "dry-run": { type: "boolean", description: "Inspect PR diff and resolve mode without running seats." },
+            json: { type: "boolean", description: "Print JSON output." },
+          },
+          async run({ positionals, options }, ctx) {
+            throwIfAborted(ctx.signal);
+            const prNumber = Number(positionals.pr);
+            if (!Number.isInteger(prNumber) || prNumber < 1) {
+              throw new PluginCliError(`Invalid PR number "${positionals.pr}". Expected a positive integer.`, {
+                code: "invalid_arg",
+              });
+            }
+            if (options.repo !== undefined && !repoSlugSchema.safeParse(options.repo).success) {
+              throw new PluginCliError(`Invalid --repo "${options.repo}". Expected owner/repo.`, {
+                code: "invalid_option",
+              });
+            }
+
+            const { hostId, root } = await resolveHostAndRoot(ctx, options.host, options.path);
+            throwIfAborted(ctx.signal);
+
+            const { status } = await currentDefaults();
+            const result: ShipReviewResult = await runShipReview(
+              {
+                hostId,
+                root,
+                prNumber,
+                ...(options.repo ? { repo: options.repo.trim() } : {}),
+                ...(options.remote ? { remote: options.remote } : {}),
+                ...(options.mode ? { mode: options.mode } : {}),
+                ...(options.round !== undefined ? { round: options.round } : {}),
+                dryRun: options["dry-run"],
+                signal: ctx.signal,
+                nowMs: deps.nowMs,
+              },
+              {
+                resolveRepoConfig: (repo) => store.getRepo(repo),
+                defaultReviewMode: status.defaultReviewMode,
+                inspectReviewContext: (input) =>
+                  hostClient.call("inspectReviewContext", input, {
+                    hostId,
+                    ...(ctx.signal ? { signal: ctx.signal } : {}),
+                    timeoutMs: HOST_INSPECT_PUBLISH_TIMEOUT_MS,
+                  }),
+                ...(deps.reviewSeats ? { seats: deps.reviewSeats } : {}),
+                ...(deps.reviewFallbackPool ? { fallbackPool: deps.reviewFallbackPool } : {}),
+                ...(deps.reviewExecutor !== undefined ? { executor: deps.reviewExecutor } : {}),
+                reviewRunStore,
+                appendAudit: (entry) => store.appendAudit(entry),
+              },
+            );
+
+            const exitCode =
+              result.review && result.review.verdict !== "APPROVE" ? 1 : 0;
+            if (options.json) {
+              return { exitCode, stdout: `${JSON.stringify(result, null, 2)}\n` };
+            }
+            const lines = [
+              `Review for ${escapePlainTextControlChars(result.repo)}#${result.prNumber} (${result.mode}, round ${result.round}${result.dryRun ? ", dry-run" : ""})`,
+              `Head: ${result.headSha.slice(0, 12)} | Base: ${result.baseSha.slice(0, 12)} | Diff: ${result.diffBytes} bytes`,
+              ...(result.review
+                ? [
+                    `Verdict: ${result.review.verdict} | Valid seats: ${result.review.validSeats}/${result.review.targetSeats} | Findings: ${result.findings.length}`,
+                  ]
+                : []),
+            ];
+            return { exitCode, stdout: `${lines.join("\n")}\n` };
+          },
+        }),
+        "review runs": cliCommand({
+          summary: "List recent Ship review runs.",
+          options: {
+            repo: { type: "string", description: "Filter by owner/repo." },
+            pr: { type: "integer", min: 1, max: 1_000_000_000, description: "Filter by PR number." },
+            limit: { type: "integer", min: 1, max: 200, description: "Maximum runs to return (1-200)." },
+            json: { type: "boolean", description: "Print JSON output." },
+          },
+          async run({ options }) {
+            if (options.repo !== undefined && !repoSlugSchema.safeParse(options.repo).success) {
+              throw new PluginCliError(`Invalid --repo "${options.repo}". Expected owner/repo.`, {
+                code: "invalid_option",
+              });
+            }
+            const runs = reviewRunStore.listReviewRuns({
+              ...(options.repo ? { repo: options.repo } : {}),
+              ...(options.pr !== undefined ? { prNumber: options.pr } : {}),
+              ...(options.limit !== undefined ? { limit: options.limit } : {}),
+            });
+            if (options.json) {
+              return { exitCode: 0, stdout: `${JSON.stringify(runs, null, 2)}\n` };
+            }
+            if (runs.length === 0) {
+              return { exitCode: 0, stdout: "No review runs recorded.\n" };
+            }
+            const lines = runs.map(
+              (r) =>
+                `${r.id}  ${r.repo}#${r.prNumber}  ${r.headSha.slice(0, 7)}  mode=${r.mode}  r${r.round}  verdict=${r.verdict}`,
             );
             return { exitCode: 0, stdout: `${lines.join("\n")}\n` };
           },

@@ -308,6 +308,7 @@ describe("ship server plugin", () => {
       "listApprovalRuns",
       "listAudit",
       "listRepos",
+      "listReviewRuns",
       "listWatches",
       "status",
       "upsertRepo",

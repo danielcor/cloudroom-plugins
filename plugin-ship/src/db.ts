@@ -107,6 +107,7 @@ export const MIGRATIONS: string[] = [
     detail_json TEXT NOT NULL DEFAULT '{}'
   )`,
   `CREATE INDEX IF NOT EXISTS idx_audit_watch_ts ON audit_log(watch_id, ts DESC)`,
+  `ALTER TABLE review_runs ADD COLUMN base_sha TEXT NOT NULL DEFAULT ''`,
 ];
 
 export interface RepoUpsertPatch {
