@@ -20,6 +20,8 @@ import { GitHubBotClient } from "./src/github/bot.js";
 import { runApprovalsCheck, type ApprovalsCheckResult } from "./src/approvals/runner.js";
 import { runShipReview, type RunShipReviewDeps, type ShipReviewResult } from "./src/review/runner.js";
 import { runShipPublish, type ShipPublishResult } from "./src/publish/publisher.js";
+import { detectContainerGatePlan } from "./src/gates/container-gates-plan.js";
+import { classifyGitHubWebhookEvent, verifyGitHubWebhookSignature } from "./src/webhook.js";
 import { isNeverEditPath, isSecretFilename } from "./src/safety/never-edit.js";
 import { MAX_OUTBOUND_CHARS } from "./src/safety/outbound-text.js";
 
@@ -289,6 +291,12 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
       description: "Fine-grained PAT for the bot account. Stored in a 0600 file; never exposed to SQLite or UI.",
       secret: true,
     },
+    webhookSecret: {
+      type: "string",
+      label: "GitHub webhook secret",
+      description: "Shared HMAC-SHA256 secret for verifying X-Hub-Signature-256 on /webhook/github.",
+      secret: true,
+    },
     pollIntervalSeconds: {
       type: "number",
       label: "Poller interval (seconds)",
@@ -510,6 +518,46 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
         nowMs: deps.nowMs?.(),
       }),
   });
+
+  const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024;
+  bb.http.route(
+    "POST",
+    "/webhook/github",
+    async (c) => {
+      const s = await settings.get();
+      const secret = typeof s.webhookSecret === "string" ? s.webhookSecret.trim() : "";
+      if (!secret) {
+        return c.json({ ok: false, error: "webhook_not_configured" }, 503);
+      }
+
+      const rawBuf = new Uint8Array(await c.req.arrayBuffer());
+      if (rawBuf.byteLength > MAX_WEBHOOK_BODY_BYTES) {
+        return c.json({ ok: false, error: "payload_too_large" }, 413);
+      }
+
+      const sigHeader = c.req.header("x-hub-signature-256");
+      if (!verifyGitHubWebhookSignature(rawBuf, sigHeader, secret)) {
+        return c.json({ ok: false, error: "invalid_signature" }, 401);
+      }
+
+      const eventHeader = c.req.header("x-github-event") ?? "";
+      const action = classifyGitHubWebhookEvent(eventHeader);
+      store.appendAudit({
+        actor: "webhook.github",
+        action: "webhook.received",
+        outcome: action,
+        detail: {
+          event: eventHeader.slice(0, 64),
+          action,
+          bytes: rawBuf.byteLength,
+        },
+        ts: deps.nowMs?.(),
+      });
+
+      return c.json({ ok: true, action }, 200);
+    },
+    { auth: "none" },
+  );
 
   bb.cli.register(
     defineCli({
@@ -1353,6 +1401,36 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
             return {
               exitCode: 0,
               stdout: `Stopped watch ${escapePlainTextControlChars(watch.id)} (${escapePlainTextControlChars(watch.repo)}#${watch.prNumber}).\n`,
+            };
+          },
+        }),
+        "gates plan": cliCommand({
+          summary: "Compute the deterministic container gate plan for a repository and base branch.",
+          options: {
+            repo: { type: "string", description: "GitHub repository slug (owner/repo)." },
+            base: { type: "string", description: "Target base branch (default: main)." },
+            bootstrap: { type: "boolean", description: "Repo has scripts/ci/bootstrap-cloudroom.sh." },
+            kiri: { type: "boolean", description: "Repo has Kiri merge-guard runner." },
+            json: { type: "boolean", description: "Print JSON output." },
+          },
+          async run({ options }) {
+            if (!options.repo || !repoSlugSchema.safeParse(options.repo).success) {
+              throw new PluginCliError("Missing or invalid --repo <owner/repo>.", { code: "invalid_option" });
+            }
+            const plan = detectContainerGatePlan({
+              repoSlug: options.repo,
+              baseBranch: options.base?.trim() || "main",
+              hasBootstrapCloudroom: Boolean(options.bootstrap),
+              hasMergeEligibilityScript: false,
+              kiriFiles: options.kiri ? ["scripts/ci/kiri-merge-guard.sh"] : [],
+              inCloudSandbox: false,
+            });
+            if (options.json) {
+              return { exitCode: 0, stdout: `${JSON.stringify(plan, null, 2)}\n` };
+            }
+            return {
+              exitCode: 0,
+              stdout: `Gate plan for ${escapePlainTextControlChars(options.repo)} (${escapePlainTextControlChars(options.base?.trim() || "main")}): kind=${plan.repoKind}, bootstrap=${plan.hasBootstrapCloudroom}, kiri=${plan.kiriFiles.length > 0}\n`,
             };
           },
         }),
