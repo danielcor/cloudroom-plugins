@@ -21,6 +21,7 @@ import { runApprovalsCheck, type ApprovalsCheckResult } from "./src/approvals/ru
 import { runShipReview, type RunShipReviewDeps, type ShipReviewResult } from "./src/review/runner.js";
 import { runShipPublish, type ShipPublishResult } from "./src/publish/publisher.js";
 import { detectContainerGatePlan } from "./src/gates/container-gates-plan.js";
+import { runStewardPollSweep } from "./src/steward/poller.js";
 import { classifyGitHubWebhookEvent, verifyGitHubWebhookSignature } from "./src/webhook.js";
 import { isNeverEditPath, isSecretFilename } from "./src/safety/never-edit.js";
 import { MAX_OUTBOUND_CHARS } from "./src/safety/outbound-text.js";
@@ -44,6 +45,7 @@ export interface ShipPluginDeps {
   reviewSeats?: RunShipReviewDeps["seats"];
   reviewFallbackPool?: RunShipReviewDeps["fallbackPool"];
   reviewExecutor?: RunShipReviewDeps["executor"];
+  onPollWatch?: (watch: import("./src/contract.js").WatchRecord) => Promise<void> | void;
 }
 
 function isAbortError(err: unknown): boolean {
@@ -558,6 +560,13 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
     },
     { auth: "none" },
   );
+
+  bb.background.schedule("ship-poller", "*/2 * * * *", async () => {
+    await runStewardPollSweep(store, {
+      nowMs: deps.nowMs,
+      onPollWatch: deps.onPollWatch,
+    });
+  });
 
   bb.cli.register(
     defineCli({

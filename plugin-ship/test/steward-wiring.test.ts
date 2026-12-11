@@ -1,6 +1,7 @@
 import Database from "better-sqlite3";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { MIGRATIONS, ShipStore } from "../src/db.js";
+import { runStewardPollSweep } from "../src/steward/poller.js";
 
 function createMemoryShipStore(): ShipStore {
   const db = new Database(":memory:");
@@ -111,5 +112,44 @@ describe("ShipStore Steward watch lifecycle", () => {
     // Terminal watches cannot be resumed or paused.
     expect(() => store.transitionWatchState("watch_1", "watching")).toThrow(/terminal watch/u);
     expect(() => store.transitionWatchState("watch_1", "paused")).toThrow(/terminal watch/u);
+  });
+
+  it("runStewardPollSweep expires watches past TTL and polls active ones", async () => {
+    const store = createMemoryShipStore();
+    store.createWatch({
+      id: "watch_expired",
+      hostId: "host_1",
+      worktreePath: "/repo",
+      repo: "owner/repo",
+      prNumber: 1,
+      headBranch: "feat/1",
+      baseBranch: "main",
+      startedAt: 1_000,
+      expiresAt: 2_000,
+    });
+    store.createWatch({
+      id: "watch_live",
+      hostId: "host_1",
+      worktreePath: "/repo",
+      repo: "owner/repo",
+      prNumber: 2,
+      headBranch: "feat/2",
+      baseBranch: "main",
+      startedAt: 1_000,
+      expiresAt: 10_000,
+    });
+
+    const onPollWatch = vi.fn();
+    const res = await runStewardPollSweep(store, {
+      nowMs: () => 5_000,
+      onPollWatch,
+    });
+
+    expect(res).toEqual({ checked: 2, expired: 1, errors: 0 });
+    expect(store.getWatch("watch_expired")?.state).toBe("stopped");
+    expect(store.getWatch("watch_expired")?.stopReason).toBe("watch TTL expired");
+    expect(store.getWatch("watch_live")?.state).toBe("watching");
+    expect(onPollWatch).toHaveBeenCalledTimes(1);
+    expect(onPollWatch).toHaveBeenCalledWith(expect.objectContaining({ id: "watch_live" }));
   });
 });
