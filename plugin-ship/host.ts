@@ -33,11 +33,13 @@ import {
   fetchPrCheckRunsAt,
   inspectApprovalsContextAt,
 } from "./src/approvals/host-inspect.js";
+import { inspectReviewContextAt } from "./src/review/host-inspect.js";
 
 export {
   fetchPrCheckRunsAt,
   inspectApprovalsContextAt,
   inspectPublishContextAt,
+  inspectReviewContextAt,
   publishChangesAt,
   recoverPendingPublishAt,
 };
@@ -1023,5 +1025,6 @@ export default experimental_defineHostEntry({
     },
     inspectApprovalsContext: async (input) => inspectApprovalsContextAt(input),
     fetchPrCheckRuns: async (input) => fetchPrCheckRunsAt(input),
+    inspectReviewContext: async (input) => inspectReviewContextAt(input),
   },
 });
