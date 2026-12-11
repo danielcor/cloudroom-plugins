@@ -564,6 +564,27 @@ export const rpcContract = defineRpcContract({
       .strict(),
     output: z.array(reviewRunRecordSchema),
   },
+  getWatch: {
+    input: z.object({ id: z.string().min(1).max(120) }).strict(),
+    output: watchRecordSchema.nullable(),
+  },
+  pauseWatch: {
+    input: z.object({ id: z.string().min(1).max(120) }).strict(),
+    output: watchRecordSchema,
+  },
+  resumeWatch: {
+    input: z.object({ id: z.string().min(1).max(120) }).strict(),
+    output: watchRecordSchema,
+  },
+  stopWatch: {
+    input: z
+      .object({
+        id: z.string().min(1).max(120),
+        reason: z.string().max(500).optional(),
+      })
+      .strict(),
+    output: watchRecordSchema,
+  },
 });
 
 export type ShipRpcContract = typeof rpcContract;

@@ -305,12 +305,16 @@ describe("ship server plugin", () => {
     await shipPlugin(host.bb);
 
     expect([...host.harness.inspection.registrations.rpcMethods].sort()).toEqual([
+      "getWatch",
       "listApprovalRuns",
       "listAudit",
       "listRepos",
       "listReviewRuns",
       "listWatches",
+      "pauseWatch",
+      "resumeWatch",
       "status",
+      "stopWatch",
       "upsertRepo",
     ]);
 
