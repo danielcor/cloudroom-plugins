@@ -75,8 +75,8 @@ export async function fetchPrCheckRunsAt(
     throw new Error(`Failed to fetch check runs for ${input.repo}@${input.headSha}: ${res.stderr.trim()}`);
   }
   const pages = JSON.parse(res.stdout || "[]") as unknown;
-  if (!Array.isArray(pages)) {
-    throw new Error("Unexpected GitHub check-runs response: expected paginated array.");
+  if (!Array.isArray(pages) || pages.length === 0) {
+    throw new Error("Unexpected GitHub check-runs response: expected at least one paginated page.");
   }
 
   let expectedTotal: number | null = null;
@@ -151,6 +151,30 @@ async function fetchPrMetadata(
   return parsed as Record<string, unknown>;
 }
 
+async function resolveDefaultBranchSha(
+  root: string,
+  repoSlug: string,
+  defaultBranch: string,
+  ghExec: (cwd: string, args: readonly string[], stdin?: string) => Promise<ExecResult>,
+): Promise<string> {
+  const branchRefRes = await ghExec(root, [
+    "api",
+    "--hostname=github.com",
+    `repos/${repoSlug}/git/ref/heads/${encodeURIComponent(defaultBranch)}`,
+  ]);
+  if (branchRefRes.code !== 0) {
+    throw new Error(
+      `Failed to resolve default branch "${defaultBranch}" commit on GitHub: ${branchRefRes.stderr.trim()}`,
+    );
+  }
+  const branchRefJson = JSON.parse(branchRefRes.stdout) as { object?: { sha?: unknown } };
+  const sha = typeof branchRefJson?.object?.sha === "string" ? branchRefJson.object.sha.toLowerCase() : "";
+  if (!GIT_OID_RE.test(sha)) {
+    throw new Error(`GitHub returned invalid commit SHA for default branch "${defaultBranch}".`);
+  }
+  return sha;
+}
+
 export async function inspectApprovalsContextAt(
   input: {
     root: string;
@@ -194,21 +218,7 @@ export async function inspectApprovalsContextAt(
 
   // Resolve the canonical default-branch commit SHA directly from GitHub so policy
   // reads are bound to that exact commit rather than a racy FETCH_HEAD.
-  const branchRefRes = await ghExec(input.root, [
-    "api",
-    "--hostname=github.com",
-    `repos/${repoSlug}/git/ref/heads/${encodeURIComponent(defaultBranch)}`,
-  ]);
-  if (branchRefRes.code !== 0) {
-    throw new Error(
-      `Failed to resolve default branch "${defaultBranch}" commit on GitHub: ${branchRefRes.stderr.trim()}`,
-    );
-  }
-  const branchRefJson = JSON.parse(branchRefRes.stdout) as { object?: { sha?: unknown } };
-  const baseSha = typeof branchRefJson?.object?.sha === "string" ? branchRefJson.object.sha.toLowerCase() : "";
-  if (!GIT_OID_RE.test(baseSha)) {
-    throw new Error(`GitHub returned invalid commit SHA for default branch "${defaultBranch}".`);
-  }
+  const baseSha = await resolveDefaultBranchSha(input.root, repoSlug, defaultBranch, ghExec);
 
   const fetchRes = await gitExec(input.root, [
     "fetch",
@@ -363,7 +373,13 @@ export async function inspectApprovalsContextAt(
 
   const checkRuns = await fetchPrCheckRunsAt({ root: input.root, repo: repoSlug, headSha }, deps);
 
-  // Re-verify PR head SHA, base SHA, base branch, draft state, and labels did not mutate during collection.
+  // Re-verify default-branch policy tip and PR metadata did not mutate during collection.
+  const policyTipAfter = await resolveDefaultBranchSha(input.root, repoSlug, defaultBranch, ghExec);
+  if (policyTipAfter !== baseSha) {
+    throw new Error(
+      `Default branch "${defaultBranch}" moved during evidence collection (${baseSha} -> ${policyTipAfter}); aborting fail-closed.`,
+    );
+  }
   const prAfter = await fetchPrMetadata(input.root, repoSlug, input.prNumber, ghExec);
   const headAfter = typeof (prAfter.head as Record<string, unknown> | undefined)?.sha === "string"
     ? ((prAfter.head as Record<string, unknown>).sha as string).toLowerCase()

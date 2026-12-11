@@ -131,10 +131,12 @@ export async function runApprovalsCheck(
   });
 
   const resolvedConfig = deps.resolveRepoConfig?.(ctx.repo) ?? null;
-  const effectiveMode: ApprovalsMode = input.effectiveMode ?? resolvedConfig?.approvalsMode ?? "observe";
+  const configuredMode: ApprovalsMode = input.effectiveMode ?? resolvedConfig?.approvalsMode ?? "observe";
   const allowDevAutomerge = input.allowDevAutomerge ?? resolvedConfig?.allowDevAutomerge ?? false;
 
   const parsedPolicy = parseApprovalsPolicy(ctx.policyRaw);
+  const effectiveMode: ApprovalsMode =
+    configuredMode === "enforce" && parsedPolicy.mode === "observe" ? "observe" : configuredMode;
   const classifierRule = parsedPolicy.rules.find((r) => r.classifier !== undefined);
   if (classifierRule && !deps.executor) {
     throw new Error(

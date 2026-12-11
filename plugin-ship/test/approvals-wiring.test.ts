@@ -240,6 +240,36 @@ describe("runApprovalsCheck", () => {
     expect(result.automerge.reason).toMatch(/disabled/i);
   });
 
+  it("caps reporting mode to observe when repo is enforce but canonical policy mode is observe", async () => {
+    const store = createMemoryStore();
+    const postCommitStatus = vi.fn().mockResolvedValue({ id: 101 });
+    const submitReview = vi.fn().mockResolvedValue({ id: 202 });
+    const observePolicy = SAMPLE_POLICY.replace("mode: enforce", "mode: observe");
+
+    const result = await runApprovalsCheck(
+      {
+        hostId: "host_1",
+        root: "/repo",
+        prNumber: 42,
+        dryRun: false,
+        post: true,
+        nowMs: () => 1_700_000_000_000,
+      },
+      {
+        resolveRepoConfig: () => ({ approvalsMode: "enforce", allowDevAutomerge: false }),
+        inspectApprovalsContext: async () => makeContext({ policyRaw: observePolicy }),
+        loadCheckRuns: async () => [{ status: "completed", conclusion: "success" }],
+        scanOutboundForLocalSecrets: async () => ({ ok: true, matchedSource: null }),
+        botClient: { postCommitStatus, submitReview },
+        approvalRunStore: store,
+      },
+    );
+
+    expect(result.effectiveMode).toBe("observe");
+    expect(result.report?.reviewEvent).toBe("COMMENT");
+    expect(submitReview).toHaveBeenCalledWith("owner/repo", 42, expect.objectContaining({ event: "COMMENT" }));
+  });
+
   it("explicitly rejects classifier-backed policies when no executor is configured", async () => {
     const store = createMemoryStore();
     const policyWithClassifier = `version: 1
@@ -324,6 +354,18 @@ describe("fetchPrCheckRunsAt", () => {
     await expect(
       fetchPrCheckRunsAt({ root: "/repo", repo: "owner/repo", headSha: HEAD_SHA }, { ghExec }),
     ).rejects.toThrow(/Duplicate GitHub check-run id/u);
+  });
+
+  it("rejects empty [] check-run response with no page objects", async () => {
+    const ghExec = vi.fn(async () => ({
+      code: 0,
+      stdout: "[]",
+      stderr: "",
+    }));
+
+    await expect(
+      fetchPrCheckRunsAt({ root: "/repo", repo: "owner/repo", headSha: HEAD_SHA }, { ghExec }),
+    ).rejects.toThrow(/at least one paginated page/u);
   });
 });
 
@@ -550,5 +592,92 @@ describe("inspectApprovalsContextAt", () => {
         { gitExec, ghExec },
       ),
     ).rejects.toThrow(/mutated during evidence collection/u);
+  });
+
+  it("aborts fail-closed when default-branch policy tip moves during evidence collection", async () => {
+    const gitExec = vi.fn(async (_cwd: string, args: readonly string[]) => {
+      if (args[0] === "remote" && args[1] === "get-url") {
+        return { code: 0, stdout: "https://github.com/owner/repo.git\n", stderr: "" };
+      }
+      if (args[0] === "fetch") return { code: 0, stdout: "", stderr: "" };
+      if (args[0] === "cat-file" && args[1] === "-t") return { code: 0, stdout: "commit\n", stderr: "" };
+      if (args[0] === "ls-tree") {
+        return { code: 0, stdout: `100644 blob ${BASE_SHA}\t.claude/approvals.yml\0`, stderr: "" };
+      }
+      if (args[0] === "cat-file" && args[1] === "blob") {
+        return { code: 0, stdout: SAMPLE_POLICY, stderr: "" };
+      }
+      return { code: 1, stdout: "", stderr: `unexpected git ${args.join(" ")}` };
+    });
+    let refFetchCount = 0;
+    const ghExec = vi.fn(async (_cwd: string, args: readonly string[]) => {
+      if (args[0] === "api" && args.includes("graphql")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            data: {
+              viewer: { login: "alice" },
+              repository: {
+                nameWithOwner: "owner/repo",
+                isPrivate: true,
+                isFork: false,
+                viewerPermission: "ADMIN",
+                defaultBranchRef: { name: "main" },
+                parent: null,
+              },
+            },
+          }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "api" && args.includes("repos/owner/repo/git/ref/heads/main")) {
+        refFetchCount += 1;
+        return {
+          code: 0,
+          stdout: JSON.stringify({ object: { sha: refFetchCount === 1 ? BASE_SHA : "c".repeat(40) } }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "api" && args.includes("repos/owner/repo/pulls/42")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            title: "Docs",
+            draft: false,
+            changed_files: 1,
+            author_association: "COLLABORATOR",
+            user: { login: "alice" },
+            head: { ref: "feat", sha: HEAD_SHA },
+            base: { ref: "dev", sha: BASE_SHA },
+            labels: [],
+          }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "api" && args.some((a) => a.includes("pulls/42/files"))) {
+        return {
+          code: 0,
+          stdout: JSON.stringify([[{ filename: "docs/a.md", status: "modified", additions: 1, deletions: 0 }]]),
+          stderr: "",
+        };
+      }
+      if (args[0] === "api" && args.some((a) => a.includes("check-runs"))) {
+        return {
+          code: 0,
+          stdout: JSON.stringify([
+            { total_count: 1, check_runs: [{ id: 1, name: "ci", status: "completed", conclusion: "success" }] },
+          ]),
+          stderr: "",
+        };
+      }
+      return { code: 1, stdout: "", stderr: `unexpected gh ${args.join(" ")}` };
+    });
+
+    await expect(
+      inspectApprovalsContextAt(
+        { root: "/repo", prNumber: 42, repo: "owner/repo" },
+        { gitExec, ghExec },
+      ),
+    ).rejects.toThrow(/Default branch "main" moved during evidence collection/u);
   });
 });
