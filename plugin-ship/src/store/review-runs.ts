@@ -12,6 +12,7 @@ export interface ReviewRunRecord {
   repo: string;
   prNumber: number;
   headSha: string;
+  baseSha: string;
   mode: ReviewMode;
   round: number;
   seatsJson: string;
@@ -38,6 +39,7 @@ export interface InsertReviewRunInput {
   repo: string;
   prNumber: number;
   headSha: string;
+  baseSha: string;
   mode: ReviewMode;
   round: number;
   seatsJson: string;
@@ -60,6 +62,7 @@ interface RawReviewRunRow {
   repo: string;
   pr_number: number;
   head_sha: string;
+  base_sha: string;
   mode: string;
   round: number;
   seats_json: string;
@@ -87,6 +90,7 @@ function rowToReviewRun(row: RawReviewRunRow): ReviewRunRecord {
     repo: row.repo,
     prNumber: row.pr_number,
     headSha: row.head_sha,
+    baseSha: row.base_sha,
     mode: row.mode as ReviewMode,
     round: row.round,
     seatsJson: row.seats_json,
@@ -116,19 +120,23 @@ export class ReviewRunStore {
   insertReviewRun(input: InsertReviewRunInput): ReviewRunRecord {
     const createdAt = input.createdAt ?? Date.now();
     const watchId = input.watchId ?? null;
+    const normalizedRepo = input.repo.trim().toLowerCase();
+    const normalizedHeadSha = input.headSha.toLowerCase();
+    const normalizedBaseSha = input.baseSha.toLowerCase();
     this.db.transaction(() => {
       this.db
         .prepare(
           `INSERT INTO review_runs (
-            id, watch_id, repo, pr_number, head_sha, mode, round, seats_json, verdict, mean_score, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            id, watch_id, repo, pr_number, head_sha, base_sha, mode, round, seats_json, verdict, mean_score, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           input.id,
           watchId,
-          input.repo,
+          normalizedRepo,
           input.prNumber,
-          input.headSha.toLowerCase(),
+          normalizedHeadSha,
+          normalizedBaseSha,
           input.mode,
           input.round,
           input.seatsJson,
@@ -163,9 +171,10 @@ export class ReviewRunStore {
     return {
       id: input.id,
       watchId,
-      repo: input.repo,
+      repo: normalizedRepo,
       prNumber: input.prNumber,
-      headSha: input.headSha.toLowerCase(),
+      headSha: normalizedHeadSha,
+      baseSha: normalizedBaseSha,
       mode: input.mode,
       round: input.round,
       seatsJson: input.seatsJson,
@@ -179,8 +188,8 @@ export class ReviewRunStore {
     const clauses: string[] = [];
     const params: unknown[] = [];
     if (opts.repo !== undefined) {
-      clauses.push("repo = ?");
-      params.push(opts.repo);
+      clauses.push("LOWER(repo) = ?");
+      params.push(opts.repo.trim().toLowerCase());
     }
     if (opts.prNumber !== undefined) {
       clauses.push("pr_number = ?");
@@ -196,7 +205,7 @@ export class ReviewRunStore {
 
     const rows = this.db
       .prepare(
-        `SELECT id, watch_id, repo, pr_number, head_sha, mode, round, seats_json, verdict, mean_score, created_at
+        `SELECT id, watch_id, repo, pr_number, head_sha, base_sha, mode, round, seats_json, verdict, mean_score, created_at
          FROM review_runs
          ${where}
          ORDER BY created_at DESC, rowid DESC

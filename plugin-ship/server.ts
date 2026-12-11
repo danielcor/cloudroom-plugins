@@ -17,7 +17,7 @@ import { ApprovalRunStore } from "./src/store/approval-runs.js";
 import { ReviewRunStore } from "./src/store/review-runs.js";
 import { GitHubBotClient } from "./src/github/bot.js";
 import { runApprovalsCheck, type ApprovalsCheckResult } from "./src/approvals/runner.js";
-import { runShipReview, type ShipReviewResult } from "./src/review/runner.js";
+import { runShipReview, type RunShipReviewDeps, type ShipReviewResult } from "./src/review/runner.js";
 import { runShipPublish, type ShipPublishResult } from "./src/publish/publisher.js";
 import { isNeverEditPath, isSecretFilename } from "./src/safety/never-edit.js";
 import { MAX_OUTBOUND_CHARS } from "./src/safety/outbound-text.js";
@@ -38,6 +38,9 @@ export interface ShipPluginDeps {
   minDwellMs?: number;
   nowMs?: () => number;
   monotonicMs?: () => number;
+  reviewSeats?: RunShipReviewDeps["seats"];
+  reviewFallbackPool?: RunShipReviewDeps["fallbackPool"];
+  reviewExecutor?: RunShipReviewDeps["executor"];
 }
 
 function isAbortError(err: unknown): boolean {
@@ -1032,6 +1035,9 @@ export function createShipPlugin(deps: ShipPluginDeps = {}): (bb: BbPluginApi) =
                     ...(ctx.signal ? { signal: ctx.signal } : {}),
                     timeoutMs: HOST_INSPECT_PUBLISH_TIMEOUT_MS,
                   }),
+                ...(deps.reviewSeats ? { seats: deps.reviewSeats } : {}),
+                ...(deps.reviewFallbackPool ? { fallbackPool: deps.reviewFallbackPool } : {}),
+                ...(deps.reviewExecutor !== undefined ? { executor: deps.reviewExecutor } : {}),
                 reviewRunStore,
                 appendAudit: (entry) => store.appendAudit(entry),
               },

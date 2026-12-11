@@ -501,6 +501,7 @@ export const reviewRunRecordSchema = z
     repo: z.string(),
     prNumber: z.number().int().min(1),
     headSha: z.string(),
+    baseSha: z.string(),
     mode: reviewModeSchema,
     round: z.number().int().min(1),
     seatsJson: z.string(),

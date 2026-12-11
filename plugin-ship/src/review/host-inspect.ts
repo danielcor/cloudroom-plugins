@@ -100,12 +100,13 @@ export async function inspectReviewContextAt(
   const headBranch = typeof headObj.ref === "string" ? headObj.ref : "";
   const baseBranch = typeof baseObj.ref === "string" ? baseObj.ref : "";
 
+  // Fetch diff from pinned revisions (baseSha...headSha) so A -> B -> A cannot serve B's diff.
   const diffRes = await ghExec(input.root, [
     "api",
     "--hostname=github.com",
     "-H",
     "Accept: application/vnd.github.v3.diff",
-    `repos/${repoSlug}/pulls/${input.prNumber}`,
+    `repos/${repoSlug}/compare/${baseSha}...${headSha}`,
   ]);
   if (diffRes.code !== 0) {
     throw new Error(`Failed to fetch diff for PR #${input.prNumber}: ${diffRes.stderr.trim()}`);

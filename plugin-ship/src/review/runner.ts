@@ -125,6 +125,12 @@ export async function runShipReview(
     };
   }
 
+  if (mode === "sol-loop") {
+    throw new Error(
+      'Review mode "sol-loop" is not yet implemented for direct CLI execution; use "single" or "triad".',
+    );
+  }
+
   const seats = deps.seats ?? [];
   if (!deps.executor || seats.length === 0) {
     throw new Error(
@@ -156,6 +162,7 @@ export async function runShipReview(
     repo: ctx.repo,
     prNumber: ctx.prNumber,
     headSha: ctx.headSha,
+    baseSha: ctx.baseSha,
     mode,
     round,
     seatsJson: JSON.stringify(review.seatOutcomes),
@@ -174,6 +181,7 @@ export async function runShipReview(
       repo: ctx.repo,
       prNumber: ctx.prNumber,
       headSha: ctx.headSha,
+      baseSha: ctx.baseSha,
       mode,
       round,
       validSeats: review.validSeats,

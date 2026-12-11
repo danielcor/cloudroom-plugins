@@ -52,6 +52,7 @@ describe("inspectReviewContextAt", () => {
     const ghExec = vi.fn(async (_cwd: string, args: readonly string[]) => {
       expect(args).toContain("--hostname=github.com");
       if (args.includes("Accept: application/vnd.github.v3.diff")) {
+        expect(args).toContain(`repos/owner/repo/compare/${BASE_SHA}...${HEAD_SHA}`);
         return { code: 0, stdout: "diff --git a/a.ts b/a.ts\n+1\n", stderr: "" };
       }
       prCalls += 1;
@@ -117,7 +118,48 @@ describe("runShipReview", () => {
     ).rejects.toThrow(/Review execution is not configured/u);
   });
 
-  it("persists review run and findings when single review executes", async () => {
+  it("rejects sol-loop mode for direct execution so it cannot mislabel a single review", async () => {
+    const store = createMemoryReviewStore();
+    await expect(
+      runShipReview(
+        {
+          hostId: "host_1",
+          root: "/repo",
+          prNumber: 12,
+          mode: "sol-loop",
+          dryRun: false,
+        },
+        {
+          defaultReviewMode: "triad",
+          inspectReviewContext: async () => makeReviewContext(),
+          seats: [
+            {
+              seatName: "main",
+              routeId: "codex-sol",
+              providerId: "codex",
+              model: "gpt-6.2-sol",
+              family: "openai",
+              reasoningLevel: "high",
+              hostId: "host_1",
+              isCloud: false,
+              source: "dispatch",
+            },
+          ],
+          executor: async () => ({
+            ok: true,
+            replyText: `HEAD: ${HEAD_SHA}\nCONTEXT: diff-only\nVERDICT: APPROVE\nSCORE: 10/10`,
+            error: null,
+            threadId: "thr_1",
+            environmentId: "env_1",
+          }),
+          reviewRunStore: store,
+        },
+      ),
+    ).rejects.toThrow(/sol-loop.*not yet implemented/u);
+    expect(store.listReviewRuns()).toHaveLength(0);
+  });
+
+  it("persists review run (including baseSha) and findings, and normalizes repo casing on lookup", async () => {
     const store = createMemoryReviewStore();
     const auditEntries: unknown[] = [];
 
@@ -132,7 +174,7 @@ describe("runShipReview", () => {
       },
       {
         defaultReviewMode: "triad",
-        inspectReviewContext: async () => makeReviewContext(),
+        inspectReviewContext: async () => makeReviewContext({ repo: "Owner/Repo" }),
         seats: [
           {
             seatName: "main",
@@ -171,6 +213,7 @@ describe("runShipReview", () => {
     expect(result.review?.verdict).toBe("CHANGES");
     expect(result.findings).toHaveLength(1);
     expect(result.runRecord?.id).toBe("rev_test_1");
+    expect(result.runRecord?.baseSha).toBe(BASE_SHA);
     expect(store.listReviewRuns({ repo: "owner/repo", prNumber: 12 })).toHaveLength(1);
     expect(store.listReviewFindings("rev_test_1")).toHaveLength(1);
     expect(auditEntries).toHaveLength(1);
